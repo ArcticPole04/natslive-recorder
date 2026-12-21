@@ -5,6 +5,9 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 
+# Preserve test fixtures byte-for-byte (verified by tests/fixtures/SHA256SUMS)
+tests/fixtures/** binary
+
 # Binary fixtures and media assets
 *.ts binary
 *.png binary
