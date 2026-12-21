@@ -1,0 +1,1500 @@
+"""Light schedule view, local notifications and task inspector."""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+from PySide6 import QtCore as C
+from PySide6 import QtGui as G
+from PySide6 import QtWidgets as W
+
+from recorder import cli
+from recorder.credential import (
+    OFFICIAL_LOGIN_URL,
+    CredentialError,
+    CredentialErrorKind,
+    inspect_auth_file,
+    parse_auth_file,
+    parse_auth_input,
+    setup_auth_state,
+)
+from recorder.doctor import run_doctor
+from recorder.ledger import read_ledger
+from recorder.storage import inspect_storage, reclaim_runs
+
+from .core import ACTIVE, PENDING, STATUS, Planner, match, normalized
+from .runtime import _AUTH_ERROR_MESSAGES, production
+from .windows import set_startup, startup
+
+STYLE = """
+QWidget {font-family:"Microsoft YaHei UI","Yu Gothic UI";font-size:14px;color:#1a3441;}
+QMainWindow, QWidget#root, QDialog {background:#f4f7f9;}
+QFrame#sheet,QWidget#side,QScrollArea {background:#ffffff;border:none;}
+QLabel {background:transparent;}
+QLabel#logo {font-size:20px;font-weight:750;letter-spacing:1px;}
+QLabel#headline {font-size:21px;font-weight:650;}
+QLabel#muted {color:#526774;font-size:13px;}
+QLabel#teal {color:#006b66;font-weight:650;}
+QLabel#alert {color:#984413;font-weight:600;}
+QPushButton,QLineEdit,QComboBox {border:1px solid #bdcdd4; background:white; border-radius:5px; min-height:22px; padding:6px 12px;}
+QLineEdit {padding:7px 12px;selection-background-color:#006960;}
+QPushButton:hover,QComboBox:hover {background:#edf7f6;border-color:#679e9a;}
+QPushButton:pressed {background:#cde9e4;}
+QPushButton:disabled {background:#eff3f6;color:#647784;border-color:#dce4e8;}
+QPushButton#primary {background:#006d65;color:white;font-weight:650;border:1px solid #006d65;padding:9px 18px;}
+QPushButton#primary:hover {background:#00574f;}
+QPushButton#primary:disabled {background:#d7e5e4;color:#4c6261;border-color:#d7e5e4;}
+QPushButton#tab {background:transparent;padding:9px 12px;border:none;border-radius:0;color:#526774;}
+QPushButton#tab:checked {border-bottom:3px solid #00746d;color:#005e58;font-weight:650;}
+QPushButton#tab:hover {background:#e5eeef;}
+QPushButton:focus,QLineEdit:focus,QComboBox:focus,QTableWidget:focus {border:1px solid #007b73;}
+QTableWidget,QListWidget {border:0;background:white;selection-background-color:#d8f0ec;selection-color:#123c3c;outline:0;}
+QTableWidget::item {padding:6px 8px;border-bottom:1px solid #e8eef0;}
+QTableWidget::item:hover:!selected {background:#f0f8f8;}
+QHeaderView::section {background:#eaf0f3;color:#425c68;padding:9px 8px;font-size:13px;font-weight:600;border:none;}
+QCheckBox {spacing:8px;min-height:28px;}
+QSplitter::handle {background:#e2eaee;}
+QTextEdit {border:none;background:#f3f7f9;padding:7px;selection-background-color:#006d65;}
+QMenu {background:white;border:1px solid #c9d5db;}
+QMenu::item {padding:8px 20px;} QMenu::item:selected {background:#d8f0ec;}
+"""
+
+
+def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
+    w = W.QLabel(text)
+    w.setObjectName(role)
+    w.setTextFormat(C.Qt.PlainText)
+    w.setWordWrap(wrap)
+    if wrap:
+        w.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+    return w
+
+
+def button(text: str, fn, role: str = "") -> W.QPushButton:
+    b = W.QPushButton(text)
+    b.setObjectName(role)
+    b.clicked.connect(fn)
+    b.setCursor(C.Qt.PointingHandCursor)
+    return b
+
+
+def mark() -> G.QIcon:
+    image = G.QPixmap(64, 64)
+    image.fill(C.Qt.transparent)
+    painter = G.QPainter(image)
+    painter.setRenderHint(G.QPainter.Antialiasing)
+    painter.setPen(C.Qt.NoPen)
+    painter.setBrush(G.QColor("#006d65"))
+    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    painter.setBrush(G.QColor("#ffffff"))
+    for x, h in [(13, 14), (23, 32), (33, 22), (43, 38)]:
+        painter.drawRoundedRect(x, 32 - h // 2, 6, h, 3, 3)
+    painter.end()
+    return G.QIcon(image)
+
+
+def local(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, UTC).astimezone().strftime("%m/%d   %H:%M")
+
+
+class Window(W.QMainWindow):
+    def __init__(self, p: Planner, offline: bool = False):
+        super().__init__()
+        self.p = p
+        self.offline = offline
+        self.runtime = None
+        self._shutdown_runtime = None
+        self.key = ""
+        self.mode = 0
+        self.rows = []
+        self._ledger_snapshot = {
+            "status": "unavailable",
+            "runs": {},
+            "error": "LedgerUnavailable",
+        }
+        self._ledger_signature = None
+        self._ledger_stat_key = None
+        self._ledger_last_read = 0.0
+        self.notice_ids = {n["id"] for n in p.notices}
+        self.quitting = False
+        self.tray = None
+        self.setWindowTitle("NATSLIVE Recorder" + (" · 离线预览" if offline else ""))
+        self.setWindowIcon(mark())
+        self.setStyleSheet(STYLE)
+        self.resize(1160, 736)
+        self.setMinimumSize(820, 540)
+        root = W.QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        outer = W.QVBoxLayout(root)
+        outer.setContentsMargins(22, 16, 22, 14)
+        outer.setSpacing(14)
+        top = W.QHBoxLayout()
+        outer.addLayout(top)
+        logo = label("")
+        logo.setPixmap(self.windowIcon().pixmap(32, 32))
+        top.addWidget(logo)
+        top.addWidget(label("NATSLIVE", "logo"))
+        top.addSpacing(22)
+        self.tabs = []
+        group = W.QButtonGroup(self)
+        for i, title in enumerate(["节目表", "我的预约", "录制记录", "提醒"]):
+            b = button(title, lambda _, idx=i: self.switch(idx), "tab")
+            b.setCheckable(True)
+            group.addButton(b)
+            top.addWidget(b)
+            self.tabs.append(b)
+        self.tabs[0].setChecked(True)
+        top.addStretch()
+        self.auth_btn = button("账号接入", self.auth_setup)
+        top.addWidget(self.auth_btn)
+        self.doctor_btn = button("环境自检", self.doctor_dialog)
+        top.addWidget(self.doctor_btn)
+        top.addWidget(button("设置", self.settings))
+        tools = W.QHBoxLayout()
+        outer.addLayout(tools)
+        self.search = W.QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索出演者、节目名或简介    Ctrl+F")
+        palette = self.search.palette()
+        palette.setColor(G.QPalette.PlaceholderText, G.QColor("#526774"))
+        self.search.setPalette(palette)
+        self.search.setAccessibleName("搜索节目")
+        self.search.setMaxLength(80)
+        self.search.textChanged.connect(self.render)
+        tools.addWidget(self.search, 1)
+        self.follow_btn = button("关注出演者", self.follow)
+        tools.addWidget(self.follow_btn)
+        self.only = W.QCheckBox("只看关注")
+        self.only.toggled.connect(self.render)
+        tools.addWidget(self.only)
+        self.read = button("全部已读", self.mark_read)
+        tools.addWidget(self.read)
+        self.refresh = button("刷新节目表", self.reload)
+        self.refresh.setEnabled(not offline)
+        tools.addWidget(self.refresh)
+        splitter = W.QSplitter()
+        outer.addWidget(splitter, 1)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(2)
+        left = W.QFrame()
+        left.setObjectName("sheet")
+        lay = W.QVBoxLayout(left)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        splitter.addWidget(left)
+        self.table = W.QTableWidget(0, 3)
+        t = self.table
+        lay.addWidget(t)
+        t.setAccessibleName("节目与预约列表")
+        t.setShowGrid(False)
+        t.setWordWrap(False)
+        t.verticalHeader().hide()
+        t.verticalHeader().setDefaultSectionSize(66)
+        t.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+        t.setSelectionMode(W.QAbstractItemView.SingleSelection)
+        t.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        t.setTextElideMode(C.Qt.ElideRight)
+        t.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
+        t.horizontalHeader().setSectionResizeMode(1, W.QHeaderView.Stretch)
+        t.setColumnWidth(0, 136)
+        t.setColumnWidth(2, 108)
+        t.currentCellChanged.connect(self.select)
+        t.setMinimumWidth(378)
+        self.empty = label("", "muted", True)
+        self.empty.setAlignment(C.Qt.AlignCenter)
+        lay.addWidget(self.empty, 1)
+        self.summary = label()
+        self.summary.setContentsMargins(14, 10, 14, 12)
+        lay.addWidget(self.summary)
+        inspector = W.QFrame()
+        inspector.setObjectName("sheet")
+        inspector.setMinimumWidth(308)
+        splitter.addWidget(inspector)
+        column = W.QVBoxLayout(inspector)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        scroll = W.QScrollArea()
+        scroll.setFrameShape(W.QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(308)
+        column.addWidget(scroll, 1)
+        self.inspector = inspector
+        self.side = W.QWidget()
+        self.side.setObjectName("side")
+        scroll.setWidget(self.side)
+        panel = W.QVBoxLayout(self.side)
+        panel.setContentsMargins(20, 16, 20, 8)
+        panel.setSpacing(12)
+        self.state = label("", "teal", True)
+        self.title = label("", "headline", True)
+        self.cast = label("", "normal", True)
+        self.when = label("", "muted", True)
+        for w in (self.state, self.title, self.cast, self.when):
+            panel.addWidget(w)
+        self.body = W.QTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setAccessibleName("节目原文与提醒")
+        self.body.setMinimumHeight(56)
+        self.body.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Ignored)
+        panel.addWidget(self.body, 1)
+        self.report = label("", "alert", True)
+        panel.addWidget(self.report)
+        panel = W.QVBoxLayout()
+        panel.setContentsMargins(20, 6, 20, 14)
+        panel.setSpacing(7)
+        column.addLayout(panel)
+        self.important = W.QCheckBox("重要场次 · 资源冲突时优先")
+        panel.addWidget(self.important)
+        self.replay = W.QComboBox()
+        self.replay.setAccessibleName("回放标记")
+        self.replay.addItems(["回放情况：未知", "有回放", "没有回放 · 优先保留直播"])
+        panel.addWidget(self.replay)
+        self.book_btn = button("预约录制", self.book, "primary")
+        actions = W.QHBoxLayout()
+        actions.addWidget(self.book_btn, 1)
+        self.cancel_btn = button("取消预约", self.cancel)
+        actions.addWidget(self.cancel_btn)
+        self.reacquire_btn = button("重新获取", self.reacquire)
+        self.reacquire_btn.setToolTip("重新下载并核验失效素材；旧原片与失效回执保留")
+        self.reacquire_btn.setVisible(False)
+        actions.addWidget(self.reacquire_btn)
+        panel.addLayout(actions)
+        self.files = button("查看录制素材", self.outputs)
+        panel.addWidget(self.files)
+        splitter.setSizes([740, 370])
+        splitter.setStretchFactor(0, 1)
+        self.status = label(
+            "离线预览 · 使用示例数据" if offline else "正在启动…", "muted", True
+        )
+        self.health = label()
+        self.recover_btn = button("恢复计划文件…", self.recover_plan, "primary")
+        self.recover_btn.setVisible(False)
+        bottom = W.QHBoxLayout()
+        bottom.addWidget(self.recover_btn)
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.health)
+        outer.addLayout(bottom)
+        G.QShortcut(G.QKeySequence.Find, self, activated=self.search.setFocus)
+        G.QShortcut(G.QKeySequence.Refresh, self, activated=self.reload)
+        self.timer = C.QTimer(self)
+        self.timer.timeout.connect(self.pulse)
+        if not offline:
+            self.install_tray()
+            self.reload()
+            self.timer.start(1000)
+        self.render()
+
+    def switch(self, index: int) -> None:
+        self.mode = index
+        self.tabs[index].setChecked(True)
+        self.key = ""
+        self.only.setChecked(False)
+        self.search.clear()
+        self.render()
+
+    @staticmethod
+    def _valid_run_id(value: object) -> bool:
+        return bool(re.fullmatch(r"[0-9a-f]{32}", str(value or "")))
+
+    @classmethod
+    def _file_run_id(cls, path: Path) -> str | None:
+        if (
+            path.parent.name == "verified"
+            and path.suffix.lower() == ".ts"
+            and cls._valid_run_id(path.stem)
+        ):
+            return path.stem
+        parts = path.parts
+        for index, part in enumerate(parts[:-1]):
+            if part == "runs" and cls._valid_run_id(parts[index + 1]):
+                return parts[index + 1]
+        return None
+
+    def _ledger_root(self) -> Path | None:
+        runtime = self.runtime
+        if runtime is None:
+            return None
+        cfg = getattr(runtime, "cfg", None)
+        if isinstance(cfg, dict):
+            paths = cfg.get("paths")
+            if isinstance(paths, dict) and paths.get("media_root"):
+                try:
+                    return cli._media_root(cfg).resolve()
+                except (KeyError, TypeError, ValueError, OSError):
+                    pass
+        meter = getattr(runtime, "meter", None)
+        root = getattr(meter, "root", None)
+        if isinstance(root, (str, Path)):
+            return Path(root).resolve()
+        return None
+
+    @staticmethod
+    def _ledger_signature_of(snapshot: dict) -> tuple:
+        return (
+            snapshot.get("status"),
+            snapshot.get("error"),
+            tuple(
+                sorted(
+                    (
+                        rid,
+                        row.get("state"),
+                        row.get("changed"),
+                        tuple(row.get("reasons") or ()),
+                        row.get("reused_run"),
+                    )
+                    for rid, row in (snapshot.get("runs") or {}).items()
+                )
+            ),
+        )
+
+    @staticmethod
+    def _ledger_file_stat(root: Path | None) -> tuple:
+        if root is None:
+            return (None,)
+        db = root / ".natslive" / "recorder.sqlite"
+        wal = root / ".natslive" / "recorder.sqlite-wal"
+        parts: list = [str(root)]
+        for p in (db, wal):
+            try:
+                st = p.stat()
+                parts.append((True, st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append((False, 0, 0))
+        return tuple(parts)
+
+    def _refresh_ledger(self, *, force: bool = False) -> bool:
+        root = self._ledger_root()
+        stat_key = self._ledger_file_stat(root)
+        now_m = time.monotonic()
+        if (
+            not force
+            and self._ledger_stat_key == stat_key
+            and (now_m - self._ledger_last_read) < 30.0
+        ):
+            return False
+        if root is None:
+            snapshot = {
+                "status": "unavailable",
+                "runs": {},
+                "error": "LedgerPathUnavailable",
+            }
+        else:
+            snapshot = read_ledger(root)
+        self._ledger_stat_key = stat_key
+        self._ledger_last_read = now_m
+        signature = self._ledger_signature_of(snapshot)
+        changed = signature != self._ledger_signature
+        self._ledger_snapshot = snapshot
+        self._ledger_signature = signature
+        return changed
+
+    def _task_run_ids(self, t) -> list[str]:
+        ids: list[str] = []
+
+        def add(value: object) -> None:
+            text = str(value or "")
+            if self._valid_run_id(text) and text not in ids:
+                ids.append(text)
+
+        for rid in t.runs:
+            add(rid)
+        for raw in t.files:
+            inferred = self._file_run_id(Path(raw))
+            if inferred:
+                add(inferred)
+        return ids
+
+    def _current_ledger_ids(self, t, snapshot: dict) -> list[str]:
+        rows = snapshot.get("runs") or {}
+        run_candidates = [
+            str(rid) for rid in t.runs if self._valid_run_id(rid)
+        ]
+        file_candidates: list[str] = []
+        for raw in t.files:
+            inferred = self._file_run_id(Path(raw))
+            if inferred and inferred not in file_candidates:
+                file_candidates.append(inferred)
+        primary = next(
+            (rid for rid in reversed(run_candidates) if rid in rows), None
+        )
+        if primary is None:
+            primary = next(
+                (rid for rid in reversed(file_candidates) if rid in rows), None
+            )
+        if primary is None:
+            if not run_candidates and not file_candidates:
+                return []
+            primary = (run_candidates or file_candidates)[-1]
+        current = [primary]
+        row = rows.get(primary)
+        if row:
+            reused = row.get("reused_run") or (row.get("report") or {}).get(
+                "reused_run"
+            )
+            if self._valid_run_id(reused) and reused not in current:
+                current.append(reused)
+        return current
+
+    def _task_ledger(self, t) -> dict | None:
+        snapshot = self._ledger_snapshot
+        status = snapshot.get("status")
+        ids = self._task_run_ids(t)
+        if status != "ok":
+            if t.phase == "done" or ids:
+                unreadable = status == "unreadable"
+                return {
+                    "kind": "pending",
+                    "label": (
+                        "待核对（账本不可读）"
+                        if unreadable
+                        else "待核对（账本不可用）"
+                    ),
+                    "detail": (
+                        "权威账本不可读，暂不能确认归档有效；未修改账本。"
+                        if unreadable
+                        else "权威账本不可用，暂不能确认归档有效；未修改账本。"
+                    ),
+                    "can_reacquire": False,
+                    "ids": ids,
+                }
+            return None
+        rows = snapshot.get("runs") or {}
+        if not ids:
+            if t.phase == "done" or t.files:
+                return {
+                    "kind": "pending",
+                    "label": "待核对（账本无记录）",
+                    "detail": "权威账本中没有对应运行记录，暂不能确认归档有效。",
+                    "can_reacquire": t.phase == "done",
+                    "ids": [],
+                }
+            return None
+        current = self._current_ledger_ids(t, snapshot)
+        present = [rows[rid] for rid in current if rid in rows]
+        lost = [row for row in present if row.get("state") == "LOST"]
+        if lost:
+            reasons: list[str] = []
+            for row in lost:
+                for reason in row.get("reasons") or ():
+                    if reason not in reasons:
+                        reasons.append(reason)
+            if "REUSED_ARCHIVE_LOST" in reasons:
+                why = "复用回执已失效"
+            elif "PUBLISHED_FILE_MISSING_OR_CHANGED" in reasons:
+                why = "归档文件缺失或已被改动"
+            else:
+                why = "运行已被标记为失效"
+            return {
+                "kind": "lost",
+                "label": "已失效 · 待核对",
+                "detail": (
+                    f"权威账本显示{why}，不再作为有效归档；"
+                    "原片与失效回执仍保留，可重新获取。"
+                ),
+                "can_reacquire": t.phase == "done",
+                "ids": ids,
+            }
+        if any(rid not in rows for rid in current):
+            return {
+                "kind": "pending",
+                "label": "待核对（账本无记录）",
+                "detail": "权威账本缺少对应运行记录，暂不能确认归档有效。",
+                "can_reacquire": t.phase == "done",
+                "ids": ids,
+            }
+        selected = present
+        for row in selected:
+            state = row.get("state")
+            if state == "VERIFIED":
+                continue
+            if state == "ALREADY_COMPLETE":
+                reused = row.get("reused_run") or (row.get("report") or {}).get(
+                    "reused_run"
+                )
+                origin = rows.get(reused)
+                if origin and origin.get("state") == "VERIFIED":
+                    continue
+                return {
+                    "kind": "pending",
+                    "label": "待核对",
+                    "detail": "复用来源尚未通过权威账本核验，暂不能确认归档有效。",
+                    "can_reacquire": t.phase == "done",
+                    "ids": ids,
+                }
+            reasons_map = {
+                "RUNNING": "录制仍在进行",
+                "PUBLISHING": "归档仍在发布中",
+                "PARTIAL": "录制片段不完整",
+                "UNKNOWN": "核验证据不足",
+                "INTERRUPTED": "录制被中断",
+                "FATAL": "录制未生成可用文件",
+            }
+            why = reasons_map.get(state, "状态未知")
+            return {
+                "kind": "pending",
+                "label": "待核对",
+                "detail": f"权威账本状态：{why}，暂不能确认有效归档。",
+                "can_reacquire": t.phase == "done",
+                "ids": ids,
+            }
+        return {
+            "kind": "verified",
+            "label": None,
+            "detail": "",
+            "can_reacquire": False,
+            "ids": ids,
+        }
+
+    def _ledger_row_state(self, rid: str | None) -> str:
+        snapshot = self._ledger_snapshot
+        if snapshot.get("status") != "ok":
+            return str(snapshot.get("status") or "unavailable")
+        rows = snapshot.get("runs") or {}
+        row = rows.get(rid) if rid else None
+        if not row:
+            return "missing"
+        state = row.get("state")
+        if state == "LOST":
+            return "lost"
+        if state == "VERIFIED":
+            return "verified"
+        if state == "ALREADY_COMPLETE":
+            reused = row.get("reused_run") or (row.get("report") or {}).get(
+                "reused_run"
+            )
+            origin = rows.get(reused)
+            if origin and origin.get("state") == "VERIFIED":
+                return "verified"
+            if origin and origin.get("state") == "LOST":
+                return "lost"
+        return "pending"
+
+    def render(self, *_) -> None:
+        p = self.p
+        self._refresh_ledger()
+        self.recover_btn.setVisible(bool(getattr(p, "recovery_needed", False)))
+        q = self.search.text().strip()
+        n = sum(not x["read"] for x in p.notices)
+        self.tabs[3].setText("提醒" + (f"  {n}" if n else ""))
+        self.read.setVisible(self.mode == 3)
+        self.read.setEnabled(bool(n))
+        self.only.setVisible(self.mode == 0)
+        self.follow_btn.setVisible(self.mode != 3)
+        self.search.setVisible(self.mode != 3)
+        self.follow_btn.setText("取消关注" if q and self.following() else "关注出演者")
+        self.follow_btn.setEnabled(bool(q))
+        rows = []
+        now = int(time.time())
+        self.table.setHorizontalHeaderLabels(
+            ["提醒状态", "内容", "操作"]
+            if self.mode == 3
+            else ["本地开播时间", "出演者 / 节目", "状态"]
+        )
+        if self.mode == 3:
+            for note in p.notices:
+                rows.append(
+                    (
+                        note["eid"],
+                        (
+                            "已读" if note["read"] else "未读",
+                            note["title"] + "\n" + note["body"].split("\n")[0],
+                            "查看详情",
+                        ),
+                        note,
+                    )
+                )
+        else:
+            for e in sorted(
+                p.episodes.values(), key=lambda x: x.start, reverse=self.mode == 2
+            ):
+                k = e.eid
+                t = p.tasks.get(k)
+                phase = t.phase if t else ""
+                if (
+                    self.mode == 0
+                    and not self.offline
+                    and e.end < now
+                    and k not in p.air | p.upcoming
+                ):
+                    continue
+                if self.mode == 1 and phase not in PENDING:
+                    continue
+                if self.mode == 2 and (not t or phase == "wait"):
+                    continue
+                if q and not match(e, q):
+                    continue
+                hits = [match(e, name) for name in p.follows]
+                suspect = ("mention" in hits and "cast" not in hits) or (
+                    q and match(e, q) == "mention"
+                )
+                if self.only.isChecked() and not any(hits):
+                    continue
+                state = STATUS.get(
+                    phase,
+                    "直播中" if k in p.air else ("疑似出演" if suspect else "待开播"),
+                )
+                ledger = self._task_ledger(t) if t else None
+                if phase == "done" and ledger and ledger.get("label"):
+                    state = ledger["label"]
+                rows.append(
+                    (
+                        k,
+                        (
+                            local(e.start),
+                            ("★  " if t and t.important else "")
+                            + (e.cast or "出演名单待更新")
+                            + "\n"
+                            + (" · ".join(filter(None, [e.series, e.title]))),
+                            state,
+                        ),
+                        None,
+                    )
+                )
+        old = self.key
+        selected = self.table.currentRow()
+        previous_note = (
+            self.rows[selected][2] if 0 <= selected < len(self.rows) else None
+        )
+        self.rows = rows
+        t = self.table
+        t.blockSignals(True)
+        t.setRowCount(len(rows))
+        target = 0
+        for i, (k, values, note) in enumerate(rows):
+            if (old == k and self.mode != 3) or (
+                previous_note and note and previous_note["id"] == note["id"]
+            ):
+                target = i
+            for col, value in enumerate(values):
+                item = W.QTableWidgetItem(value)
+                if col == 2 or (note and not note["read"]):
+                    item.setForeground(
+                        G.QColor(
+                            "#91600a"
+                            if value in ("疑似出演", "待确认", "未完成")
+                            or value.startswith(("已失效", "待核对"))
+                            else "#00665e"
+                        )
+                    )
+                t.setItem(i, col, item)
+        t.setVisible(bool(rows))
+        self.empty.setVisible(not rows)
+        self.empty.setText(
+            "没有匹配的节目\n换个名字，或清除筛选条件。"
+            if q or self.only.isChecked()
+            else [
+                "暂无节目 · 可点右上角刷新",
+                "还没有预约 · 到节目表选择场次",
+                "录制开始后，这里会保留结果和素材",
+                "关注出演者后，新场次会显示在这里",
+            ][self.mode]
+        )
+        if rows:
+            t.setCurrentCell(target, 1)
+        t.blockSignals(False)
+        self.select(target if rows else -1)
+        self.summary.setText(
+            f"{len(rows)} 条    ·    已关注 {len(p.follows)} 人    ·    {sum(x.phase in ACTIVE for x in p.tasks.values())} 路录制中"
+        )
+        self.notify()
+
+    def select(self, row: int, *_) -> None:
+        if row < 0 or row >= len(self.rows):
+            self.key = ""
+            self.inspector.hide()
+            self.reacquire_btn.setVisible(False)
+            return
+        k, values, note = self.rows[row]
+        changed = self.key != k
+        self.key = k
+        self.inspector.show()
+        self._refresh_ledger()
+        e = self.p.episodes.get(k)
+        t = self.p.tasks.get(k)
+        phase = t.phase if t else ""
+        if not e:
+            self.inspector.hide()
+            self.reacquire_btn.setVisible(False)
+            return
+        if changed:
+            self.important.setChecked(bool(t and t.important))
+            self.replay.setCurrentIndex(
+                ["unknown", "yes", "no"].index(t.replay) if t else 0
+            )
+        ledger = self._task_ledger(t) if t else None
+        display_state = values[2]
+        if phase == "done" and ledger and ledger.get("label"):
+            display_state = ledger["label"]
+        self.state.setText(
+            note["title"] if note else display_state + "   /   " + (e.series or "NATSLIVE")
+        )
+        self.title.setText(e.title)
+        self.cast.setText(e.cast or "出演者信息尚未同步")
+        jst = datetime.fromtimestamp(e.start, timezone(timedelta(hours=9)))
+        self.when.setText(
+            "本地  " + local(e.start) + "    日本  " + jst.strftime("%m/%d %H:%M")
+        )
+        body = note["body"] if note else e.description or "暂无节目简介"
+        if self.body.toPlainText() != body:
+            self.body.setPlainText(body)
+        msg = t.detail if t else ""
+        if phase == "done" and ledger and ledger.get("kind") != "verified":
+            msg = ledger.get("detail") or ""
+        elif phase == "done" and ledger and ledger.get("detail"):
+            msg = (msg + " · " if msg else "") + ledger["detail"]
+        if t and t.phase in ACTIVE and self.runtime and k in self.runtime.folders:
+            try:
+                if t.phase == "vod":
+                    total = sum(
+                        f.stat().st_size
+                        for f in self.runtime.folders[k].glob("a*/**/*.ts")
+                        if f.is_file()
+                    )
+                    msg += f" · 回放下载中（暂存 {total / 1048576:.1f} MB，合并前不含最终成片）"
+                else:
+                    total = sum(
+                        f.stat().st_size
+                        for f in self.runtime.folders[k].glob("a*/capture.ts")
+                    )
+                    msg += f" · 已写入 {total / 1048576:.1f} MB"
+            except OSError:
+                msg += " · 等待写入"
+            alert = getattr(self.runtime, "live_alerts", {}).get(k, "")
+            if alert:
+                msg += f" · 告警：{alert}"
+        if t and phase == "backup" and t.after:
+            msg += " · 下次尝试 " + local(t.after)
+        self.report.setText(msg)
+        self.report.setVisible(bool(msg))
+        edit = phase in ("", "wait", "cancelled")
+        self.important.setVisible(edit)
+        self.replay.setVisible(edit)
+        self.book_btn.setText(
+            "保存预约设置"
+            if phase == "wait"
+            else (
+                "补录回放"
+                if phase in ("review", "failed")
+                else ("立即录制" if k in self.p.air else "预约录制")
+            )
+        )
+        self.book_btn.setVisible(edit or phase in ("review", "failed"))
+        self.cancel_btn.setVisible(phase in PENDING)
+        self.cancel_btn.setText("停止录制" if phase in ACTIVE else "取消预约")
+        self.reacquire_btn.setVisible(
+            bool(
+                t
+                and phase == "done"
+                and ledger
+                and ledger.get("can_reacquire")
+            )
+        )
+        self.files.setVisible(bool(t and (t.files or t.runs)))
+
+    def _save_failed(self) -> None:
+        message = "保存失败：无法写入预约计划，请检查磁盘空间和写入权限；本次操作未生效。"
+        self.status.setText(message)
+        if self.report.isVisible():
+            self.report.setText(message)
+
+    def recover_plan(self) -> None:
+        if not getattr(self.p, "recovery_needed", False):
+            return
+        try:
+            backup = self.p.backup_corrupt_plan()
+        except OSError:
+            self.status.setText("恢复失败：无法备份或重建预约计划，请检查磁盘空间和写入权限。")
+            return
+        self.render()
+        if not self.offline:
+            self.reload()
+        if backup is not None:
+            self.status.setText(f"已备份损坏计划到 {backup}，并新建空白预约。")
+        else:
+            self.status.setText("已新建空白预约（原计划文件不存在，未生成备份）。")
+
+    def book(self) -> None:
+        if not self.key:
+            return
+        t = self.p.tasks.get(self.key)
+        try:
+            if t and t.phase in ("review", "failed"):
+                self.p.retry(self.key)
+            else:
+                self.p.book(
+                    self.key,
+                    self.important.isChecked(),
+                    ["unknown", "yes", "no"][self.replay.currentIndex()],
+                )
+        except OSError:
+            self._save_failed()
+            return
+        if self.runtime:
+            self.runtime.next_fetch = 0
+        self.render()
+
+    def reacquire(self) -> None:
+        if not self.key:
+            return
+        self._refresh_ledger(force=True)
+        t = self.p.tasks.get(self.key)
+        ledger = self._task_ledger(t) if t else None
+        if (
+            t is None
+            or t.phase != "done"
+            or ledger is None
+            or not ledger.get("can_reacquire")
+        ):
+            self.status.setText("无法重新获取：权威账本不可用或未确认归档失效。")
+            return
+        try:
+            applied = self.p.reacquire(self.key)
+        except OSError:
+            self._save_failed()
+            return
+        if not applied:
+            self.render()
+            return
+        if self.runtime:
+            self.runtime.next_fetch = 0
+        self.render()
+        self.status.setText(
+            "已请求重新获取；旧原片与失效回执保留，新素材将重新下载并核验。"
+        )
+
+    def cancel(self) -> None:
+        k = self.key
+        t = self.p.tasks.get(k)
+        if t is None or t.phase not in PENDING:
+            return
+        version = t.version
+        phase = t.phase
+        if (
+            W.QMessageBox.question(
+                self,
+                "取消任务",
+                "停止此场并取消后续自动补录？已经录到的文件会保留。",
+                W.QMessageBox.Yes | W.QMessageBox.No,
+                W.QMessageBox.No,
+            )
+            != W.QMessageBox.Yes
+        ):
+            return
+        try:
+            applied = self.p.cancel(
+                k, expected_version=version, expected_phase=phase
+            )
+        except OSError:
+            self._save_failed()
+            return
+        self.render()
+        if not applied:
+            self.status.setText("任务状态已更新，未执行取消。")
+
+    def following(self) -> str:
+        return next(
+            (
+                x
+                for x in self.p.follows
+                if normalized(x) == normalized(self.search.text())
+            ),
+            "",
+        )
+
+    def follow(self) -> None:
+        name = self.following()
+        try:
+            if name:
+                self.p.unfollow(name)
+            else:
+                self.p.follow(self.search.text())
+        except OSError:
+            self._save_failed()
+            return
+        self.render()
+
+    def mark_read(self) -> None:
+        try:
+            self.p.read_all()
+        except OSError:
+            self._save_failed()
+            return
+        self.render()
+
+    def _output_entries(self) -> list[tuple[str, Path]]:
+        root = self._ledger_root()
+        if root is None or not self.key:
+            return []
+        self._refresh_ledger()
+        t = self.p.tasks.get(self.key)
+        if not t:
+            return []
+        entries: list[tuple[str, Path]] = []
+        seen: set[str] = set()
+
+        def add(label_text: str, path: Path, open_path: Path | None = None) -> None:
+            key = str(path.resolve())
+            if key in seen:
+                return
+            seen.add(key)
+            entries.append((label_text, open_path or path))
+
+        for raw in t.files:
+            path = Path(raw).resolve()
+            if not path.is_file() or path.suffix.lower() != ".ts":
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            rid = self._file_run_id(path)
+            row_state = (
+                self._ledger_row_state(rid)
+                if rid
+                else str(self._ledger_snapshot.get("status") or "unavailable")
+            )
+            if path.parent.name == "verified":
+                if row_state == "verified":
+                    label_text = "已归档 · " + rel
+                elif row_state == "lost":
+                    label_text = "失效归档（不可用） · " + rel
+                else:
+                    label_text = "待核对（未确认有效） · " + rel
+            else:
+                label_text = "原片（保留） · " + rel
+            add(label_text, path, path.parent)
+        for rid in self._task_run_ids(t):
+            work = (root / "runs" / rid).resolve()
+            if not work.is_dir():
+                continue
+            for raw in sorted(work.glob("a*/capture.ts")):
+                path = raw.resolve()
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                add("原片（保留） · " + rel, path, path.parent)
+            receipt = (work / "verify.json").resolve()
+            row_state = self._ledger_row_state(rid)
+            if receipt.is_file() and row_state == "lost":
+                rel = receipt.relative_to(root).as_posix()
+                add("失效回执 · " + rel, receipt, receipt)
+            elif receipt.is_file() and row_state != "verified":
+                rel = receipt.relative_to(root).as_posix()
+                add("待核对回执 · " + rel, receipt, receipt)
+            add("批次目录 · " + rid[:12], work, work)
+        return entries
+
+    def outputs(self) -> None:
+        if self._ledger_root() is None:
+            return
+        entries = self._output_entries()
+        menu = W.QMenu(self)
+        for label_text, target in entries:
+            menu.addAction(
+                label_text,
+                lambda _checked=False, path=target: G.QDesktopServices.openUrl(
+                    C.QUrl.fromLocalFile(str(path))
+                ),
+            )
+        if not menu.actions():
+            W.QMessageBox.warning(
+                self, "找不到素材", "请检查媒体目录和录制文件是否仍然存在。"
+            )
+        else:
+            menu.exec(self.files.mapToGlobal(C.QPoint(0, 0)))
+
+    def settings(self) -> None:
+        dlg = W.QDialog(self)
+        dlg.setWindowTitle("设置与关注")
+        dlg.setMinimumWidth(470)
+        lay = W.QVBoxLayout(dlg)
+        lay.setSpacing(12)
+        auto = W.QCheckBox("登录 Windows 后在托盘恢复预约")
+        auto.setEnabled(not self.offline)
+        if not self.offline:
+            try:
+                auto.setChecked(startup())
+            except OSError:
+                auto.setEnabled(False)
+        stay = W.QCheckBox("只要有待录预约就保持唤醒")
+        stay.setChecked(self.p.stay)
+        lay.addWidget(auto)
+        lay.addWidget(stay)
+        lay.addWidget(
+            label(
+                "默认提前 5 分钟请求唤醒。请确认 Windows 允许唤醒定时器。\n录制期间阻止自动睡眠，仍可锁屏。",
+                "muted",
+                True,
+            )
+        )
+        lay.addWidget(label("已关注的出演者", "teal"))
+        names = W.QListWidget()
+        names.addItems(self.p.follows)
+        lay.addWidget(names)
+
+        def remove() -> None:
+            if names.currentRow() >= 0:
+                names.takeItem(names.currentRow())
+
+        lay.addWidget(button("移除选中的关注", remove))
+        lay.addWidget(button("存储与清理…", lambda: self.storage_dialog(dlg)))
+
+        def save() -> None:
+            try:
+                if auto.isEnabled():
+                    set_startup(auto.isChecked())
+            except (OSError, ValueError):
+                W.QMessageBox.warning(
+                    dlg,
+                    "保存失败",
+                    "无法更新本机登录项，请检查 Python 路径和系统权限。",
+                )
+                return
+            try:
+                self.p.update_settings(
+                    stay.isChecked(), [names.item(i).text() for i in range(names.count())]
+                )
+            except OSError:
+                W.QMessageBox.warning(
+                    dlg,
+                    "保存失败",
+                    "无法写入预约计划，请检查磁盘空间和写入权限；设置未保存。",
+                )
+                return
+            dlg.accept()
+            self.render()
+
+        lay.addWidget(button("保存设置", save, "primary"))
+        dlg.exec()
+
+    def storage_dialog(self, parent=None) -> None:
+        cfg = self._load_p1_config()
+        media_root = cli._media_root(cfg)
+        info = inspect_storage(media_root)
+        dlg = W.QDialog(parent or self)
+        dlg.setWindowTitle("存储占用与安全回收")
+        dlg.setMinimumWidth(560)
+        lay = W.QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        mb = lambda b: f"{(b or 0) / 1048576:.1f} MB"
+        free_txt = (
+            f"{info['free_bytes'] / (1024**3):.1f} GB"
+            if info.get("free_bytes") is not None
+            else "未知"
+        )
+        lay.addWidget(
+            label(
+                f"媒体目录：{info['media_root']}（账本：{info['ledger_status']}）\n"
+                f"已核验成片：{mb(info['verified_bytes'])}   ·   活跃任务：{mb(info['active_bytes'])}   ·   "
+                f"可安全回收：{mb(info['reclaimable_bytes'])}   ·   剩余空间：{free_txt}",
+                "teal" if info["ledger_status"] != "unreadable" else "alert",
+                True,
+            )
+        )
+        lay.addWidget(label(info["retention_note"], "muted", True))
+        lst = W.QListWidget()
+        lst.setSelectionMode(W.QAbstractItemView.MultiSelection)
+        for c in info["candidates"]:
+            item = W.QListWidgetItem(
+                f"{c['run_id'][:12]} [{c['state']}] {mb(c['bytes'])} · {c['reason']}"
+            )
+            item.setData(C.Qt.UserRole, c["run_id"])
+            lst.addItem(item)
+        lay.addWidget(lst, 1)
+
+        def do_reclaim() -> None:
+            rids = [item.data(C.Qt.UserRole) for item in lst.selectedItems()]
+            if not rids:
+                return
+            if (
+                W.QMessageBox.question(
+                    dlg,
+                    "确认移入回收站",
+                    f"将所选 {len(rids)} 个终态运行的原始尝试目录（aNNN）移入回收站？\n"
+                    "已核验成片（verified/）、verify.json 与 SQLite 账本均保留。",
+                    W.QMessageBox.Yes | W.QMessageBox.No,
+                    W.QMessageBox.No,
+                )
+                != W.QMessageBox.Yes
+            ):
+                return
+            res = reclaim_runs(media_root, rids, confirm=True)
+            if res["reclaimed_ids"]:
+                W.QMessageBox.information(
+                    dlg,
+                    "回收完成",
+                    f"已移入回收站 {len(res['reclaimed_ids'])} 项（约 {mb(res['reclaimed_bytes'])}）。",
+                )
+                dlg.accept()
+            else:
+                W.QMessageBox.warning(
+                    dlg,
+                    "未执行回收",
+                    f"未能回收所选项目（{res.get('error') or '已跳过'}），原文件均已保留。",
+                )
+
+        btns = W.QHBoxLayout()
+        reclaim_btn = button("回收所选原片/临时素材", do_reclaim)
+        reclaim_btn.setEnabled(bool(info["candidates"]))
+        btns.addWidget(reclaim_btn)
+        btns.addStretch()
+        btns.addWidget(button("关闭", dlg.accept, "primary"))
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def _load_p1_config(self) -> dict:
+        if self.runtime and isinstance(self.runtime.cfg, dict) and self.runtime.cfg:
+            return self.runtime.cfg
+        try:
+            return cli.load_config(cli.ROOT / "recorder" / "config.toml")
+        except OSError:
+            return {}
+
+    def _update_auth_button(self, needs_attention: bool) -> None:
+        role = "primary" if needs_attention else ""
+        if self.auth_btn.objectName() != role:
+            self.auth_btn.setObjectName(role)
+            self.auth_btn.style().unpolish(self.auth_btn)
+            self.auth_btn.style().polish(self.auth_btn)
+
+    def _apply_auth_saved(self) -> None:
+        self._update_auth_button(False)
+        if self.offline:
+            self.status.setText("本地凭据已保存；退出离线预览后正式启动即可生效。")
+            return
+        if self.runtime and self.runtime.running:
+            self.runtime.auth_error = ""
+            self.runtime.next_fetch = 0
+            self.status.setText("新凭据已保存，正在进行的录制不受影响，正在重新同步节目表…")
+            return
+        if self.runtime is not None:
+            self.shutdown_runtime()
+            self.runtime = None
+            self._shutdown_runtime = None
+        self.reload()
+
+    def auth_setup(self) -> None:
+        cfg = self._load_p1_config()
+        auth_path = cli._auth_path(cfg)
+        securetoken_url = str(
+            cfg.get("credential", {}).get(
+                "securetoken_url", "https://securetoken.googleapis.com/v1/token"
+            )
+        )
+        cur = inspect_auth_file(auth_path)
+        dlg = W.QDialog(self)
+        dlg.setWindowTitle("账号接入 / 重新授权")
+        dlg.setMinimumWidth(520)
+        lay = W.QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lay.addWidget(
+            label(
+                f"当前状态：{cur['status']}  （文件：{auth_path}）\n"
+                "安全边界：本工具不收集密码、不代跑登录，仅保存你本人登录产生的本地续期凭据，绝不在日志或界面回显原文。",
+                "muted",
+                True,
+            )
+        )
+        step1 = W.QHBoxLayout()
+        step1.addWidget(label("第 1 步：在系统浏览器亲自登录官方账号", "teal"))
+        step1.addStretch()
+        step1.addWidget(
+            button(
+                "打开官方登录页",
+                lambda: G.QDesktopServices.openUrl(C.QUrl(OFFICIAL_LOGIN_URL)),
+            )
+        )
+        lay.addLayout(step1)
+        lay.addWidget(
+            label(
+                "第 2 步：导入 JSON（浏览器 DevTools → Application → IndexedDB → firebaseLocalStorageDb），或分别粘贴 refresh_token 与 api_key：",
+                "muted",
+                True,
+            )
+        )
+        json_box = W.QLineEdit()
+        json_box.setEchoMode(W.QLineEdit.Password)
+        json_box.setPlaceholderText("可选：直接粘贴单行 JSON（输入已遮罩）")
+        file_row = W.QHBoxLayout()
+        file_row.addWidget(json_box, 1)
+
+        def pick_file() -> None:
+            picked, _ = W.QFileDialog.getOpenFileName(
+                dlg, "选择本地 JSON 文件", "", "JSON Files (*.json);;All Files (*)"
+            )
+            if not picked:
+                return
+            try:
+                rt, ak = parse_auth_file(picked)
+            except CredentialError as exc:
+                W.QMessageBox.warning(
+                    dlg,
+                    "导入失败",
+                    f"无法解析所选文件（{exc.kind.value}），请确认文件包含有效的 refresh_token 与 api_key。",
+                )
+                return
+            rt_edit.setText(rt)
+            ak_edit.setText(ak)
+            json_box.clear()
+            hint_lbl.setText("已从本地文件提取凭据（输入框已遮罩），请点击「验证并保存」。")
+
+        file_row.addWidget(button("从 JSON 文件导入…", pick_file))
+        lay.addLayout(file_row)
+
+        rt_edit = W.QLineEdit()
+        rt_edit.setEchoMode(W.QLineEdit.Password)
+        rt_edit.setPlaceholderText("refresh_token（输入已遮罩）")
+        ak_edit = W.QLineEdit()
+        ak_edit.setEchoMode(W.QLineEdit.Password)
+        ak_edit.setPlaceholderText("公开 Firebase api_key（输入已遮罩）")
+        lay.addWidget(rt_edit)
+        lay.addWidget(ak_edit)
+
+        skip_verify = W.QCheckBox("跳过联网校验（仅做格式校验并离线保存）")
+        lay.addWidget(skip_verify)
+        hint_lbl = label("", "alert", True)
+        lay.addWidget(hint_lbl)
+
+        def save_auth() -> None:
+            raw_json = json_box.text().strip()
+            try:
+                if raw_json:
+                    rt, ak = parse_auth_input(raw_json)
+                else:
+                    rt, ak = rt_edit.text(), ak_edit.text()
+            except CredentialError as exc:
+                hint_lbl.setText(f"输入格式无效（{exc.kind.value}），请检查后重试。")
+                return
+            do_verify = not skip_verify.isChecked()
+            force = False
+            if not do_verify and inspect_auth_file(auth_path)["status"] in (
+                "ready",
+                "expired",
+            ):
+                if (
+                    W.QMessageBox.question(
+                        dlg,
+                        "覆盖已有有效凭据",
+                        "当前已存在有效本地凭据，跳过校验将直接覆盖它。确定继续？",
+                        W.QMessageBox.Yes | W.QMessageBox.No,
+                        W.QMessageBox.No,
+                    )
+                    != W.QMessageBox.Yes
+                ):
+                    return
+                force = True
+            try:
+                setup_auth_state(
+                    auth_path,
+                    securetoken_url,
+                    refresh_token=rt,
+                    api_key=ak,
+                    verify=do_verify,
+                    force=force,
+                )
+            except CredentialError as exc:
+                msg = _AUTH_ERROR_MESSAGES.get(
+                    exc.kind.value, f"验证或保存失败（{exc.kind.value}），原有凭据未被修改。"
+                )
+                hint_lbl.setText(msg)
+                return
+            json_box.clear()
+            rt_edit.clear()
+            ak_edit.clear()
+            dlg.accept()
+            self._apply_auth_saved()
+
+        btns = W.QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(button("取消", dlg.reject))
+        btns.addWidget(button("验证并保存", save_auth, "primary"))
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def doctor_dialog(self) -> None:
+        cfg = self._load_p1_config()
+        report = run_doctor(cfg, deep=True, check_desktop=True)
+        summary_map = {
+            "ready": "可录（全部必选与可选检查通过）",
+            "limited": "受限（必选检查通过，但存在非阻断警告）",
+            "blocked": "不可录（存在必选失败项，请按提示修复）",
+        }
+        dlg = W.QDialog(self)
+        dlg.setWindowTitle("环境自检")
+        dlg.setMinimumWidth(560)
+        lay = W.QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lay.addWidget(
+            label(
+                f"综合结论：{summary_map.get(report['summary'], report['summary'])}\n"
+                f"工具根：{report['tools_root']} ({report['tools_source']})",
+                "teal" if report["ok"] else "alert",
+                True,
+            )
+        )
+        lines = []
+        for c in report["checks"]:
+            row = f"[{c['status']}] {c['name']}: {c['detail']}"
+            if c["hint"]:
+                row += f"\n    建议：{c['hint']}"
+            lines.append(row)
+        box = W.QTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText("\n".join(lines))
+        box.setMinimumHeight(260)
+        lay.addWidget(box, 1)
+        btns = W.QHBoxLayout()
+        btns.addWidget(button("打开账号接入…", lambda: (dlg.accept(), self.auth_setup())))
+        btns.addStretch()
+        btns.addWidget(button("关闭", dlg.accept, "primary"))
+        lay.addLayout(btns)
+        dlg.exec()
+
+    def reload(self) -> None:
+        if getattr(self.p, "recovery_needed", False):
+            self.status.setText("预约计划文件无法解析，原文件未改动；请点击“恢复计划文件…”先备份再新建。")
+            self.recover_btn.setVisible(True)
+            return
+        if self.offline:
+            return
+        if not self.runtime:
+            try:
+                self.runtime = production(self.p)
+            except CredentialError as exc:
+                self._update_auth_button(True)
+                self.status.setText(
+                    _AUTH_ERROR_MESSAGES.get(
+                        exc.kind.value,
+                        f"账号状态异常（{exc.kind.value}）· 请点击「账号接入」配置本地凭据",
+                    )
+                )
+                return
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                LookupError,
+                TypeError,
+                AttributeError,
+                ImportError,
+            ) as exc:
+                self.status.setText(
+                    f"启动失败（{type(exc).__name__}）· 请点击「环境自检」检查配置与依赖后刷新"
+                )
+                return
+        self._update_auth_button(bool(getattr(self.runtime, "auth_error", "")))
+        self.runtime.next_fetch = 0
+        self.runtime.next_info.clear()
+        self.status.setText("正在更新节目表…")
+        if self._refresh_ledger(force=True):
+            self.render()
+
+    def pulse(self) -> None:
+        r = self.runtime
+        if not r:
+            return
+        before = self.p._last
+        try:
+            r.step(int(time.time()))
+        except OSError:
+            self.status.setText("无法保存预约，请检查磁盘空间和写入权限")
+            return
+        if self.quitting and not r.running:
+            W.QApplication.quit()
+            return
+        self._update_auth_button(bool(getattr(r, "auth_error", "")))
+        self.status.setText(
+            r.power_error
+            or r.sync + (f" · {len(r.missing)} 场出演信息未同步" if r.missing else "")
+        )
+        self.health.setText(r.health)
+        ledger_changed = self._refresh_ledger()
+        if before != self.p._last or ledger_changed:
+            self.render()
+        elif self.key and self.key in r.running:
+            self.select(self.table.currentRow())
+
+    def notify(self) -> None:
+        notes = [n for n in self.p.notices if n["id"] not in self.notice_ids]
+        self.notice_ids = {n["id"] for n in self.p.notices}
+        if notes and self.tray:
+            self.tray.showMessage(
+                notes[0]["title"] + (f" 等 {len(notes)} 条" if len(notes) > 1 else ""),
+                notes[0]["body"][:180],
+            )
+
+    def restore(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def install_tray(self) -> None:
+        if not W.QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = W.QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip("NATSLIVE Recorder")
+        menu = W.QMenu(self)
+        menu.addAction("打开节目表", self.restore)
+        menu.addAction("完全退出", self.quit_app)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: (
+                self.restore()
+                if reason in (W.QSystemTrayIcon.Trigger, W.QSystemTrayIcon.DoubleClick)
+                else None
+            )
+        )
+        self.tray.messageClicked.connect(lambda: (self.restore(), self.switch(3)))
+        self.tray.show()
+
+    def shutdown_runtime(self) -> None:
+        runtime = self.runtime
+        if runtime is None or runtime is self._shutdown_runtime:
+            return
+        self._shutdown_runtime = runtime
+        runtime.shutdown()
+
+    def quit_app(self) -> None:
+        if (
+            any(t.phase in PENDING for t in self.p.tasks.values())
+            and W.QMessageBox.question(
+                self,
+                "完全退出",
+                "退出会中断录制，并暂停等待直至下次启动。确定退出？",
+                W.QMessageBox.Yes | W.QMessageBox.No,
+                W.QMessageBox.No,
+            )
+            != W.QMessageBox.Yes
+        ):
+            return
+        self.quitting = True
+        if self.runtime:
+            self.shutdown_runtime()
+            if self.runtime.running:
+                self.status.setText("正在保存素材并退出…")
+                self.setEnabled(False)
+                return
+        W.QApplication.quit()
+
+    def closeEvent(self, event: G.QCloseEvent) -> None:
+        if self.offline or self.quitting:
+            event.accept()
+            return
+        event.ignore()
+        if not self.tray:
+            self.quit_app()
+            return
+        self.hide()
+        if not self.p.tip:
+            self.tray.showMessage("仍在后台运行", "点击托盘图标返回；右键可完全退出。")
+            self.p.tip = True
+            try:
+                self.p.save()
+            except OSError:
+                self.p.tip = False
+                self._save_failed()

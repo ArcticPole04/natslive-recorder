@@ -1,0 +1,42 @@
+NATSLIVE Recorder
+Copyright (c) 2026 ArcticPole04
+
+NATSLIVE Recorder is an unofficial personal-use project. It is not affiliated
+with, endorsed by, or sponsored by NATSLIVE or its operators. Users are
+responsible for complying with applicable platform terms and laws and for
+using only accounts and content they are authorized to access. Recorded
+material is for personal retention and must not be redistributed.
+
+Third-party software and components
+==================================
+The source tree does not bundle the packages or executables listed below.
+Install or obtain them separately and comply with their respective licenses.
+
+- PySide6-Essentials 6.12.0 / shiboken6 6.12.0 ("Qt for Python", The Qt Company)
+  License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+  Home: https://pyside.org
+
+- psutil 7.2.2 (Giampaolo Rodola)
+  License: BSD-3-Clause
+  Home: https://github.com/giampaolo/psutil
+
+- Streamlink 8.6.3
+  License: BSD-2-Clause
+  Home: https://github.com/streamlink/streamlink
+
+- N_m3u8DL-RE 0.6.0
+  License: MIT (see the upstream repository for the exact license text)
+  Home: https://github.com/nilaoda/N_m3u8DL-RE
+
+- FFmpeg / FFprobe (external executables; not part of this repository)
+  License: depends on the build (LGPL and/or GPL); see the license of the
+  build you obtain.
+  Home: https://ffmpeg.org/legal.html
+
+Test fixtures
+=============
+The synthetic playlists and short synthetic MPEG-TS segments under
+`tests/fixtures/` were created for local offline loopback tests of this
+project. They contain no real platform recordings, account material, or
+signed URLs. Expected SHA-256 values are listed in
+`tests/fixtures/SHA256SUMS`.

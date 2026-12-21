@@ -1,0 +1,46 @@
+# 本地私有笔记与草稿（不提交）
+*.local.md
+
+# 原始输入、私有凭据与个人数据（不提交）
+private_inputs/
+auth_state*.json
+*.key
+*.pem
+*.p12
+.env
+credentials*
+cookies*
+*token*
+
+# Python 缓存、打包与临时目录
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.scratch/
+_tmp/
+tmp/
+
+# 运行状态、本地工具链与录制媒体
+/tools/
+media/
+state/
+logs/
+*.ts
+*.m3u8
+*.mov
+*.mp4
+*.mkv
+*.webm
+*.avi
+debug.log
+*.log
+*.log.tmp
+
+# 受控合成测试夹具（必须纳入版本库）
+!tests/fixtures/
+!tests/fixtures/**

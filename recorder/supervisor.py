@@ -1,0 +1,212 @@
+"""One bounded attempt loop for CLI, monitoring and diagnostics."""
+from __future__ import annotations
+
+import math
+import queue
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .backend import EngineError, build_nm3u8dl_cmd, capture, clean_transient, prepare_vod
+from .credential import CredentialError
+from .retry import RetryError
+from .util import build_logger, error_record, utc_stamp, write_json_atomic
+
+LOG = build_logger("recorder.supervisor")
+
+
+@dataclass
+class SupervisorConfig:
+    live_backend: str = "streamlink"
+    vod_backend: str = "n_m3u8dl_re"
+    streamlink_pythonpath: str = ""
+    n_m3u8dl_exe: str = ""
+    streamlink_retry_streams: int = 2
+    streamlink_retry_max: int = 3
+    streamlink_segment_attempts: int = 12
+    streamlink_playlist_reload_attempts: int = 10
+    streamlink_segment_threads: int = 1
+    n_m3u8dl_retry_count: int = 20
+    restart_max: int = 10
+    restart_base_s: float = 2.0
+    restart_cap_s: float = 30.0
+    poll_interval_s: float = 0.2
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    startup_timeout_s: float = 90
+    stall_timeout_s: float = 90
+    max_runtime_s: float = 14400
+
+    def validate(self):
+        for value in (self.startup_timeout_s, self.stall_timeout_s, self.max_runtime_s, self.poll_interval_s):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("INVALID_TIMEOUT")
+        if not (0 <= self.restart_max <= 50 and 1 <= self.streamlink_segment_threads <= 10
+                and 1 <= self.streamlink_segment_attempts <= 100 and 1 <= self.streamlink_playlist_reload_attempts <= 100
+                and 1 <= self.n_m3u8dl_retry_count <= 100 and 0 <= self.restart_base_s <= self.restart_cap_s <= 300):
+            raise ValueError("INVALID_RETRY_BUDGET")
+
+
+# Kept for legacy, isolated research scripts. Production uses the instrumented worker.
+def build_streamlink_cmd(cfg: SupervisorConfig, url: str, out_path: Path) -> list[str]:
+    forbidden = {"authorization", "x-authorization", "cookie"}
+    cmd = [
+        sys.executable, "-m", "streamlink",
+        "--retry-streams", str(cfg.streamlink_retry_streams),
+        "--retry-max", str(max(1, cfg.streamlink_retry_max)),
+        "--stream-segment-attempts", str(cfg.streamlink_segment_attempts),
+        "--hls-playlist-reload-attempts", str(cfg.streamlink_playlist_reload_attempts),
+        "--stream-segment-threads", str(cfg.streamlink_segment_threads),
+        "--stream-timeout", "30",
+        "--skip",
+    ]
+    for k, v in cfg.extra_headers.items():
+        if k.lower() in forbidden:
+            continue  # media requests never carry credentials on the command line
+        cmd += ["--http-header", f"{k}={v}"]
+    cmd += ["-o", str(out_path), url, "best"]
+    return cmd
+
+
+def bounded_resolve(fn, timeout):
+    """Control-plane I/O can finish after timeout but can never start a recorder."""
+    response = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            response.put((fn(), None))
+        except Exception as exc:
+            response.put((None, exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        value, error = response.get(timeout=max(0, timeout))
+    except queue.Empty:
+        raise subprocess.TimeoutExpired("resolve", timeout) from None
+    if error is not None:
+        raise error
+    return value
+
+
+class Supervisor:
+    def __init__(self, resolver, mode, cfg, out_dir, task_name, log_dir=None, *,
+                 note=None, request=None, assertion=None, reuse=None):
+        self.resolver = resolver
+        self.mode = mode
+        self.cfg = cfg
+        self.task_name = task_name
+        self.note = note or (lambda item: None)
+        self.request = request
+        self.quality = request["quality"] if request else "best"
+        self.assertion = assertion
+        self.reuse = reuse
+        self.out_dir = Path(out_dir).resolve()
+        if request is None:  # standalone diagnostics must also be isolated
+            self.out_dir = self.out_dir / "runs" / uuid.uuid4().hex
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.stop_event = threading.Event()
+        self.child_pid = self._proc = None
+        self.bounds = (None, None)
+
+    def run(self, max_runtime_s=None):
+        self.cfg.validate()
+        limit = self.cfg.max_runtime_s if max_runtime_s is None else float(max_runtime_s)
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError("INVALID_RUNTIME")
+        start = time.monotonic()
+        deadline = start + limit
+        attempts, previous, reason = [], None, "STOPPED"
+        for n in range(self.cfg.restart_max + 1):
+            if self.stop_event.is_set():
+                reason = "STOPPED"
+                break
+            if time.monotonic() >= deadline:
+                reason = "RUNTIME_LIMIT"
+                break
+            directory = self.out_dir / f"a{n:03d}"
+            directory.mkdir(exist_ok=False)
+            t0 = time.monotonic()
+            item = dict(attempt=n, started_at=utc_stamp(), exit_code=None, reason="RESOLVING",
+                        stage="resolve", output=str(directory / "capture.ts"))
+            self.note(item)
+            try:
+                open_until = min(deadline, t0 + self.cfg.startup_timeout_s)
+                desc = bounded_resolve(self.resolver, open_until - time.monotonic())
+                camera = str(desc.streaming_type).casefold().replace("_", "-")
+                item["camera"] = camera
+                if desc.mode != self.mode or (self.request and (str(desc.episode_id) != self.request["episode"]
+                       or (camera != self.request["camera"] and not
+                           (self.request["camera"] == "main" and camera == "unknown" and self.mode == "live")))):
+                    raise EngineError("SOURCE_TARGET_MISMATCH")
+                self.bounds = (getattr(desc, "started_at", None), getattr(desc, "ended_at", None))
+                plan = None
+                if self.mode == "vod":
+                    item["stage"] = "plan"
+                    plan = prepare_vod(self.cfg, desc.url, self.quality, self.assertion,
+                                       max(0, open_until - time.monotonic()))
+                    if n == 0 and self.reuse is not None:
+                        previous = self.reuse(plan["plan_sha256"])
+                item["stage"] = "start"
+                if previous:
+                    item.update(reason="ALREADY_COMPLETE", plan_sha256=plan["plan_sha256"])
+                elif self.stop_event.is_set():
+                    item["reason"] = "STOPPED"
+                else:
+                    capture(self, directory, desc, item, deadline, plan, open_until=open_until)
+            except subprocess.TimeoutExpired as exc:
+                item["reason"] = "RUNTIME_LIMIT" if time.monotonic() >= deadline else "RESOLVE_TIMEOUT"
+                item["error"] = error_record(exc)
+                LOG.warning("attempt %d failed at %s: %s: %s", n, item.get("stage"),
+                            item["error"]["type"], item["error"]["message"])
+            except CredentialError as exc:
+                item["reason"] = exc.kind.value
+                item["error"] = error_record(exc)
+                LOG.warning("attempt %d failed at %s: %s: %s", n, item.get("stage"),
+                            item["error"]["type"], item["error"]["message"])
+            except RetryError as exc:
+                # The inner request policy has already spent its own retry budget.
+                item["reason"] = exc.kind
+                item["error"] = error_record(exc)
+                LOG.warning("attempt %d failed at %s: %s: %s", n, item.get("stage"),
+                            item["error"]["type"], item["error"]["message"])
+            except EngineError as exc:
+                item["reason"] = str(exc)
+                item["error"] = error_record(exc)
+                LOG.error("attempt %d failed at %s: %s: %s (%s)", n, item.get("stage"),
+                          item["error"]["type"], item["error"]["message"], item["error"]["location"])
+            except (OSError, ValueError, RuntimeError) as exc:
+                item["reason"] = "FAILED_" + type(exc).__name__
+                item["error"] = error_record(exc)
+                LOG.error("attempt %d failed at %s: %s: %s (%s)", n, item.get("stage"),
+                          item["error"]["type"], item["error"]["message"], item["error"]["location"])
+            finally:
+                item.update(seconds=round(time.monotonic() - t0, 3), ended_at=utc_stamp())
+                clean_transient(directory)
+                self.note(item)
+                write_json_atomic(directory / "attempt.json", item)
+            attempts.append(item)
+            reason = item["reason"]
+            retryable = reason in {"STALLED", "STARTUP_TIMEOUT", "BACKEND_EXIT", "WORKER_EXCEPTION", "NO_PRODUCT"}
+            if not retryable or n == self.cfg.restart_max:
+                break
+            delay = min(self.cfg.restart_base_s * (2 ** n), self.cfg.restart_cap_s,
+                        max(0, deadline - time.monotonic()))
+            if self.stop_event.wait(delay):
+                reason = "STOPPED"
+                break
+        result = dict(task=self.task_name, mode=self.mode, attempts=attempts, reason=reason,
+                      restarts=max(0, len(attempts)-1), stopped=self.stop_event.is_set(),
+                      timed_out=reason == "RUNTIME_LIMIT", seconds=round(time.monotonic() - start, 3),
+                      work_dir=str(self.out_dir), previous=previous)
+        write_json_atomic(self.out_dir / "supervisor.json", result)
+        return result
+
+    def terminate(self):
+        self.stop_event.set()
+
+    def kill_child(self):
+        if self._proc and self._proc.poll() is None:
+            self._proc.kill()

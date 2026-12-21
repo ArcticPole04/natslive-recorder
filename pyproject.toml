@@ -1,0 +1,25 @@
+[project]
+name = "natslive-recorder"
+version = "0.1.0"
+description = "Unofficial Windows local live & VOD recorder for NATSLIVE with PySide6 desktop UI, CLI, and SQLite ledger verification."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "ArcticPole04" },
+]
+keywords = ["natslive", "recorder", "livestream", "vod", "windows", "pyside6", "streamlink", "sqlite"]
+dependencies = [
+  "PySide6-Essentials==6.12.0",
+  "psutil==7.2.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/ArcticPole04/natslive-recorder"
+Repository = "https://github.com/ArcticPole04/natslive-recorder"
+Issues = "https://github.com/ArcticPole04/natslive-recorder/issues"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["tests/fixtures"]

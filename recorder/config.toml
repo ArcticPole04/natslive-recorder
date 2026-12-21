@@ -1,0 +1,47 @@
+# NATSLIVE Recorder configuration
+
+[paths]
+media_root = "media"
+auth_state = "private_inputs/auth_state.json"
+work_dir = "state"
+log_dir = "logs"
+
+[credential]
+securetoken_url = "https://securetoken.googleapis.com/v1/token"
+refresh_margin_s = 600
+
+[source]
+graphql_url = "https://api.natslive.jp/api/graphql"
+rest_base = "https://api.natslive.jp/api/v2"
+app_version = "261104"
+os_version = "34"
+cdid = "android:p1-recorder"
+version_code = "1001006"
+device = "Pixel"
+carrier = ""
+extra = ""
+
+[supervisor]
+live_backend = "streamlink"
+vod_backend = "n_m3u8dl_re"
+streamlink_pythonpath = "tools/streamlink-8.6.3"
+n_m3u8dl_exe = "tools/nm3u8dl-0.6.0/N_m3u8DL-RE.exe"
+streamlink_retry_streams = 2
+streamlink_retry_max = 3
+streamlink_segment_attempts = 12
+streamlink_playlist_reload_attempts = 10
+streamlink_segment_threads = 1
+n_m3u8dl_retry_count = 20
+restart_max = 10
+max_concurrent = 2
+max_runtime_s = 14400
+startup_timeout_s = 90
+stall_timeout_s = 90
+restart_base_s = 2.0
+restart_cap_s = 30.0
+
+[verify]
+# Diagnostic-only tolerance used exclusively by manual `python -m recorder.cli verify`.
+# Production archive evidence (`recorder/evidence.py`) always uses a fixed 0.5 factor
+# and cannot be loosened via config.
+duration_tolerance_factor = 0.5

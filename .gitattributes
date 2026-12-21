@@ -1,0 +1,13 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+# Windows batch scripts require CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Binary fixtures and media assets
+*.ts binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
