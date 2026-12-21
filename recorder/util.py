@@ -1,11 +1,13 @@
 """Shared helpers: atomic writes, hashing, redacted JSON logging."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import re
+import stat
 import sys
 import time
 import traceback
@@ -73,18 +75,230 @@ def read_json(path: str | Path) -> dict:
         return json.load(f)
 
 
-def write_json_atomic(path: str | Path, data: dict, *, compact=False) -> None:
+_BROAD_WINDOWS_SIDS = frozenset({
+    "S-1-1-0",       # Everyone
+    "S-1-5-11",      # NT AUTHORITY\Authenticated Users
+    "S-1-5-32-545",  # BUILTIN\Users
+})
+
+
+def _windows_current_user_sid() -> str:
+    import ctypes.wintypes as wt
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+    advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+    advapi32.OpenProcessToken.restype = wt.BOOL
+    advapi32.GetTokenInformation.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    advapi32.GetTokenInformation.restype = wt.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wt.BOOL
+
+    h_token = wt.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(h_token)):
+        raise OSError(f"OpenProcessToken failed err={ctypes.get_last_error()}")
+    try:
+        needed = wt.DWORD(0)
+        advapi32.GetTokenInformation(h_token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise OSError(f"GetTokenInformation size failed err={ctypes.get_last_error()}")
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(h_token, 1, buf, needed.value, ctypes.byref(needed)):
+            raise OSError(f"GetTokenInformation failed err={ctypes.get_last_error()}")
+        sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+        str_ptr = wt.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(str_ptr)):
+            raise OSError(f"ConvertSidToStringSidW failed err={ctypes.get_last_error()}")
+        try:
+            return str(str_ptr.value)
+        finally:
+            kernel32.LocalFree(str_ptr)
+    finally:
+        kernel32.CloseHandle(h_token)
+
+
+def restrict_path_acl(path: str | Path, *, is_dir: bool = False) -> None:
+    """Restrict a sensitive directory or file to owner (+ SYSTEM/Administrators on Windows)."""
     p = Path(path)
+    if os.name != "nt":
+        os.chmod(p, 0o700 if is_dir else 0o600)
+        return
+    import ctypes.wintypes as wt
+
+    user_sid = _windows_current_user_sid()
+    sddl = (
+        f"D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        if is_dir
+        else f"D:P(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;FA;;;BA)"
+    )
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wt.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wt.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wt.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wt.LPWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wt.DWORD
+
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        raise OSError(f"ConvertStringSecurityDescriptorToSecurityDescriptorW failed err={ctypes.get_last_error()}")
+    try:
+        present, defaulted = wt.BOOL(), wt.BOOL()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)) or not present.value:
+            raise OSError("GetSecurityDescriptorDacl failed")
+        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=0x4 | PROTECTED_DACL_SECURITY_INFORMATION=0x80000000
+        rc = advapi32.SetNamedSecurityInfoW(str(p), 1, 0x00000004 | 0x80000000, None, None, dacl, None)
+        if rc != 0:
+            raise OSError(f"SetNamedSecurityInfoW failed rc={rc}")
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def inspect_path_acl_broad_access(path: str | Path) -> tuple[bool, list[str]]:
+    """Read-only check whether broad local groups (Users/Authenticated Users/Everyone) hold allow ACEs.
+
+    Returns (has_broad_access, list_of_broad_principals).
+    """
+    p = Path(path)
+    if os.name != "nt":
+        mode = stat.S_IMODE(p.stat().st_mode)
+        broad = []
+        if mode & 0o070:
+            broad.append("group")
+        if mode & 0o007:
+            broad.append("other")
+        return bool(broad), broad
+
+    import ctypes.wintypes as wt
+
+    class _ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_ = [("AceCount", wt.DWORD), ("AclBytesInUse", wt.DWORD), ("AclBytesFree", wt.DWORD)]
+
+    class _ACE_HEADER(ctypes.Structure):
+        _fields_ = [("AceType", wt.BYTE), ("AceFlags", wt.BYTE), ("AceSize", wt.WORD)]
+
+    class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+        _fields_ = [("Header", _ACE_HEADER), ("Mask", wt.DWORD), ("SidStart", wt.DWORD)]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, wt.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wt.DWORD
+    advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, wt.DWORD]
+    advapi32.GetAclInformation.restype = wt.BOOL
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = wt.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wt.BOOL
+
+    dacl, sd = ctypes.c_void_p(), ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(str(p), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(sd))
+    if rc != 0:
+        raise OSError(f"GetNamedSecurityInfoW failed rc={rc}")
+    found: set[str] = set()
+    try:
+        if not dacl.value:
+            return True, ["S-1-1-0"]
+        asi = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(dacl, ctypes.byref(asi), ctypes.sizeof(asi), 2):
+            raise OSError("GetAclInformation failed")
+        for i in range(asi.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not advapi32.GetAce(dacl, i, ctypes.byref(ace_ptr)):
+                continue
+            hdr = _ACE_HEADER.from_address(ace_ptr.value)
+            if hdr.AceType != 0:  # ACCESS_ALLOWED_ACE_TYPE
+                continue
+            sid_addr = ace_ptr.value + _ACCESS_ALLOWED_ACE.SidStart.offset
+            sptr = wt.LPWSTR()
+            if advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_addr), ctypes.byref(sptr)):
+                try:
+                    sid_str = str(sptr.value)
+                    if sid_str in _BROAD_WINDOWS_SIDS:
+                        found.add(sid_str)
+                finally:
+                    kernel32.LocalFree(sptr)
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+    return bool(found), sorted(found)
+
+
+def is_dedicated_private_dir(parent: str | Path, *, created_now: bool = False) -> bool:
+    """Return True only when parent is safe to lock down as a dedicated private directory."""
+    p = Path(parent).resolve(strict=False)
+    if p == Path(p.anchor):
+        return False
+    try:
+        if p == Path.home().resolve(strict=False):
+            return False
+    except OSError:
+        pass
+    try:
+        if p == Path.cwd().resolve(strict=False):
+            return False
+    except OSError:
+        pass
+    return created_now or p.name.lower() == "private_inputs"
+
+
+def write_json_atomic(path: str | Path, data: dict, *, compact=False, restrict_acl: bool = False) -> None:
+    p = Path(path)
+    parent_existed = p.parent.exists()
     p.parent.mkdir(parents=True, exist_ok=True)
+    if restrict_acl and is_dedicated_private_dir(p.parent, created_now=not parent_existed):
+        try:
+            restrict_path_acl(p.parent, is_dir=True)
+        except OSError as e:
+            raise StorageError(_classify_os_error(e), str(p.parent), str(e)) from e
     tmp = p.with_name(p.name + f".tmp{uuid.uuid4().hex}")
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=None if compact else 2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
+        if restrict_acl:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                # Harden tmp DACL BEFORE writing any secret bytes (zero exposure window even in shared/drive-root dirs).
+                restrict_path_acl(tmp, is_dir=False)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    fd = -1
+                    json.dump(data, f, ensure_ascii=False, indent=None if compact else 2)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        else:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, ensure_ascii=False, indent=None if compact else 2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
         _inject_fault()
         os.replace(tmp, p)
+        if restrict_acl:
+            restrict_path_acl(p, is_dir=False)
     except OSError as e:
         try:
             tmp.unlink(missing_ok=True)

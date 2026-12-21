@@ -17,7 +17,16 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .naming import _FileLock
-from .util import build_logger, redact_error, token_fingerprint, write_json_atomic
+from .util import (
+    StorageError,
+    build_logger,
+    inspect_path_acl_broad_access,
+    is_dedicated_private_dir,
+    redact_error,
+    restrict_path_acl,
+    token_fingerprint,
+    write_json_atomic,
+)
 
 Transport = Callable[[str, dict[str, str]], tuple[int, dict]]
 MAX_AUTH_INPUT_BYTES = 65536
@@ -153,7 +162,26 @@ class TokenManager:
                       max_refresh_attempts=max_refresh_attempts, backoff_base_s=backoff_base_s,
                       backoff_cap_s=backoff_cap_s)
         manager._file_backed = True
+        manager._harden_existing_acl()
         return manager
+
+    def _harden_existing_acl(self) -> None:
+        """Best-effort self-heal for pre-existing permissive auth files, dedicated parent dir, and lock file."""
+        p = self._save_path
+        targets: list[tuple[Path, bool]] = []
+        if is_dedicated_private_dir(p.parent, created_now=False):
+            targets.append((p.parent, True))
+        targets.append((p, False))
+        lock_path = p.with_suffix(p.suffix + ".refresh.lock")
+        if lock_path.exists():
+            targets.append((lock_path, False))
+        for target, is_dir in targets:
+            try:
+                broad, _ = inspect_path_acl_broad_access(target)
+                if broad:
+                    restrict_path_acl(target, is_dir=is_dir)
+            except OSError as exc:
+                self.log.warning("auth_state acl self-heal failed kind=%s", type(exc).__name__)
 
     def _save_locked(self) -> None:
         raw = dict(self._state.raw)
@@ -163,7 +191,7 @@ class TokenManager:
             "id_token_iat": self._state.id_token_iat,
             "obtained_at": self._state.obtained_at,
         })
-        write_json_atomic(self._save_path, raw)
+        write_json_atomic(self._save_path, raw, restrict_acl=True)
 
     # ---- token state ------------------------------------------------------
     def _valid(self, now: float | None = None) -> bool:
@@ -196,7 +224,19 @@ class TokenManager:
                 break
         try:
             lock = self._save_path.with_suffix(self._save_path.suffix + ".refresh.lock")
+            parent_existed = lock.parent.exists()
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            if is_dedicated_private_dir(lock.parent, created_now=not parent_existed):
+                try:
+                    restrict_path_acl(lock.parent, is_dir=True)
+                except OSError as exc:
+                    self.log.warning("auth_state dir acl hardening failed kind=%s", type(exc).__name__)
             with _FileLock(lock, timeout=30):
+                if lock.exists():
+                    try:
+                        restrict_path_acl(lock, is_dir=False)
+                    except OSError as exc:
+                        self.log.warning("auth_state lock acl hardening failed kind=%s", type(exc).__name__)
                 if getattr(self, "_file_backed", False):
                     current = self.from_file(self._save_path, self._url, self._margin, logger=self.log).state
                     with self._cv:
@@ -518,14 +558,22 @@ def setup_auth_state(
             "obtained_at": now,
         }
 
+    parent_existed = p.parent.exists()
     p.parent.mkdir(parents=True, exist_ok=True)
+    if is_dedicated_private_dir(p.parent, created_now=not parent_existed):
+        try:
+            restrict_path_acl(p.parent, is_dir=True)
+        except OSError as exc:
+            raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state acl failed: {type(exc).__name__}") from exc
     lock_path = p.with_suffix(p.suffix + ".refresh.lock")
     try:
         with _FileLock(lock_path, timeout=lock_timeout):
-            write_json_atomic(p, payload)
+            if lock_path.exists():
+                restrict_path_acl(lock_path, is_dir=False)
+            write_json_atomic(p, payload, restrict_acl=True)
     except TimeoutError as exc:
         raise CredentialError(CredentialErrorKind.TRANSIENT, "auth_state lock busy; retry shortly") from exc
-    except OSError as exc:
+    except (OSError, StorageError) as exc:
         raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state save failed: {type(exc).__name__}") from exc
 
     return {

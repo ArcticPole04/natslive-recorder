@@ -156,7 +156,7 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["summary"], "limited")
 
-    def test_window_exposes_auth_and_doctor_buttons_in_offline_preview(self):
+    def test_window_exposes_auth_and_doctor_buttons_disabled_in_offline_preview(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6 import QtWidgets as W
         from desktop.window import Window
@@ -166,8 +166,8 @@ class DoctorTests(unittest.TestCase):
         self.addCleanup(win.close)
         self.assertEqual(win.auth_btn.text(), "账号接入")
         self.assertEqual(win.doctor_btn.text(), "环境自检")
-        self.assertTrue(win.auth_btn.isEnabled())
-        self.assertTrue(win.doctor_btn.isEnabled())
+        self.assertFalse(win.auth_btn.isEnabled())
+        self.assertFalse(win.doctor_btn.isEnabled())
 
 
 if __name__ == "__main__":

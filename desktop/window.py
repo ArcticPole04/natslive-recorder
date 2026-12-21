@@ -150,8 +150,14 @@ class Window(W.QMainWindow):
         self.tabs[0].setChecked(True)
         top.addStretch()
         self.auth_btn = button("账号接入", self.auth_setup)
+        self.auth_btn.setEnabled(not offline)
+        if offline:
+            self.auth_btn.setToolTip("离线预览模式不读取或修改真实账号，请正式启动后使用")
         top.addWidget(self.auth_btn)
         self.doctor_btn = button("环境自检", self.doctor_dialog)
+        self.doctor_btn.setEnabled(not offline)
+        if offline:
+            self.doctor_btn.setToolTip("离线预览模式不探测真实运行环境，请正式启动后使用")
         top.addWidget(self.doctor_btn)
         top.addWidget(button("设置", self.settings))
         tools = W.QHBoxLayout()
@@ -838,6 +844,8 @@ class Window(W.QMainWindow):
         self.render()
 
     def reacquire(self) -> None:
+        if self.offline and self.runtime is None:
+            return
         if not self.key:
             return
         self._refresh_ledger(force=True)
@@ -990,6 +998,8 @@ class Window(W.QMainWindow):
         return entries
 
     def outputs(self) -> None:
+        if self.offline and self.runtime is None:
+            return
         if self._ledger_root() is None:
             return
         entries = self._output_entries()
@@ -1042,7 +1052,11 @@ class Window(W.QMainWindow):
                 names.takeItem(names.currentRow())
 
         lay.addWidget(button("移除选中的关注", remove))
-        lay.addWidget(button("存储与清理…", lambda: self.storage_dialog(dlg)))
+        storage_btn = button("存储与清理…", lambda: self.storage_dialog(dlg))
+        storage_btn.setEnabled(not self.offline)
+        if self.offline:
+            storage_btn.setToolTip("离线预览模式不访问或清理真实媒体目录，请正式启动后使用")
+        lay.addWidget(storage_btn)
 
         def save() -> None:
             try:
@@ -1073,6 +1087,13 @@ class Window(W.QMainWindow):
         dlg.exec()
 
     def storage_dialog(self, parent=None) -> None:
+        if self.offline:
+            W.QMessageBox.information(
+                parent or self,
+                "离线预览模式",
+                "当前为离线预览模式，不访问或清理真实媒体目录；请正式启动后再使用此功能。",
+            )
+            return
         cfg = self._load_p1_config()
         media_root = cli._media_root(cfg)
         info = inspect_storage(media_root)
@@ -1127,8 +1148,9 @@ class Window(W.QMainWindow):
             if res["reclaimed_ids"]:
                 W.QMessageBox.information(
                     dlg,
-                    "回收完成",
-                    f"已移入回收站 {len(res['reclaimed_ids'])} 项（约 {mb(res['reclaimed_bytes'])}）。",
+                    "回收请求已提交",
+                    f"已请求将 {len(res['reclaimed_ids'])} 项（约 {mb(res['reclaimed_bytes'])}）移入系统回收站。\n"
+                    "实际可恢复性取决于目标卷的 Windows 回收站策略与配额。",
                 )
                 dlg.accept()
             else:
@@ -1179,6 +1201,13 @@ class Window(W.QMainWindow):
         self.reload()
 
     def auth_setup(self) -> None:
+        if self.offline:
+            W.QMessageBox.information(
+                self,
+                "离线预览模式",
+                "当前为离线预览模式，不读取或修改真实账号凭据；请正式启动后再使用此功能。",
+            )
+            return
         cfg = self._load_p1_config()
         auth_path = cli._auth_path(cfg)
         securetoken_url = str(
@@ -1317,6 +1346,13 @@ class Window(W.QMainWindow):
         dlg.exec()
 
     def doctor_dialog(self) -> None:
+        if self.offline:
+            W.QMessageBox.information(
+                self,
+                "离线预览模式",
+                "当前为离线预览模式，不探测真实运行环境或写入探测文件；请正式启动后再使用此功能。",
+            )
+            return
         cfg = self._load_p1_config()
         report = run_doctor(cfg, deep=True, check_desktop=True)
         summary_map = {

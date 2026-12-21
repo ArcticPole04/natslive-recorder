@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .credential import inspect_auth_file
+from .util import inspect_path_acl_broad_access
 
 ROOT = Path(__file__).resolve().parents[1]
 LOW_SPACE_GB = 2.0
@@ -248,6 +249,65 @@ def run_doctor(cfg: dict, *, deep: bool = False, check_desktop: bool = False) ->
             "" if schema_ok else "凭据文件缺少 refresh_token/api_key 或无法解析，请重新运行账号接入。",
         )
     )
+    if auth_exists:
+        try:
+            broad, principals = inspect_path_acl_broad_access(auth)
+            checks.append(
+                _check(
+                    "auth_state_acl",
+                    "WARN" if broad else "OK",
+                    False,
+                    f"broad_access={','.join(principals)}" if broad else "restricted",
+                    "当前凭据文件仍可被本机其他用户读取或修改，请重新运行 auth-setup 或触发一次凭据加载以自动收紧权限。" if broad else "",
+                )
+            )
+        except OSError as exc:
+            checks.append(
+                _check(
+                    "auth_state_acl",
+                    "WARN",
+                    False,
+                    f"unreadable ({type(exc).__name__})",
+                    "无法读取凭据文件权限信息，请手工核对访问控制列表。",
+                )
+            )
+        try:
+            dir_broad, dir_principals = inspect_path_acl_broad_access(auth.parent)
+            checks.append(
+                _check(
+                    "auth_state_dir_acl",
+                    "WARN" if dir_broad else "OK",
+                    False,
+                    f"broad_access={','.join(dir_principals)}" if dir_broad else "restricted",
+                    "凭据所在目录对普通本机用户组可见或可写（父级若可写存在目录替换风险），建议使用专属目录并收紧目录权限。" if dir_broad else "",
+                )
+            )
+        except OSError as exc:
+            checks.append(
+                _check(
+                    "auth_state_dir_acl",
+                    "WARN",
+                    False,
+                    f"unreadable ({type(exc).__name__})",
+                    "无法读取凭据所在目录权限信息，请手工核对访问控制列表。",
+                )
+            )
+        lock_file = auth.with_suffix(auth.suffix + ".refresh.lock")
+        if lock_file.exists():
+            try:
+                lock_broad, lock_principals = inspect_path_acl_broad_access(lock_file)
+                if lock_broad:
+                    checks.append(
+                        _check(
+                            "auth_state_lock_acl",
+                            "WARN",
+                            False,
+                            f"broad_access={','.join(lock_principals)}",
+                            "凭据锁文件仍对普通本机用户组开放，下次凭据加载或保存时将自动收紧。",
+                        )
+                    )
+            except OSError:
+                pass
 
     # 6. media_root (H-08②) + deep write/hardlink + free space
     media = _resolve_cfg_path(_p(cfg, "paths", "media_root", "media"), "media")

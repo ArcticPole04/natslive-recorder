@@ -157,20 +157,30 @@ class F13StorageReclaimTests(unittest.TestCase):
         self.ledger = Ledger(self.media)
 
     def _seed_run(self, rid: str, state: str, *, with_verified: bool = False):
+        import hashlib
         req = {"episode": "100", "mode": "live", "camera": "main", "quality": "best"}
         work = self.media / "runs" / rid
         a0 = work / "a000"
         a0.mkdir(parents=True, exist_ok=True)
         (a0 / "capture.ts").write_bytes(b"0" * 4096)
         (work / "verify.json").write_text("{}", encoding="utf-8")
+        report: dict = {}
         if with_verified:
             vdir = self.media / "verified"
             vdir.mkdir(parents=True, exist_ok=True)
-            (vdir / f"{rid}.ts").write_bytes(b"1" * 4096)
+            vdata = b"1" * 4096
+            vfile = vdir / f"{rid}.ts"
+            vfile.write_bytes(vdata)
+            report = {
+                "status": "VERIFIED",
+                "product": str(vfile),
+                "product_bytes": len(vdata),
+                "product_sha256": hashlib.sha256(vdata).hexdigest(),
+            }
         with self.ledger.connection() as db:
             db.execute(
                 "INSERT INTO runs(run_id,target,mode,request,started,state,report,changed,dirty) VALUES(?,?,?,?,?,?,?,?,?)",
-                (rid, f"live:{rid[:4]}", "live", json.dumps(req), "2026-12-21T00:00:00Z", state, "{}", "2026-12-21T00:00:00Z", 0),
+                (rid, f"live:{rid[:4]}", "live", json.dumps(req), "2026-12-21T00:00:00Z", state, json.dumps(report), "2026-12-21T00:00:00Z", 0),
             )
 
     def test_inspect_and_reclaim_protects_active_and_evidence(self):

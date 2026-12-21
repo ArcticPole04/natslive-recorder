@@ -21,11 +21,13 @@ from typing import Any, Callable
 
 from .doctor import nearest_existing_dir
 from .ledger import read_ledger
+from .util import sha256_file
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ATTEMPT_DIR_RE = re.compile(r"^a\d{3}$")
 _ACTIVE_STATES = frozenset({"RUNNING", "PUBLISHING"})
-_TERMINAL_FAILED_STATES = frozenset({"FATAL", "INTERRUPTED", "LOST"})
+_TERMINAL_FAILED_STATES = frozenset({"FATAL", "INTERRUPTED"})
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -99,10 +101,99 @@ def _attempt_dirs(media_root: Path, rid: str) -> list[Path]:
     return out
 
 
+def _verified_artifact_valid(
+    root: Path,
+    rid: str,
+    row: dict[str, Any] | None,
+    attempts: list[Path],
+    *,
+    verify_hash: bool = True,
+) -> tuple[bool, str]:
+    """Verify verified/<rid>.ts exists, matches ledger size/SHA-256, and is independent of aNNN/."""
+    if not isinstance(row, dict) or row.get("state") != "VERIFIED":
+        return False, "not_verified"
+    report = row.get("report")
+    if not isinstance(report, dict):
+        return False, "verified_report_missing"
+    exp_bytes = report.get("product_bytes")
+    exp_sha = report.get("product_sha256")
+    if type(exp_bytes) is not int or exp_bytes <= 0:
+        return False, "verified_report_incomplete"
+    if not isinstance(exp_sha, str) or not _SHA256_RE.fullmatch(exp_sha):
+        return False, "verified_report_incomplete"
+
+    verified_dir = root / "verified"
+    vfile = verified_dir / f"{rid}.ts"
+    if _is_link_or_junction(verified_dir) or _is_link_or_junction(vfile) or not vfile.is_file():
+        return False, "verified_artifact_missing"
+    try:
+        expected_vdir = root.resolve() / "verified"
+        if not vfile.resolve().is_relative_to(expected_vdir):
+            return False, "verified_path_escape"
+        vst = vfile.stat()
+    except OSError:
+        return False, "verified_stat_failed"
+    if vst.st_size <= 0 or vst.st_size != exp_bytes:
+        return False, "verified_size_mismatch"
+
+    # Ensure verified/<rid>.ts is NOT the same inode (hardlink) as any file inside aNNN/
+    for att_dir in attempts:
+        if not att_dir.is_dir() or _is_link_or_junction(att_dir):
+            continue
+        for cur_root, dirs, files in os.walk(att_dir, followlinks=False):
+            r = Path(cur_root)
+            dirs[:] = [d for d in dirs if not _is_link_or_junction(r / d)]
+            for name in files:
+                fp = r / name
+                if _is_link_or_junction(fp):
+                    continue
+                try:
+                    fst = fp.stat()
+                except OSError:
+                    continue
+                if vst.st_ino and fst.st_ino and (vst.st_dev, vst.st_ino) == (fst.st_dev, fst.st_ino):
+                    return False, "verified_shares_inode_with_attempt"
+
+    if verify_hash:
+        try:
+            actual_sha = sha256_file(vfile)
+        except OSError:
+            return False, "verified_hash_read_failed"
+        if actual_sha.lower() != exp_sha.lower():
+            return False, "verified_hash_mismatch"
+
+    return True, "ok"
+
+
+def _query_recycle_bin_supported(path: Path) -> tuple[bool, int | None]:
+    """Query Windows Recycle Bin on target drive; returns (supported, item_count)."""
+    if sys.platform != "win32":
+        return False, None
+    import ctypes.wintypes as wt
+
+    class _SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+
+    drive = Path(path).resolve(strict=False).anchor
+    if not drive:
+        return False, None
+    info = _SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SHQueryRecycleBinW.argtypes = [wt.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
+    shell32.SHQueryRecycleBinW.restype = wt.LONG
+    hr = shell32.SHQueryRecycleBinW(drive, ctypes.byref(info))
+    return (hr == 0), (int(info.i64NumItems) if hr == 0 else None)
+
+
 def _move_to_trash(path: Path) -> None:
     """Move a directory to Windows Recycle Bin via SHFileOperationW. Never falls back to rmtree."""
     if sys.platform != "win32":
         raise OSError("recycle bin not supported on non-Windows platform")
+
+    supported, _ = _query_recycle_bin_supported(path)
+    if not supported:
+        raise OSError("recycle bin unavailable on target volume")
 
     class SHFILEOPSTRUCTW(ctypes.Structure):
         _fields_ = [
@@ -175,8 +266,8 @@ def inspect_storage(media_root: str | Path) -> dict[str, Any]:
                 other_runs_bytes += _dir_bytes(entry)
                 continue
             if state == "VERIFIED":
-                vfile = verified_dir / f"{rid}.ts"
-                if vfile.is_file() and not _is_link_or_junction(vfile):
+                v_ok, _v_reason = _verified_artifact_valid(root, rid, row, attempts, verify_hash=True)
+                if v_ok:
                     reclaimable_bytes += att_bytes
                     candidates.append(
                         {
@@ -184,7 +275,7 @@ def inspect_storage(media_root: str | Path) -> dict[str, Any]:
                             "state": state,
                             "bytes": att_bytes,
                             "attempt_dirs": [a.name for a in attempts],
-                            "reason": "已核验成片存在于 verified/，runs/<run_id>/aNNN/ 原片与分片可安全回收（保留 verify.json 与成片）",
+                            "reason": "已核验成片通过大小、哈希与独立性复核，runs/<run_id>/aNNN/ 原片与分片可安全回收（保留 verify.json 与成片）",
                             "safe_to_reclaim": True,
                         }
                     )
@@ -217,8 +308,9 @@ def inspect_storage(media_root: str | Path) -> dict[str, Any]:
         "other_runs_bytes": other_runs_bytes,
         "retention_note": (
             "录制会同时保留原始尝试目录（runs/<run_id>/aNNN/，含回放分片）与已核验成片（verified/<run_id>.ts），"
-            "因此成功录制通常占用约 2~3 倍空间。系统绝不自动删除原片或证据；仅在用户显式确认后将所选 aNNN 目录移入回收站，"
-            "并始终保留 verified/ 成片、verify.json 与 SQLite 账本。"
+            "因此成功录制通常占用约 2~3 倍空间。仅对成片完整性复核通过的 VERIFIED 以及 FATAL / INTERRUPTED 运行开放回收"
+            "（PARTIAL / UNKNOWN / LOST 与活跃任务均不入选）。系统绝不自动删除原片或证据；仅在用户显式确认后请求移入系统回收站"
+            "（实际可恢复性取决于目标卷的 Windows 回收站策略与配额），并始终保留 verified/ 成片、verify.json 与 SQLite 账本。"
         ),
         "candidates": candidates,
     }
@@ -274,10 +366,36 @@ def reclaim_runs(
             planned_ids.append(rid)
             planned_bytes += att_bytes
             continue
+        # Fresh pre-execution ledger & artifact re-verification (narrows the TOCTOU window before trash).
+        fresh_snap = read_ledger(root, run_ids=[rid])
+        if fresh_snap.get("status") != "ok":
+            skipped[rid] = f"ledger_{fresh_snap.get('status', 'unreadable')}"
+            continue
+        fresh_row = (fresh_snap.get("runs") or {}).get(rid)
+        fresh_state = fresh_row.get("state") if isinstance(fresh_row, dict) else "UNTRACKED"
+        if fresh_state == "VERIFIED":
+            v_ok, v_reason = _verified_artifact_valid(root, rid, fresh_row, attempts, verify_hash=True)
+            if not v_ok:
+                skipped[rid] = f"verified_recheck_failed:{v_reason}"
+                continue
+        elif fresh_state not in _TERMINAL_FAILED_STATES:
+            skipped[rid] = f"state_changed:{fresh_state}"
+            continue
         remover = trash_fn or _move_to_trash
         moved_bytes = 0
         failed_reason = ""
+        expected_run_anchor = root.resolve() / "runs" / rid
         for adir in attempts:
+            if _is_link_or_junction(adir) or not adir.is_dir():
+                failed_reason = "attempt_dir_invalid_or_link"
+                break
+            try:
+                if not adir.resolve().is_relative_to(expected_run_anchor):
+                    failed_reason = "attempt_dir_path_escape"
+                    break
+            except OSError:
+                failed_reason = "attempt_dir_stat_failed"
+                break
             b = _dir_bytes(adir)
             try:
                 remover(adir)
