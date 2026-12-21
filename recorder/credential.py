@@ -347,6 +347,8 @@ def parse_auth_file(path: str | Path) -> tuple[str, str]:
     p = Path(path)
     try:
         st = p.stat()
+    except FileNotFoundError as exc:
+        raise CredentialError(CredentialErrorKind.INVALID_STATE, "auth import file not found") from exc
     except OSError as exc:
         raise CredentialError(CredentialErrorKind.INVALID_STATE, "auth import file unreadable") from exc
     if not p.is_file():
@@ -358,6 +360,36 @@ def parse_auth_file(path: str | Path) -> tuple[str, str]:
     except (OSError, UnicodeError) as exc:
         raise CredentialError(CredentialErrorKind.INVALID_STATE, "auth import file unreadable") from exc
     return parse_auth_input(text)
+
+
+def describe_credential_error(err: CredentialError) -> str:
+    """Return a safe, human-readable Chinese explanation without echoing secrets or paths."""
+    msg = (err.args[0] if err.args and isinstance(err.args[0], str) else "").lower()
+    if "not found" in msg:
+        return "导入文件不存在，请检查文件路径是否正确。"
+    if "not a file" in msg:
+        return "指定路径不是普通文件，请传入具体的 JSON 文件路径。"
+    if "64 kb" in msg:
+        return "输入文件或内容超过 64 KB 上限，请确认导入的是单个凭据 JSON 对象。"
+    if "unreadable" in msg:
+        return "导入文件无法读取，请检查文件权限与 UTF-8 编码。"
+    if "is empty" in msg and "auth input" in msg:
+        return "导入内容为空。"
+    if "not valid json" in msg or "must be an object" in msg:
+        return "输入不是合法的 JSON 对象，请确认已复制完整的凭据 JSON。"
+    if "placeholder" in msg:
+        return "检测到占位符内容，请填写真实登录产生的 refresh_token 与 api_key。"
+    if "refresh_token" in msg or "api_key" in msg:
+        return "缺少有效的 refresh_token 或 api_key 字段，请检查导出内容。"
+    if err.kind == CredentialErrorKind.NEEDS_REAUTH:
+        return "本地凭据未配置或已失效，请运行 python -m recorder.cli auth-setup 或在桌面端点击「账号接入」重新配置。"
+    if err.kind == CredentialErrorKind.TRANSIENT:
+        return "凭据校验遇到临时网络或服务端异常，请稍后重试。"
+    if err.kind == CredentialErrorKind.CLOCK_SKEW:
+        return "系统时间偏差导致令牌校验失败，请校准 Windows 系统时间后重试。"
+    if err.kind == CredentialErrorKind.PERMISSION_DENIED:
+        return "服务端拒绝了该凭据的访问权限，请确认账号状态。"
+    return "凭据状态无效，请检查凭据文件内容或重新运行 auth-setup。"
 
 
 def inspect_auth_file(path: str | Path, *, now: float | None = None, refresh_margin_s: int = 600) -> dict[str, Any]:

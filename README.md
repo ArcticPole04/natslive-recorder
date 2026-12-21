@@ -72,11 +72,11 @@ python -B .\NATSLIVE.pyw --preview
 - **启动**：双击 `NATSLIVE.cmd`（或关联正确的 `.pyw`）。点击 × 默认收进托盘；右键托盘可完全退出；没有可用托盘时关窗会走退出流程。重复启动只保留一个实例。
 - **预约**：在桌面端搜索节目；可区分名单命中与疑似出演。核对本地时间与日本时间后预约，直播默认录主机位最高画质；对没有录到的场次可在直播仍进行时优先尝试接录剩余部分，已确认可用的回放可另行补录，二者分别保存，不拼接。
 - **停止与补录**：用“我的预约”或“录制记录”修改、取消、补录。取消只停止当前任务并保留已有文件；未知回放等待人工选择，不自动派发。录制中若发生重试、HTTP 403 或停写，详情栏会实时显示脱敏告警；并发数统一受 `recorder/config.toml` 的 `[supervisor] max_concurrent` 硬上限约束。
-- **查找素材与空间回收**：在“录制记录”中查看每次运行的状态、批次目录、原始素材与成片；只有权威账本认可的归档才作为完整成片使用。录制会同时保留原片/分片与成片（约 2~3 倍空间）；可在桌面端「设置 → 存储与清理…」或命令行 `python -m recorder.cli storage` / `python -m recorder.cli reclaim --run-id <rid> [--execute]` 查看空间分布并在显式确认后将终态运行的 `runs/<run_id>/aNNN/` 移入系统回收站（始终保留 `verified/` 成片、`verify.json` 与账本，绝不自动删除）。
+- **查找素材与空间回收**：在“录制记录”中查看每次运行的状态、批次目录、原始素材与成片；只有权威账本认可的 `media/verified/` 归档才作为完整成片使用（如 `media/` 下存在旧版历史目录，本工具不会自动迁移或改写）。录制会同时保留原片/分片与成片（约 2~3 倍空间）；可在桌面端「设置 → 存储与清理…」或命令行 `python -m recorder.cli storage` / `python -m recorder.cli reclaim --run-id <rid> [--execute]` 查看空间分布并在显式确认后将终态运行的 `runs/<run_id>/aNNN/` 移入系统回收站（始终保留 `verified/` 成片、`verify.json` 与账本，绝不自动删除）。
 - **异常恢复**：计划、磁盘、凭据或网络失败时，以界面提示和 `recorder/cli.py` 的 `reconcile` 为准；保存失败时不要假定任务已成功。保留运行目录与日志后再排查。
 - **安全反馈**：不要公开上传 `private_inputs/`、`auth_state.json`、原始 `media/` 目录、带完整签名参数的 URL 或未脱敏日志。反馈问题时只提供脱敏后的错误类型、时间、运行编号与复现步骤。
 
-命令行入口（从项目根运行）：
+命令行入口（从项目根运行；若在旧版 Windows PowerShell 5.1 中终端字体/代码页显示异常，可先执行 `chcp 65001` 或设置 `$env:PYTHONUTF8 = '1'`）：
 
 ```powershell
 python -m recorder.cli doctor

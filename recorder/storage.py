@@ -204,6 +204,8 @@ def inspect_storage(media_root: str | Path) -> dict[str, Any]:
                 continue
             other_runs_bytes += _dir_bytes(entry)
 
+    candidates.sort(key=lambda c: (-int(c.get("bytes") or 0), str(c.get("run_id") or "")))
+
     return {
         "media_root": str(root),
         "ledger_status": ledger_status,

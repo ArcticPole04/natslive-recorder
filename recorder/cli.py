@@ -24,6 +24,7 @@ from .credential import (
     OFFICIAL_LOGIN_URL,
     CredentialError,
     TokenManager,
+    describe_credential_error,
     inspect_auth_file,
     parse_auth_file,
     parse_auth_input,
@@ -211,6 +212,8 @@ def cmd_list(cfg: dict) -> int:
                             tm.find(numeric, "live") or tm.find(eid, "live"))
         item["streams"] = [{"type": s.get("type")} for s in item.get("streams", [])]
     print(json.dumps(items, ensure_ascii=False, indent=2))
+    if not items:
+        print("当前无在播节目（账号鉴权与接口查询均已成功）。", file=sys.stderr)
     return 0
 
 
@@ -374,14 +377,74 @@ def monitor_once(cfg, episode_ids, *, max_runtime_s=None, preferred="main", qual
     return {"status": "CHECKED", "results": results}, 1 if 1 in codes else max(codes)
 
 
+def _fmt_bytes(num_bytes: int | None) -> str:
+    n = max(0, int(num_bytes or 0))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1048576:
+        return f"{n / 1024:.1f} KB"
+    if n < 1073741824:
+        return f"{n / 1048576:.1f} MB"
+    return f"{n / 1073741824:.2f} GB"
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def cmd_verify(cfg, task: str, product: str, playlist: str, work: str) -> int:
     # Operator-supplied files have no backend receipts. Diagnostic only; never
     # replace a recording's own immutable manifest or grant reuse/publication.
+    prod_path = Path(product)
+    pl_path = Path(playlist)
+    work_base = Path(work)
+
+    def _fail_fast(reason: str, note: str) -> int:
+        report = {
+            "task_id": task,
+            "mode": "vod",
+            "product": str(prod_path),
+            "coverage": "UNKNOWN",
+            "status": "FATAL",
+            "exit_code": verify_mod.EXIT_FATAL,
+            "reasons": [reason],
+            "diagnostic_only": True,
+            "note": note,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return verify_mod.EXIT_FATAL
+
+    if not prod_path.is_file() or prod_path.stat().st_size == 0:
+        return _fail_fast("NO_PRODUCT", "产品文件不存在或为空，未创建诊断目录或索引记录。")
+    if not pl_path.is_file():
+        return _fail_fast("PLAYLIST_MISSING", "播放清单文件不存在，未创建诊断目录或索引记录。")
+    if work_base.exists() and not work_base.is_dir():
+        return _fail_fast("INVALID_WORK_DIR", "指定的 --work 路径不是目录，未创建诊断目录或索引记录。")
+    if not work_base.exists():
+        resolved_parent = work_base.resolve(strict=False).parent
+        is_drive_root_child = work_base.is_absolute() and resolved_parent == Path(resolved_parent.anchor)
+        if not resolved_parent.is_dir() or is_drive_root_child:
+            return _fail_fast("INVALID_WORK_DIR", "指定的 --work 目录不存在（或其上级为无效/盘符根目录），已拒绝自动创建，请先确认工作目录。")
+
     report = verify_mod.verify_and_commit(
         task_id=task, product_path=product, playlist_path=playlist,
-        work_dir=Path(work) / "manual" / uuid.uuid4().hex, mode="vod", quarantine=False,
+        work_dir=work_base / "manual" / uuid.uuid4().hex, mode="vod", quarantine=False,
         tolerance_factor=float(_p(cfg, "verify", "duration_tolerance_factor", 0.5)),
     )
+    report["diagnostic_only"] = True
+    reasons = report.get("reasons") or []
+    if report.get("status") == "UNKNOWN" and "UNBOUND_MANUAL_INPUT" in reasons:
+        report["note"] = "技术解码与时长校验通过，但手动事后校验缺少录制期后端回执，仅作诊断参考，不能签发正式归档资格（VERIFIED）。"
+    elif report.get("status") == "PARTIAL":
+        report["note"] = "手动诊断发现完整性或技术异常（详见 reasons），仅作诊断参考，未签发正式归档资格。"
+    else:
+        report["note"] = "手动诊断未通过（详见 reasons），仅作诊断参考，未签发正式归档资格。"
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return int(report["exit_code"])
 
@@ -428,6 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -441,14 +505,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.as_json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
-                mb = lambda b: f"{(b or 0) / 1048576:.1f} MB"
                 print(f"media_root: {info['media_root']} (ledger={info['ledger_status']})")
-                print(f"verified: {mb(info['verified_bytes'])} | active: {mb(info['active_bytes'])} | reclaimable: {mb(info['reclaimable_bytes'])}")
+                print(f"verified: {_fmt_bytes(info['verified_bytes'])} | active: {_fmt_bytes(info['active_bytes'])} | reclaimable: {_fmt_bytes(info['reclaimable_bytes'])}")
                 if info["free_bytes"] is not None:
                     print(f"free: {info['free_bytes'] / (1024**3):.1f} GB")
                 print(f"note: {info['retention_note']}")
                 for c in info["candidates"]:
-                    print(f"  candidate {c['run_id']} [{c['state']}] {mb(c['bytes'])} dirs={c['attempt_dirs']} - {c['reason']}")
+                    print(f"  candidate {c['run_id']} [{c['state']}] {_fmt_bytes(c['bytes'])} dirs={c['attempt_dirs']} - {c['reason']}")
             return 1 if info["ledger_status"] == "unreadable" else 0
         if args.cmd == "reclaim":
             res = storage_mod.reclaim_runs(_media_root(cfg), args.run_id, confirm=args.execute)
@@ -475,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_verify(cfg, args.task, args.product, args.playlist, args.work)
     except CredentialError as e:
         print(f"credential error: {e.kind.value}", file=sys.stderr)
+        print(f"detail: {describe_credential_error(e)}", file=sys.stderr)
         return verify_mod.EXIT_FATAL
     except (OSError, ValueError, sqlite3.Error, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         payload = {"status": "FATAL", "error": str(e) if isinstance(e, Busy) else type(e).__name__,
