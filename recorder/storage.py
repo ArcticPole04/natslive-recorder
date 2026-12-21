@@ -335,7 +335,9 @@ def reclaim_runs(
             "planned_bytes": 0,
             "reclaimed_ids": [],
             "reclaimed_bytes": 0,
+            "partial_ids": [],
             "skipped": {str(r): f"ledger_{info['ledger_status']}" for r in run_ids},
+            "details": {},
         }
 
     cand_map = {c["run_id"]: c for c in info["candidates"]}
@@ -343,7 +345,9 @@ def reclaim_runs(
     planned_bytes = 0
     reclaimed_ids: list[str] = []
     reclaimed_bytes = 0
+    partial_ids: list[str] = []
     skipped: dict[str, str] = {}
+    details: dict[str, dict[str, Any]] = {}
 
     seen: set[str] = set()
     for raw_rid in run_ids:
@@ -365,6 +369,13 @@ def reclaim_runs(
         if not confirm:
             planned_ids.append(rid)
             planned_bytes += att_bytes
+            details[rid] = {
+                "moved_dirs": [],
+                "moved_bytes": 0,
+                "failed_dir": "",
+                "remaining_dirs": [a.name for a in attempts],
+                "error": "",
+            }
             continue
         # Fresh pre-execution ledger & artifact re-verification (narrows the TOCTOU window before trash).
         fresh_snap = read_ledger(root, run_ids=[rid])
@@ -382,41 +393,66 @@ def reclaim_runs(
             skipped[rid] = f"state_changed:{fresh_state}"
             continue
         remover = trash_fn or _move_to_trash
+        moved_dirs: list[str] = []
         moved_bytes = 0
+        failed_dir = ""
         failed_reason = ""
+        remaining_dirs: list[str] = []
         expected_run_anchor = root.resolve() / "runs" / rid
-        for adir in attempts:
+        for idx, adir in enumerate(attempts):
             if _is_link_or_junction(adir) or not adir.is_dir():
+                failed_dir = adir.name
                 failed_reason = "attempt_dir_invalid_or_link"
+                remaining_dirs = [a.name for a in attempts[idx:]]
                 break
             try:
                 if not adir.resolve().is_relative_to(expected_run_anchor):
+                    failed_dir = adir.name
                     failed_reason = "attempt_dir_path_escape"
+                    remaining_dirs = [a.name for a in attempts[idx:]]
                     break
             except OSError:
+                failed_dir = adir.name
                 failed_reason = "attempt_dir_stat_failed"
+                remaining_dirs = [a.name for a in attempts[idx:]]
                 break
             b = _dir_bytes(adir)
             try:
                 remover(adir)
+                moved_dirs.append(adir.name)
                 moved_bytes += b
             except OSError as exc:
+                failed_dir = adir.name
                 failed_reason = f"trash_failed:{type(exc).__name__}"
+                remaining_dirs = [a.name for a in attempts[idx:]]
                 break
+        details[rid] = {
+            "moved_dirs": moved_dirs,
+            "moved_bytes": moved_bytes,
+            "failed_dir": failed_dir,
+            "remaining_dirs": remaining_dirs,
+            "error": failed_reason,
+        }
+        reclaimed_bytes += moved_bytes
         if failed_reason:
-            skipped[rid] = failed_reason
+            if moved_dirs:
+                partial_ids.append(rid)
+                skipped[rid] = f"partial_{failed_reason}"
+            else:
+                skipped[rid] = failed_reason
         else:
             reclaimed_ids.append(rid)
-            reclaimed_bytes += moved_bytes
 
-    ok = (not skipped) and (bool(planned_ids) if not confirm else bool(reclaimed_ids))
+    ok = (not skipped) and (not partial_ids) and (bool(planned_ids) if not confirm else bool(reclaimed_ids))
     return {
         "dry_run": not confirm,
         "ok": ok,
-        "error": "" if ok else "partial_or_skipped",
+        "error": "" if ok else ("partial_reclaim" if partial_ids else "partial_or_skipped"),
         "planned_ids": planned_ids,
         "planned_bytes": planned_bytes,
         "reclaimed_ids": reclaimed_ids,
         "reclaimed_bytes": reclaimed_bytes,
+        "partial_ids": partial_ids,
         "skipped": skipped,
+        "details": details,
     }

@@ -145,6 +145,20 @@ class Runtime:
         self.missing: set[str] = set()
         self.next_meta = 0
         self.source_ids: list[str] = []
+        self._reconcile_recovered_tasks()
+
+    def _reconcile_recovered_tasks(self) -> None:
+        if not any(t.pending_check_run for t in self.p.tasks.values()):
+            return
+        media_root = getattr(self.meter, "root", None)
+        if media_root is None and isinstance(self.cfg, dict):
+            media_root = cli._media_root(self.cfg)
+        if media_root is None:
+            return
+        try:
+            self.p.reconcile_recovered(media_root)
+        except OSError:
+            pass
 
     def _receive(self, now: int) -> None:
         while True:
@@ -347,6 +361,7 @@ class Runtime:
                 slots = min(slots, max(1, int(cfg_sup["max_concurrent"])))
             except (TypeError, ValueError):
                 pass
+        self._reconcile_recovered_tasks()
         for kind, k in p.tick(now, slots):
             if kind == "stop":
                 if k in self.running:

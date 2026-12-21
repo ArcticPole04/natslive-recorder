@@ -16,6 +16,7 @@ from recorder.credential import (
     OFFICIAL_LOGIN_URL,
     CredentialError,
     CredentialErrorKind,
+    describe_credential_error,
     inspect_auth_file,
     parse_auth_file,
     parse_auth_input,
@@ -24,6 +25,7 @@ from recorder.credential import (
 from recorder.doctor import run_doctor
 from recorder.ledger import read_ledger
 from recorder.storage import inspect_storage, reclaim_runs
+from recorder.util import StorageError
 
 from .core import ACTIVE, PENDING, STATUS, Planner, match, normalized
 from .runtime import _AUTH_ERROR_MESSAGES, production
@@ -1102,7 +1104,7 @@ class Window(W.QMainWindow):
         dlg.setMinimumWidth(560)
         lay = W.QVBoxLayout(dlg)
         lay.setSpacing(10)
-        mb = lambda b: f"{(b or 0) / 1048576:.1f} MB"
+        mb = cli._fmt_bytes
         free_txt = (
             f"{info['free_bytes'] / (1024**3):.1f} GB"
             if info.get("free_bytes") is not None
@@ -1145,19 +1147,38 @@ class Window(W.QMainWindow):
             ):
                 return
             res = reclaim_runs(media_root, rids, confirm=True)
-            if res["reclaimed_ids"]:
+            reclaimed_ids = list(res.get("reclaimed_ids") or [])
+            partial_ids = list(res.get("partial_ids") or [])
+            skipped_map = dict(res.get("skipped") or {})
+            details_map = dict(res.get("details") or {})
+            if res.get("ok") and not partial_ids and not skipped_map:
                 W.QMessageBox.information(
                     dlg,
                     "回收请求已提交",
-                    f"已请求将 {len(res['reclaimed_ids'])} 项（约 {mb(res['reclaimed_bytes'])}）移入系统回收站。\n"
+                    f"已请求将 {len(reclaimed_ids)} 项（约 {mb(res['reclaimed_bytes'])}）移入系统回收站。\n"
                     "实际可恢复性取决于目标卷的 Windows 回收站策略与配额。",
                 )
+                dlg.accept()
+            elif reclaimed_ids or partial_ids:
+                lines = [
+                    f"已完成 {len(reclaimed_ids)} 项，部分移出 {len(partial_ids)} 项，跳过/失败 {len(skipped_map)} 项"
+                    f"（累计已请求移入约 {mb(res['reclaimed_bytes'])}）。"
+                ]
+                for pid in partial_ids:
+                    det = details_map.get(pid) or {}
+                    lines.append(
+                        f"· {pid[:12]}：已移出 {det.get('moved_dirs') or []}，"
+                        f"失败于 {det.get('failed_dir') or '?'}（剩余 {det.get('remaining_dirs') or []}）"
+                    )
+                if partial_ids:
+                    lines.append("已移出的目录不会自动回滚，如需找回请从系统回收站恢复。")
+                W.QMessageBox.warning(dlg, "部分回收完成", "\n".join(lines))
                 dlg.accept()
             else:
                 W.QMessageBox.warning(
                     dlg,
                     "未执行回收",
-                    f"未能回收所选项目（{res.get('error') or '已跳过'}），原文件均已保留。",
+                    f"未能回收所选项目（{res.get('error') or '已跳过'}），所选原片目录均未被移走。",
                 )
 
         btns = W.QHBoxLayout()
@@ -1327,10 +1348,18 @@ class Window(W.QMainWindow):
                     force=force,
                 )
             except CredentialError as exc:
-                msg = _AUTH_ERROR_MESSAGES.get(
-                    exc.kind.value, f"验证或保存失败（{exc.kind.value}），原有凭据未被修改。"
-                )
+                raw_msg = (exc.args[0] if exc.args and isinstance(exc.args[0], str) else "").lower()
+                if any(k in raw_msg for k in ("save failed", "acl failed", "lock busy", "disk_full")):
+                    msg = describe_credential_error(exc)
+                else:
+                    msg = _AUTH_ERROR_MESSAGES.get(
+                        exc.kind.value, describe_credential_error(exc)
+                    )
                 hint_lbl.setText(msg)
+                return
+            except (StorageError, OSError) as exc:
+                kind = getattr(exc, "kind", None) or type(exc).__name__
+                hint_lbl.setText(f"本地写入凭据失败（{kind}），原有凭据未被修改；请检查磁盘空间与权限后重试。")
                 return
             json_box.clear()
             rt_edit.clear()

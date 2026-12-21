@@ -421,6 +421,14 @@ def describe_credential_error(err: CredentialError) -> str:
         return "检测到占位符内容，请填写真实登录产生的 refresh_token 与 api_key。"
     if "refresh_token" in msg or "api_key" in msg:
         return "缺少有效的 refresh_token 或 api_key 字段，请检查导出内容。"
+    if "disk_full" in msg:
+        return "磁盘空间不足，凭据未保存，原有凭据未被修改；请清理磁盘空间后重试。"
+    if "save failed: permission_denied" in msg or "acl failed: permission_denied" in msg:
+        return "无权创建凭据目录或写入凭据文件，原有凭据未被修改；请检查目录权限后重试。"
+    if "save failed" in msg or "acl failed" in msg:
+        return "本地写入凭据文件失败，原有凭据未被修改；请检查磁盘空间与权限后重试。"
+    if "lock busy" in msg:
+        return "另一进程正在更新凭据文件，请稍后重试。"
     if err.kind == CredentialErrorKind.NEEDS_REAUTH:
         return "本地凭据未配置或已失效，请运行 python -m recorder.cli auth-setup 或在桌面端点击「账号接入」重新配置。"
     if err.kind == CredentialErrorKind.TRANSIENT:
@@ -558,23 +566,36 @@ def setup_auth_state(
             "obtained_at": now,
         }
 
-    parent_existed = p.parent.exists()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if is_dedicated_private_dir(p.parent, created_now=not parent_existed):
-        try:
-            restrict_path_acl(p.parent, is_dir=True)
-        except OSError as exc:
-            raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state acl failed: {type(exc).__name__}") from exc
     lock_path = p.with_suffix(p.suffix + ".refresh.lock")
     try:
+        parent_existed = p.parent.exists()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if is_dedicated_private_dir(p.parent, created_now=not parent_existed):
+            restrict_path_acl(p.parent, is_dir=True)
         with _FileLock(lock_path, timeout=lock_timeout):
             if lock_path.exists():
                 restrict_path_acl(lock_path, is_dir=False)
+            # Authoritative locked re-check prevents offline overwrite race (R4).
+            if not verify and not force:
+                locked_existing = inspect_auth_file(p, now=clock())
+                if locked_existing["status"] in ("ready", "expired"):
+                    raise CredentialError(
+                        CredentialErrorKind.INVALID_STATE,
+                        "existing valid auth_state requires force=True when verify=False",
+                    )
             write_json_atomic(p, payload, restrict_acl=True)
+    except CredentialError:
+        raise
     except TimeoutError as exc:
         raise CredentialError(CredentialErrorKind.TRANSIENT, "auth_state lock busy; retry shortly") from exc
-    except (OSError, StorageError) as exc:
-        raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state save failed: {type(exc).__name__}") from exc
+    except PermissionError as exc:
+        raise CredentialError(CredentialErrorKind.TRANSIENT, "auth_state save failed: PERMISSION_DENIED") from exc
+    except StorageError as exc:
+        tag = exc.kind or type(exc).__name__
+        raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state save failed: {tag}") from exc
+    except OSError as exc:
+        tag = "DISK_FULL" if getattr(exc, "errno", None) == 28 else type(exc).__name__
+        raise CredentialError(CredentialErrorKind.TRANSIENT, f"auth_state save failed: {tag}") from exc
 
     return {
         "status": "saved",

@@ -7,11 +7,18 @@ import ctypes
 import functools
 import json
 import os
+import re
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
+
+from recorder.ledger import read_ledger
+from recorder.util import sha256_file
+
+_RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class PlanRecoveryRequired(OSError):
@@ -67,6 +74,9 @@ class Task:
     started: int = 0
     manual_replay: bool = False
     version: int = 0
+    active_run: str = ""
+    pending_check_run: str = ""
+    pending_check_mode: str = ""
 
 
 STATUS = {
@@ -171,6 +181,16 @@ class Planner:
                 seen = set(data.get("seen", []))
                 if not isinstance(follows, list) or not isinstance(notices, list):
                     raise ValueError("follows/notices must be lists")
+                for task in tasks.values():
+                    if not isinstance(task.files, list) or not isinstance(task.runs, list):
+                        raise ValueError("task files/runs must be lists")
+                    if not all(isinstance(x, str) for x in task.files) or not all(isinstance(x, str) for x in task.runs):
+                        raise ValueError("task files/runs entries must be strings")
+                    if not all(
+                        isinstance(x, str)
+                        for x in (task.phase, task.stopping, task.active_run, task.pending_check_run, task.pending_check_mode)
+                    ):
+                        raise ValueError("task string fields must be strings")
                 stay = data.get("stay", False)
                 tip = data.get("tip", False)
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -187,13 +207,36 @@ class Planner:
         changed = False
         for t in self.tasks.values():
             if t.phase in ACTIVE:
+                if t.stopping.startswith("cancel"):
+                    t.phase = "cancelled"
+                    t.active_run = ""
+                    t.pending_check_run = ""
+                    t.pending_check_mode = ""
+                else:
+                    prev_mode = "live" if t.phase == "live" else "vod"
+                    cand_rid = ""
+                    if isinstance(t.active_run, str) and _RUN_ID_RE.fullmatch(t.active_run):
+                        cand_rid = t.active_run
+                    elif t.runs and isinstance(t.runs[-1], str) and _RUN_ID_RE.fullmatch(t.runs[-1]):
+                        last_rid = t.runs[-1]
+                        already_archived = any(
+                            isinstance(raw, str)
+                            and Path(raw).name == f"{last_rid}.ts"
+                            and Path(raw).parent.name == "verified"
+                            for raw in t.files
+                        )
+                        if not already_archived:
+                            cand_rid = last_rid
+                    t.active_run = ""
+                    t.pending_check_run = cand_rid
+                    t.pending_check_mode = prev_mode if cand_rid else ""
+                    t.phase = "wait" if prev_mode == "live" else "backup"
                 t.broken = True
-                t.phase = (
-                    "cancelled"
-                    if t.stopping.startswith("cancel")
-                    else ("wait" if t.phase == "live" else "backup")
+                t.detail = (
+                    "上次运行中断，等待核对账本与开播状态"
+                    if t.pending_check_run
+                    else "上次运行中断，等待重新确认开播状态"
                 )
-                t.detail = "上次运行中断，等待重新确认开播状态"
                 t.stopping = ""
                 changed = True
         # Recovery is not a new replay request. A fresh schedule must decide
@@ -327,9 +370,180 @@ class Planner:
     @_atomic
     def note_run(self, k: str, name: str) -> None:
         t = self.tasks[k]
+        dirty = False
         if name not in t.runs:
             t.runs.append(name)
+            dirty = True
+        if _RUN_ID_RE.fullmatch(name) and t.active_run != name:
+            t.active_run = name
+            dirty = True
+        if dirty:
             self.save()
+
+    @staticmethod
+    def _verify_archive_file(media_root: Path, arch_rid: str, report: dict) -> Path | None:
+        if not _RUN_ID_RE.fullmatch(arch_rid) or not isinstance(report, dict):
+            return None
+        exp_sha = report.get("product_sha256")
+        if not isinstance(exp_sha, str) or not _SHA256_RE.fullmatch(exp_sha):
+            return None
+        exp_bytes = report.get("product_bytes")
+        verified_dir = media_root / "verified"
+        vfile = verified_dir / f"{arch_rid}.ts"
+        try:
+            if verified_dir.is_symlink() or vfile.is_symlink() or not vfile.is_file():
+                return None
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc) and (is_junc(verified_dir) or is_junc(vfile)):
+                return None
+            if not vfile.resolve().is_relative_to(media_root.resolve() / "verified"):
+                return None
+            st = vfile.stat()
+            if st.st_size <= 0:
+                return None
+            if type(exp_bytes) is int and exp_bytes > 0 and st.st_size != exp_bytes:
+                return None
+            if sha256_file(vfile).lower() != exp_sha.lower():
+                return None
+        except OSError:
+            return None
+        return vfile
+
+    @_atomic
+    def reconcile_recovered(self, media_root: str | Path) -> list[str]:
+        """Before dispatching recovered tasks, verify interrupted run_id against authoritative ledger (R10)."""
+        cleaned_terminal = False
+        pending: list[tuple[str, Task]] = []
+        for k, t in self.tasks.items():
+            if not t.pending_check_run:
+                continue
+            if t.phase in ("cancelled", "done"):
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                cleaned_terminal = True
+                continue
+            pending.append((k, t))
+        if not pending:
+            if cleaned_terminal:
+                self.save()
+            return []
+        root = Path(media_root)
+        rids = [t.pending_check_run for _, t in pending]
+        snap = read_ledger(root, run_ids=rids)
+        status = snap.get("status", "unavailable")
+        resolved: list[str] = []
+
+        if status != "ok":
+            msg = (
+                "上次运行中断且权威账本不可读，已暂停自动派单，请核对账本与素材"
+                if status == "unreadable"
+                else "上次运行中断且权威账本不可用，已暂停自动派单，请核对媒体目录与账本"
+            )
+            for k, t in pending:
+                t.phase = "review"
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                t.detail = msg
+                self.recovering.discard(k)
+                resolved.append(k)
+            self.save()
+            return resolved
+
+        runs_map = snap.get("runs") or {}
+        for k, t in pending:
+            rid = t.pending_check_run
+            expected_mode = t.pending_check_mode
+            row = runs_map.get(rid)
+            ep = self.episodes.get(k)
+            valid_eps = {k} | ({ep.gid} if ep and ep.gid else set())
+            req_ep = str((row.get("request") or {}).get("episode", "")) if isinstance(row, dict) else ""
+            matches = (
+                isinstance(row, dict)
+                and row.get("mode") == expected_mode
+                and req_ep in valid_eps
+            )
+            if not matches:
+                t.phase = "review"
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                t.detail = "上次运行中断且账本中未找到匹配的运行记录，已暂停自动派单，请核对账本与素材"
+                self.recovering.discard(k)
+                resolved.append(k)
+                continue
+
+            row_state = str(row.get("state") or "")
+            if row_state in ("VERIFIED", "ALREADY_COMPLETE"):
+                report = row.get("report") if isinstance(row.get("report"), dict) else {}
+                arch_rid = str(row.get("reused_run") or rid) if row_state == "ALREADY_COMPLETE" else rid
+                origin_ok = True
+                check_report = report
+                if row_state == "ALREADY_COMPLETE":
+                    if not _RUN_ID_RE.fullmatch(arch_rid):
+                        origin_ok = False
+                    else:
+                        orig_snap = read_ledger(root, run_ids=[arch_rid])
+                        orig_row = (orig_snap.get("runs") or {}).get(arch_rid) if orig_snap.get("status") == "ok" else None
+                        orig_rep = orig_row.get("report") if isinstance(orig_row, dict) and isinstance(orig_row.get("report"), dict) else {}
+                        rec_sha = str(report.get("product_sha256") or "").lower()
+                        orig_sha = str(orig_rep.get("product_sha256") or "").lower()
+                        rec_bytes = report.get("product_bytes")
+                        orig_bytes = orig_rep.get("product_bytes")
+                        bytes_ok = (rec_bytes is None) or (type(rec_bytes) is int and rec_bytes == orig_bytes)
+                        origin_ok = (
+                            isinstance(orig_row, dict)
+                            and orig_row.get("state") == "VERIFIED"
+                            and orig_row.get("mode") == row.get("mode")
+                            and bool(row.get("target"))
+                            and orig_row.get("target") == row.get("target")
+                            and bool(rec_sha)
+                            and rec_sha == orig_sha
+                            and type(orig_bytes) is int
+                            and orig_bytes > 0
+                            and bytes_ok
+                        )
+                        check_report = orig_rep
+                vfile = self._verify_archive_file(root, arch_rid, check_report) if origin_ok else None
+                if vfile is not None:
+                    vstr = str(vfile)
+                    if vstr not in t.files:
+                        t.files.append(vstr)
+                    if rid not in t.runs:
+                        t.runs.append(rid)
+                    t.phase = "done"
+                    t.broken = False
+                    t.retries = 0
+                    t.manual_replay = False
+                    t.pending_check_run = ""
+                    t.pending_check_mode = ""
+                    t.detail = ("直播" if expected_mode == "live" else "回放") + "已通过完整性核验（重启后已从账本恢复归档）"
+                    self.recovering.discard(k)
+                    resolved.append(k)
+                else:
+                    t.phase = "review"
+                    t.pending_check_run = ""
+                    t.pending_check_mode = ""
+                    t.detail = "上次运行已提交归档但成片文件或溯源校验失败，已暂停自动派单，请核对原片与账本"
+                    self.recovering.discard(k)
+                    resolved.append(k)
+            elif row_state == "LOST":
+                t.phase = "review"
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                t.detail = "上次运行归档已失效（LOST），已暂停自动派单，请确认是否重新获取"
+                self.recovering.discard(k)
+                resolved.append(k)
+            elif row_state == "PUBLISHING":
+                t.phase = "review"
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                t.detail = "上次运行中断于归档发布阶段，已暂停自动派单，请先执行对账核对"
+                self.recovering.discard(k)
+                resolved.append(k)
+            else:
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+        self.save()
+        return resolved
 
     def notify(self, k: str, title: str, body: str) -> None:
         self.notices.insert(
@@ -438,6 +652,9 @@ class Planner:
             t.detail = ""
             t.after = 0
             t.retries = 0
+            t.active_run = ""
+            t.pending_check_run = ""
+            t.pending_check_mode = ""
         t.important = important
         t.replay = replay
         t.version += 1
@@ -463,6 +680,9 @@ class Planner:
             t.stopping = "cancel"
         else:
             t.phase = "cancelled"
+            t.active_run = ""
+            t.pending_check_run = ""
+            t.pending_check_mode = ""
             t.detail = "已取消，不再自动补录"
         t.version += 1
         self.save()
@@ -477,6 +697,9 @@ class Planner:
         t.after = 0
         t.retries = 0
         t.manual_replay = True
+        t.active_run = ""
+        t.pending_check_run = ""
+        t.pending_check_mode = ""
         t.detail = "已手动请求补录"
         t.version += 1
         self.save()
@@ -487,6 +710,9 @@ class Planner:
         if t is None or t.phase != "done":
             return False
         t.phase = "backup"
+        t.active_run = ""
+        t.pending_check_run = ""
+        t.pending_check_mode = ""
         t.after = 0
         t.retries = 0
         t.manual_replay = True
@@ -530,6 +756,9 @@ class Planner:
         live = t.phase == "live"
         stopping = t.stopping
         t.stopping = ""
+        t.active_run = ""
+        t.pending_check_run = ""
+        t.pending_check_mode = ""
         t.version += 1
         if folder and folder not in t.runs:
             t.runs.append(folder)
@@ -612,6 +841,8 @@ class Planner:
 
         ready = []
         for k, t in self.tasks.items():
+            if t.pending_check_run:
+                continue
             e = self.episodes[k]
             missed_allowed = (
                 (k in self._confirmed_not_live and now > e.end + 60)
@@ -654,6 +885,7 @@ class Planner:
             if len(active) < slots:
                 t.phase = "live" if t.phase == "wait" else "vod"
                 t.started = now
+                t.active_run = ""
                 t.detail = "主机位 · 最高画质"
                 touched.add(k)
                 actions.append((t.phase, k))
