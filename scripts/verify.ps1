@@ -3,7 +3,7 @@
   Project verify stub: locates the harness shared wrapper
   (bin\verify-wrapper.ps1) and delegates to it. All verification
   logic lives in the harness; this project declares steps in
-  verify.spec.json at the repo root.
+  scripts\verify.spec.json (next to this stub).
 #>
 [CmdletBinding()]
 param(
@@ -32,7 +32,7 @@ function Write-MinimalStub {
     $stub = [pscustomobject]@{
         schema = "harness-verify-results/v1"
         projectRoot = $RepoRoot
-        specPath = (Join-Path $RepoRoot "verify.spec.json")
+        specPath = (Join-Path $RepoRoot "scripts\verify.spec.json")
         harnessRoot = $HarnessPath
         fast = [bool]$Fast
         startedAt = $stamp.ToString("o")
