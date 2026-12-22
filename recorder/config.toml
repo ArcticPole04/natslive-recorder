@@ -24,6 +24,10 @@ extra = ""
 [supervisor]
 live_backend = "streamlink"
 vod_backend = "n_m3u8dl_re"
+# Engine locations. The authoritative versions, download coordinates and
+# SHA-256 digests live in tools.lock.json at the repository root; these paths
+# must agree with the installDir values recorded there. Verify with:
+#   python -B scripts/check_tools_lock.py
 streamlink_pythonpath = "tools/streamlink-8.6.3"
 n_m3u8dl_exe = "tools/nm3u8dl-0.6.0/N_m3u8DL-RE.exe"
 streamlink_retry_streams = 2

@@ -4,7 +4,7 @@
 
 ## 调用与部署
 
-从项目根运行，使用 Windows、本地支持硬链接的 NTFS 卷、Python 3.11+、配置指定的 Streamlink 8.6.3 模块目录、N_m3u8DL-RE 0.6.0，以及 PATH 中的 FFmpeg/ffprobe。配置路径相对项目根，绝对路径也可。所有调用端必须用同一 `paths.media_root` 和相同的并发配置。不要并行运行绕过账本的旧录制器。新工作树不会自动携带私有配置、账号、外部引擎、运行目录或切换已有定时任务。
+从项目根运行，使用 Windows、本地支持硬链接的 NTFS 卷、Python 3.11+、配置指定的 Streamlink 8.6.3 模块目录、N_m3u8DL-RE 0.6.0（上游仅发布 beta 构建），以及 PATH 中的 FFmpeg/ffprobe。引擎的确切版本、下载地址与 SHA-256 以仓库根的 `tools.lock.json` 为准，`python -B scripts/check_tools_lock.py` 可校验本地 `tools/` 是否与之一致。配置路径相对项目根，绝对路径也可。所有调用端必须用同一 `paths.media_root` 和相同的并发配置。不要并行运行绕过账本的旧录制器。新工作树不会自动携带私有配置、账号、外部引擎、运行目录或切换已有定时任务。
 
 Python 依赖见 `requirements.txt`（PySide6-Essentials 6.12.0、psutil 7.2.2）。Streamlink、N_m3u8DL-RE 与 FFmpeg/FFprobe 需另行获取并核对版本。`recorder/config.toml` 的 `paths.auth_state` 默认是 `private_inputs/auth_state.json`，须由使用者在合法授权范围内自备；本工具不收集密码、不代跑自动登录，仅支持用户本人在浏览器完成官方登录后通过 `auth-setup` 或桌面端「账号接入」导入本人续期凭据。
 

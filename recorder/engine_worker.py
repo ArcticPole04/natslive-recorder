@@ -22,9 +22,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from recorder.util import error_record  # noqa: E402
 
-from streamlink import Streamlink
-from streamlink.stream.hls.hls import HLSStream, HLSStreamReader, HLSStreamWorker, HLSStreamWriter
-from streamlink.stream.hls.m3u8 import parse_m3u8
+
+# Streamlink is imported lazily, not at module import time.
+#
+# In production this module runs as a child process whose PYTHONPATH already
+# points at the configured Streamlink module directory. Importing it eagerly
+# made every in-process import of this module require the full engine, so
+# pure-logic tests (event journal, URI validation, playlist freezing) could not
+# run without provisioning tools/ first. Keep the import inside the functions
+# that actually touch Streamlink so the module stays importable without it.
+def _streamlink():
+    """Return the Streamlink symbols this adapter needs, importing on demand."""
+    from streamlink import Streamlink
+    from streamlink.stream.hls.hls import HLSStream, HLSStreamReader, HLSStreamWorker, HLSStreamWriter
+    from streamlink.stream.hls.m3u8 import parse_m3u8
+    return Streamlink, HLSStream, HLSStreamReader, HLSStreamWorker, HLSStreamWriter, parse_m3u8
 
 
 END_WITHOUT_ENDLIST = 3
@@ -57,6 +69,7 @@ def fetch(session, url):
 
 
 def select(session, request):
+    parse_m3u8 = _streamlink()[5]
     text, media_url = fetch(session, request["url"])
     playlist = parse_m3u8(text, base_uri=media_url)
     height = None
@@ -114,6 +127,7 @@ def frozen(playlist, text):
 
 
 def prepare_vod(session, req):
+    parse_m3u8 = _streamlink()[5]
     playlist, base, height, text = select(session, req)
     rows = frozen(playlist, text)
     if req.get("assertion") is not None:
@@ -156,6 +170,7 @@ def capture(session, req):
 
 
 def _capture(session, req, journal):
+    _, HLSStream, HLSStreamReader, HLSStreamWorker, HLSStreamWriter, _ = _streamlink()
     lock = threading.Lock()
     end = threading.Event()
     unsupported = threading.Event()
@@ -257,6 +272,7 @@ def _capture(session, req, journal):
 
 
 def main():
+    Streamlink = _streamlink()[0]
     req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     session = Streamlink()
     for key, val in req.get("options", {}).items():
