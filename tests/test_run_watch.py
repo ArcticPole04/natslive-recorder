@@ -11,9 +11,10 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._tiers import slow_integration
+
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ROOT / "scripts" / "run_watch.py"
-RUN_18304 = ROOT / "media" / "runs" / "6beca4b531ef4e51997e4d59f6c1c220"
 
 
 def run_watch(*args):
@@ -26,24 +27,6 @@ def run_watch(*args):
 
 
 class RunWatchTests(unittest.TestCase):
-    @unittest.skipUnless(RUN_18304.is_dir(), "18304 run artifacts not present")
-    def test_replay_18304_matches_known_facts(self):
-        rows = run_watch("6beca4b531ef4e51997e4d59f6c1c220")
-        alerts = [row for row in rows if row["event"] == "alert"]
-        self.assertEqual(sum(1 for row in alerts if row["code"] == "HTTP_403"), 6)
-        self.assertEqual(sum(1 for row in alerts if row["code"] == "GAP"), 21)
-        self.assertEqual(sum(1 for row in rows if row["event"] == "restart"), 10)
-        self.assertEqual(sum(1 for row in rows if row["event"] == "attempt_start"), 11)
-        terminal = [row for row in rows if row["event"] == "terminal"]
-        self.assertEqual(len(terminal), 1)
-        self.assertEqual(terminal[0]["status"], "PARTIAL")
-        summary = rows[-1]
-        self.assertEqual(summary["event"], "summary")
-        self.assertEqual((summary["attempts"], summary["restarts"]), (11, 10))
-        self.assertEqual((summary["http_403"], summary["gap"]), (6, 21))
-        self.assertEqual(summary["status"], "PARTIAL")
-        self.assertEqual(summary["seconds"], 1989.141)
-
     def test_replay_synthetic_is_read_only_and_summarizes(self):
         scratch = ROOT / ".scratch"
         scratch.mkdir(exist_ok=True)
@@ -73,8 +56,12 @@ class RunWatchTests(unittest.TestCase):
         after = {str(p.relative_to(run_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
                  for p in run_dir.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
+        self.assertEqual(sum(1 for row in rows if row["event"] == "attempt_start"), 2)
         self.assertEqual(sum(1 for row in rows if row["event"] == "restart"), 1)
         self.assertEqual(sum(1 for row in rows if row["event"] == "alert" and row["code"] == "GAP"), 2)
+        terminal = [row for row in rows if row["event"] == "terminal"]
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(terminal[0]["status"], "PARTIAL")
         summary = rows[-1]
         self.assertEqual((summary["status"], summary["attempts"], summary["restarts"]), ("PARTIAL", 2, 1))
         self.assertEqual((summary["http_403"], summary["gap"], summary["seconds"]), (1, 2, 21.0))
@@ -107,6 +94,7 @@ class RunWatchTests(unittest.TestCase):
         self.assertEqual(rows[-1]["status"], "VERIFIED")
         self.assertEqual(rows[-1]["http_403"], 1)
 
+    @slow_integration("spawns live --follow subprocess with real-time stall timer")
     def test_follow_detects_stall_and_recovery_in_real_time(self):
         scratch = ROOT / ".scratch"
         scratch.mkdir(exist_ok=True)

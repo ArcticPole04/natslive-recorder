@@ -10,6 +10,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._tiers import slow_integration
+
 from desktop.core import Episode, Planner, Result, capacity, match, power_plan
 from desktop.engine import record
 from desktop.source import enrich, extract, parse
@@ -286,6 +288,7 @@ class Business(Isolated):
 
 
 class LocalChain(Isolated):
+    @slow_integration("4 real Streamlink/VOD + ffmpeg loopback captures")
     def test_real_loopback(self):
         import test_recording as fx
 

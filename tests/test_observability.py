@@ -13,6 +13,8 @@ import urllib.error
 import uuid
 from pathlib import Path
 
+from tests._tiers import slow_integration
+
 from recorder import backend
 from recorder.evidence import verdict
 from recorder.supervisor import Supervisor, SupervisorConfig
@@ -124,6 +126,7 @@ class EngineWorkerExitTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", "-c", code], input=self.REQUEST, cwd=cwd,
                               env=env, capture_output=True, timeout=60)
 
+    @slow_integration("spawns Streamlink engine_worker subprocesses")
     def test_no_endlist_exit3_and_internal_exception_exit5_are_distinguishable(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

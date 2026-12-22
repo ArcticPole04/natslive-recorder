@@ -14,6 +14,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._tiers import slow_integration
+
 from recorder import cli
 from recorder.evidence import verdict
 from recorder.ledger import Ledger
@@ -213,6 +215,7 @@ class IncidentGuards(unittest.TestCase):
             source = fixture.Source(self.server.base)
             return cli.record(cfg, "vod", "18302", client=source)["verify"]
 
+    @slow_integration("multi-attempt VOD subprocess + ffmpeg decode")
     def test_clean_retry_does_not_erase_empty_first_attempt(self) -> None:
         report = self._vod(empty_first=True)
         self.assertEqual(
@@ -232,6 +235,7 @@ class IncidentGuards(unittest.TestCase):
         self.assertEqual(fresh["status"], "VERIFIED")
         self.assertNotEqual(fresh["run_id"], report["run_id"])
 
+    @slow_integration("4 VOD subprocess + ffmpeg decode cycles")
     def test_same_length_bit_rot_forces_new_vod_and_retires_old_run(self) -> None:
         original = self._vod()
         self.assertEqual(original["status"], "VERIFIED")
@@ -255,6 +259,7 @@ class IncidentGuards(unittest.TestCase):
         self._assert_state(replacement["run_id"], "VERIFIED", 0)
         self.assertEqual(self._vod()["reused_run"], replacement["run_id"])
 
+    @slow_integration("spawns crash-after-link child subprocesses")
     def test_hard_exit_after_link_rechecks_bytes_before_recovery(self) -> None:
         base = self.media
         for corrupt in (False, True):

@@ -13,6 +13,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+from tests._tiers import slow_integration
+
 from recorder import cli
 from recorder.credential import TokenManager, TokenState
 from recorder.evidence import live_evidence, technical
@@ -122,6 +124,7 @@ class RecordingTests(unittest.TestCase):
             return [sys.executable, "-B", str(MOCK), behavior, str(FIXTURE)]
         return patch("recorder.backend.build_nm3u8dl_cmd", command)
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_real_streamlink_late_start_is_unknown_and_never_reuses_old_files(self):
         old = self.media / "直播" / "番組"
         old.mkdir(parents=True)
@@ -141,6 +144,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual((old / "attempt_001.ts").read_bytes(), b"old 740s")
         self.assertFalse((self.media / "verified").exists())
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_real_streamlink_authoritative_boundaries_and_artifact(self):
         self.source.bounds = (START, FINISH)
         r = self.record()["verify"]
@@ -155,6 +159,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(json.loads(coverage.read_text())["gaps"], bad["evidence"]["gaps"])
         self.assertEqual(sha256_file(r["product"]), sha256_file(FIXTURE / "ok.ts"))
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_live_source_event_persists_playlist_target_duration(self):
         r = self.record()["verify"]
         folder = self.media / "runs" / r["run_id"] / "a000"
@@ -165,6 +170,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(r["evidence"]["target_duration_source"], "playlist")
         self.assertEqual(r["a1_gates"][0]["legacy_tolerance_s"], 4.0)
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_live_declared_gap_vetoes_otherwise_complete_capture(self):
         self.server.manifest = self.server.manifest.replace("s1.ts", "#EXT-X-GAP\ns1.ts")
         self.source.bounds = (START, FINISH)
@@ -174,6 +180,7 @@ class RecordingTests(unittest.TestCase):
         self.assertIn({"kind": "DECLARED_GAP"}, report["evidence"]["gaps"])
         self.assertFalse((self.media / "verified").exists())
 
+    @slow_integration("VOD fixture subprocess + ffmpeg decode")
     def test_export_marks_verify_canonical_and_manifest_index_aliases(self):
         with self.mock_vod():
             report = self.record("vod")["verify"]
@@ -189,6 +196,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(index["canonical"], "verify.json")
         self.assertEqual(index["alias_of"], "verify.json")
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_live_bounds_failure_is_recorded_not_silent(self):
         calls = []
 
@@ -209,6 +217,7 @@ class RecordingTests(unittest.TestCase):
         self.assertTrue(verify_file.is_file())
         self.assertNotIn(b"SECRET", verify_file.read_bytes())
 
+    @slow_integration("spawns 3 CLI subprocesses with real Streamlink + ffmpeg")
     def test_cli_and_monitor_share_contract(self):
         auth = self.d / "dummy.json"
         auth.write_text(json.dumps(dict(id_token="fixture", refresh_token="fixture", api_key="fixture",
@@ -236,6 +245,7 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(json.loads(cp.stdout)["results"][0]["status"], "ALREADY_MONITORED")
         self.assertEqual(Ledger(self.media).reconcile()["states"], {"UNKNOWN": 2})
 
+    @slow_integration("10 sequential VOD subprocess + ffmpeg decode cycles")
     def test_vod_plan_binding_order_reuse_and_tamper(self):
         with self.mock_vod():
             good = self.record("vod")["verify"]
@@ -262,6 +272,7 @@ class RecordingTests(unittest.TestCase):
                 self.assertEqual((bad["status"], bad["exit_code"]), ("PARTIAL", 2), bad)
                 self.assertNotIn("verified", Path(bad["product"]).parts)
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_wrong_camera_and_quality_never_fall_back(self):
         self.source.resolve_live = lambda episode, camera: StreamDescriptor(
             self.server.base + "/live.m3u8", "live", "demo", str(episode), "alternate")
@@ -295,6 +306,7 @@ class RecordingTests(unittest.TestCase):
         self.assertIn("FILE_BYTES_DISAGREE", proof["issues"])
         self.assertTrue(any(row.get("first") == row.get("last") == 11 for row in proof["gaps"]))
 
+    @slow_integration("multi-attempt VOD subprocess + ffmpeg decode")
     def test_zero_output_no_fallback_and_previous_attempt_retained(self):
         with self.mock_vod("empty"):
             r = self.record("vod")["verify"]
@@ -312,6 +324,7 @@ class RecordingTests(unittest.TestCase):
         self.assertTrue(Path(r["candidates"][0]["product"]).is_file())
         self.assertFalse((self.media / "verified").exists())
 
+    @slow_integration("real wall-clock startup/stall/runtime timeout waits")
     def test_startup_stall_and_global_runtime_are_separate_limits(self):
         for scenario, key, reason in [("stop", "startup_timeout_s", "STARTUP_TIMEOUT"),
                                       ("stalled", "stall_timeout_s", "STALLED"),
@@ -363,6 +376,7 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(db.reconcile()["states"]["INTERRUPTED"], 1)
         self.assertEqual(next(self.media.glob("runs/*/a000/capture.ts")).read_bytes(), b"partial")
 
+    @slow_integration("3 real Streamlink + ffmpeg publication recovery cycles")
     def test_publication_intent_recovery_before_after_link_and_export(self):
         self.source.bounds = (START, FINISH)
         for phase in ("before", "after", "export"):
@@ -391,6 +405,7 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(json.loads(index.read_text())["status"], "VERIFIED")
             self.assertTrue((work / "a000" / "capture.ts").is_file())
 
+    @slow_integration("real Streamlink + ffmpeg live capture")
     def test_publish_conflict_preserves_foreign_and_raw_bytes(self):
         self.source.bounds = (START, FINISH)
         with patch("recorder.ledger.os.link", side_effect=OSError("interruption")), self.assertRaises(OSError):
@@ -415,6 +430,7 @@ class RecordingTests(unittest.TestCase):
         self.assertIsNone(manager.peek_token())
         self.assertEqual(manager.get_valid_id_token(), "fresh")
 
+    @slow_integration("VOD fixture subprocess")
     def test_unknown_legacy_manifest_cannot_authorize_reuse(self):
         legacy = self.media / "回放" / "old"
         legacy.mkdir(parents=True)
@@ -453,6 +469,7 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(self.record()["verify"]["status"], "FATAL")
             self.assertEqual(resolve.call_count, 5)
 
+    @slow_integration("VOD loopback manifest planning")
     def test_no_vod_download_for_unbound_encrypted_or_sliding_input(self):
         expected = self.d / "supplied.m3u8"
         expected.write_text(self.server.manifest.replace("s1.ts", "other.ts"))
@@ -468,6 +485,7 @@ class RecordingTests(unittest.TestCase):
             self.assertIn("UNSUPPORTED_ENCRYPTION", r["reasons"])
             self.assertEqual(capture.call_count, 0)
 
+    @slow_integration("VOD fixture subprocess + ffmpeg decode")
     def test_transient_metadata_removed_and_logs_do_not_save_urls(self):
         sentinel = "fixture-sensitive-signed-query"
         self.server.manifest = self.server.manifest.replace("s1.ts", "s1.ts?choice=" + sentinel)
@@ -482,6 +500,7 @@ class RecordingTests(unittest.TestCase):
                 self.assertNotIn(sentinel.encode(), path.read_bytes(), path)
         self.assertNotIn(sentinel.encode(), Ledger(self.media).db.read_bytes())
 
+    @slow_integration("2 real Streamlink + ffmpeg live captures")
     def test_unwritable_pending_publication_does_not_block_other_show(self):
         self.cfg["supervisor"]["max_concurrent"] = 1
         self.source.bounds = (START, FINISH)
@@ -495,6 +514,7 @@ class RecordingTests(unittest.TestCase):
         recovered = Ledger(self.media).reconcile()
         self.assertEqual(recovered["states"], {"UNKNOWN": 1, "VERIFIED": 1})
 
+    @slow_integration("2 concurrent real Streamlink + ffmpeg live captures")
     def test_two_different_live_targets_use_independent_engines(self):
         results, code = cli.monitor_once(self.cfg, [18286, 18287], client=self.source)
         self.assertEqual(code, 2, results)

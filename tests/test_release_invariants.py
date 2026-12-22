@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._tiers import slow_integration
+
 from recorder import cli, evidence
 from recorder.ledger import Ledger
 from recorder.source import SourceClient, SourceConfig
@@ -84,6 +86,7 @@ class ReleaseInvariants(unittest.TestCase):
         )
         self.assertEqual(source.live_bounds(18302), (None, None))
 
+    @slow_integration("5 real loopback capture cycles with journal faults")
     def test_journal_damage_never_earns_verified(self) -> None:
         reader = evidence.live_evidence
         for fault in ("duplicate", "nan", "zero", "no_source", "end_changed"):
