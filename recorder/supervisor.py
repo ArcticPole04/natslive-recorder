@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .backend import ALERTS, EngineError, build_nm3u8dl_cmd, capture, clean_transient, prepare_vod
+from .backend import ALERTS, EngineError, capture, clean_transient, prepare_vod
 from .credential import CredentialError
 from .retry import RetryError
 from .util import build_logger, error_record, utc_stamp, write_json_atomic

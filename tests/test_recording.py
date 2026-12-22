@@ -381,7 +381,9 @@ class RecordingTests(unittest.TestCase):
         self.source.bounds = (START, FINISH)
         for phase in ("before", "after", "export"):
             old_link = os.link
-            def crash(src, dst):
+            # Bind phase and old_link now: crash runs later, inside self.record(),
+            # by which time the loop variable would already hold the last value.
+            def crash(src, dst, phase=phase, old_link=old_link):
                 if phase == "after":
                     old_link(src, dst)
                 raise OSError("controlled publication interruption")

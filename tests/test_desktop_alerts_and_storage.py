@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -12,7 +11,7 @@ from unittest.mock import Mock, patch
 from desktop import engine
 from desktop.core import Episode, Planner
 from desktop.runtime import Meter, Runtime
-from desktop.source import ON_AIR_LIMIT, SCHEDULED_LIMIT, parse_with_meta, probe_episode_state
+from desktop.source import SCHEDULED_LIMIT, parse_with_meta, probe_episode_state
 
 
 class F05TruncationAndProbeTests(unittest.TestCase):

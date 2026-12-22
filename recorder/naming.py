@@ -58,9 +58,9 @@ class _FileLock:
                     else:
                         fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return self
-                except OSError:
+                except OSError as exc:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"lock timeout: {self.path}")
+                        raise TimeoutError(f"lock timeout: {self.path}") from exc
                     time.sleep(0.05)
         except BaseException:
             if self._fd is not None:

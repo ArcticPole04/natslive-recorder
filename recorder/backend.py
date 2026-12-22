@@ -223,7 +223,11 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
         job.attach(proc)
         owner.note(item)
         alert_cb = (
-            (lambda code, att=item.get("attempt", 0): owner.emit_alert(code, att))
+            # The default argument is deliberate early binding: `att` must be
+            # captured now, not when the alert fires. Nothing after this point
+            # mutates `attempt`, so reading it later would give the same value,
+            # but the binding keeps that guarantee local.
+            (lambda code, att=item.get("attempt", 0): owner.emit_alert(code, att))  # noqa: B008
             if hasattr(owner, "emit_alert")
             else None
         )

@@ -9,7 +9,6 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 from recorder.ledger import Ledger, Monitored
 

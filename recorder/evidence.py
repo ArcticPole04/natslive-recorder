@@ -8,7 +8,6 @@ import re
 import subprocess
 import tempfile
 from datetime import datetime
-from pathlib import Path
 
 from .util import sha256_file, utc_stamp, write_json_atomic
 

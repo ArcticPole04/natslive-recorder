@@ -32,14 +32,13 @@ jobs:
       - name: Install lint tooling
         run: python -m pip install --upgrade pip ruff
 
-      # Advisory only for now. The codebase predates linting and carries ~200
-      # style findings across desktop/ and recorder/, so a blocking gate would
-      # fail every run without indicating a real defect. Keep the signal visible
-      # and promote these steps to blocking once the backlog is cleared.
-      - name: Ruff lint (advisory)
-        continue-on-error: true
+      # Blocking. pyproject.toml selects only rules that can produce a wrong
+      # result for the user (B, F, E7, E9); style and maintainability rules
+      # are deliberately not selected, so this gate cannot fail on taste.
+      - name: Ruff lint
         run: ruff check .
 
+      # Advisory: formatting is a tool's job, not a merge gate.
       - name: Ruff format check (advisory)
         continue-on-error: true
         run: ruff format --check .

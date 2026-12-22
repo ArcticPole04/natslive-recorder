@@ -23,3 +23,15 @@ Issues = "https://github.com/ArcticPole04/natslive-recorder/issues"
 target-version = "py311"
 line-length = 120
 exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+# Only rules that can produce a wrong result for the user are enforced.
+# A lint gate exists to stop defective changes from merging, so style and
+# maintainability preferences must not be able to fail a build.
+#
+# Blocking: correctness defects.
+#   B    - flake8-bugbear (B023 loop-variable closure capture, B008 mutable defaults)
+#   F    - pyflakes (F821 undefined name, F811 redefinition, F841 unused local)
+#   E7   - pycodestyle comparisons (E711/E712/E713/E714)
+#   E9   - syntax errors
+select = ["B", "F", "E7", "E9"]

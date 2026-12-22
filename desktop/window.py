@@ -15,7 +15,6 @@ from recorder import cli
 from recorder.credential import (
     OFFICIAL_LOGIN_URL,
     CredentialError,
-    CredentialErrorKind,
     describe_credential_error,
     inspect_auth_file,
     parse_auth_file,

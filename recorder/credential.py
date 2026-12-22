@@ -14,7 +14,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 from .naming import _FileLock
 from .util import (
@@ -24,7 +24,6 @@ from .util import (
     is_dedicated_private_dir,
     redact_error,
     restrict_path_acl,
-    token_fingerprint,
     write_json_atomic,
 )
 

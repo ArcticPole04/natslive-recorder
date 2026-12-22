@@ -7,7 +7,6 @@ import io
 import json
 import ssl
 import tempfile
-import time
 import unittest
 import urllib.error
 from pathlib import Path

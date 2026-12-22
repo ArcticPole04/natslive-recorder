@@ -6,7 +6,6 @@ from __future__ import annotations
 import dataclasses
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace

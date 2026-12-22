@@ -146,7 +146,9 @@ class R7AuthSaveErrorHandlingTests(unittest.TestCase):
         ):
             observed = {"hint": "", "accepted": False, "retry_enabled": False}
 
-            def drive_dialog(dlg, exc=injected_exc):
+            # noqa: B023 - exc is bound via the default argument; observed is
+            # rebound each iteration and read before the next one starts.
+            def drive_dialog(dlg, exc=injected_exc):  # noqa: B023
                 edits = dlg.findChildren(W.QLineEdit)
                 edits[1].setText("rt_retry_111111111111111")
                 edits[2].setText("AIzaSyRetryTestKey0000001")
@@ -156,9 +158,9 @@ class R7AuthSaveErrorHandlingTests(unittest.TestCase):
                 with patch("desktop.window.setup_auth_state", side_effect=exc):
                     save_btn.click()
                 alerts = [lbl.text() for lbl in dlg.findChildren(W.QLabel) if lbl.objectName() == "alert" and lbl.text()]
-                observed["hint"] = alerts[0] if alerts else ""
-                observed["retry_enabled"] = save_btn.isEnabled()
-                observed["accepted"] = dlg.result() == W.QDialog.Accepted
+                observed["hint"] = alerts[0] if alerts else ""  # noqa: B023
+                observed["retry_enabled"] = save_btn.isEnabled()  # noqa: B023
+                observed["accepted"] = dlg.result() == W.QDialog.Accepted  # noqa: B023
                 return 0
 
             with patch.object(win, "_load_p1_config", return_value=cfg), \

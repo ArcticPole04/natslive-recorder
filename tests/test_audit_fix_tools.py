@@ -58,7 +58,10 @@ class ToolContracts(unittest.TestCase):
         mod = self.probe()
         for field, func in [("episodes", mod.coverage), ("onAirEpisodes", mod.probe_or_record)]:
             for edges in (None, {}, [None], [{"node": {"id": "not-a-gid"}}]):
-                mod.gql = lambda *_: {"data": {field: {"edges": edges}, "scheduledEpisodes": {"edges": []}}}
+                # Bind the loop variables now: the lambda is called inside the
+                # subTest below, but relying on that ordering is fragile.
+                mod.gql = lambda *_, field=field, edges=edges: {
+                    "data": {field: {"edges": edges}, "scheduledEpisodes": {"edges": []}}}
                 with self.subTest(field=field, edges=edges):
                     self.assertEqual(func(object(), "fixture"), 1)
         self.assertNotIn("NO_LIVE", self.out.getvalue())
@@ -69,9 +72,11 @@ class ToolContracts(unittest.TestCase):
         node = {"id": "1", "liveStreamings": [{"streamingUrl": "https://example.invalid/manifest"}]}
         mod.gql = lambda *_: {"data": {"onAirEpisodes": {"edges": [{"node": node}]}, "scheduledEpisodes": {"edges": []}}}
         for status, body in ((200, b"<html>bad</html>"), (404, b"#EXTM3U\n")):
-            response = SimpleNamespace(status=status, read=lambda: body)
+            response = SimpleNamespace(status=status, read=lambda body=body: body)
             with self.subTest(status=status):
-                self.assertEqual(mod.probe_or_record(SimpleNamespace(open=lambda *a, **k: response), "fixture"), 1)
+                # noqa: B023 - response is rebound each iteration and read
+                # here, inside the same subTest block.
+                self.assertEqual(mod.probe_or_record(SimpleNamespace(open=lambda *a, **k: response), "fixture"), 1)  # noqa: B023
                 self.assertFalse(Path(mod.STATE).exists())
 
     def test_evidence_append_failure_is_reported(self) -> None:

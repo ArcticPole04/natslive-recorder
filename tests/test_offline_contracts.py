@@ -51,7 +51,7 @@ class CredentialRefreshTests(unittest.TestCase):
         calls = []
 
         def transport(url, form):
-            calls.append((url, form))
+            calls.append((url, form))  # noqa: B023
             return 200, {"id_token": new_token, "refresh_token": "new-refresh"}
 
         manager = TokenManager.from_file(auth, "https://example.invalid/token", 600, transport=transport)
@@ -78,7 +78,7 @@ class CredentialRefreshTests(unittest.TestCase):
 
         def transport(url, form):
             with lock:
-                calls.append(form)
+                calls.append(form)  # noqa: B023
             time.sleep(0.05)
             return 200, {"id_token": new_token}
 
@@ -100,7 +100,7 @@ class CredentialRefreshTests(unittest.TestCase):
                            id_token_iat=now - 10, obtained_at=now - 10)
 
         def transport(url, form):
-            calls.append(1)
+            calls.append(1)  # noqa: B023
             return 200, {"id_token": new_token}
 
         manager = TokenManager(state, root / "auth.json", "https://example.invalid/token",
@@ -124,8 +124,10 @@ class CredentialRefreshTests(unittest.TestCase):
             with self.subTest(name=name):
                 calls = []
 
-                def transport(url, form, response=response):
-                    calls.append(1)
+                # noqa: B023 - calls is rebound each iteration and consumed
+                # inside this same subTest block, so late binding cannot leak.
+                def transport(url, form, response=response):  # noqa: B023
+                    calls.append(1)  # noqa: B023
                     return response
 
                 manager = TokenManager(TokenState("refresh", "key"), root / f"{name}.json",
@@ -146,8 +148,8 @@ class CredentialRefreshTests(unittest.TestCase):
             with self.subTest(name=name):
                 calls = []
 
-                def transport(url, form, exc=exc):
-                    calls.append(1)
+                def transport(url, form, exc=exc):  # noqa: B023
+                    calls.append(1)  # noqa: B023
                     raise exc
 
                 manager = TokenManager(TokenState("refresh", "key"), root / f"{name}.json",
@@ -180,7 +182,7 @@ class SourceAuthReplayTests(unittest.TestCase):
         calls = []
 
         def get_transport(url, headers):
-            calls.append(headers.get("X-Authorization"))
+            calls.append(headers.get("X-Authorization"))  # noqa: B023
             if len(calls) == 1:
                 return 401, {}, {}
             return 200, payload, {}
@@ -208,7 +210,7 @@ class SourceAuthReplayTests(unittest.TestCase):
         calls = []
 
         def get_transport(url, headers):
-            calls.append(headers.get("X-Authorization"))
+            calls.append(headers.get("X-Authorization"))  # noqa: B023
             return 401, {}, {}
 
         client = SourceClient(SourceConfig("https://fixture.invalid/graphql", "https://fixture.invalid"),
@@ -241,15 +243,15 @@ class RetryPolicyTests(unittest.TestCase):
         calls = []
 
         def transport(url, headers, body):
-            calls.append(1)
+            calls.append(1)  # noqa: B023
             return 429, {}, {}
 
         with self.assertRaises(Exception) as cm:
             request_json(transport, "https://example.invalid/api", {}, b"{}",
                          policy=RetryPolicy(max_attempts=3, base_s=0.5, factor=2, cap_s=1.0),
                          sleep=sleeps.append, logger=type("L", (), {"info": lambda *a, **k: None})())
-        self.assertEqual(getattr(cm.exception, "kind"), "RATE_LIMITED")
-        self.assertEqual(getattr(cm.exception, "attempts"), 3)
+        self.assertEqual(cm.exception.kind, "RATE_LIMITED")
+        self.assertEqual(cm.exception.attempts, 3)
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleeps, [0.5, 1.0])
 
@@ -265,29 +267,29 @@ class RetryPolicyTests(unittest.TestCase):
             with self.subTest(status=status):
                 calls = []
 
-                def transport(url, headers, body, status=status):
-                    calls.append(1)
+                def transport(url, headers, body, status=status):  # noqa: B023
+                    calls.append(1)  # noqa: B023
                     return status, {}, {}
 
                 with self.assertRaises(Exception) as cm:
                     request_json(transport, "https://example.invalid/api", {}, b"{}",
                                  policy=RetryPolicy(max_attempts=4, base_s=0.25),
                                  sleep=sleeps.append, logger=type("L", (), {"info": lambda *a, **k: None})())
-                self.assertEqual(getattr(cm.exception, "kind"), kind)
+                self.assertEqual(cm.exception.kind, kind)
                 self.assertEqual(len(calls), 1)
 
     def test_connection_error_uses_bounded_transient_retries(self):
         calls = []
 
         def transport(url, headers, body):
-            calls.append(1)
+            calls.append(1)  # noqa: B023
             raise ConnectionResetError("reset")
 
         with self.assertRaises(Exception) as cm:
             request_json(transport, "https://example.invalid/api", {}, b"{}",
                          policy=RetryPolicy(max_attempts=2, base_s=0.1, cap_s=0.1), sleep=lambda _: None,
                          logger=type("L", (), {"info": lambda *a, **k: None})())
-        self.assertEqual((getattr(cm.exception, "kind"), getattr(cm.exception, "attempts")), ("TRANSIENT", 2))
+        self.assertEqual((cm.exception.kind, cm.exception.attempts), ("TRANSIENT", 2))
         self.assertEqual(len(calls), 2)
 
 

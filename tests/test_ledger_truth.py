@@ -288,7 +288,7 @@ class LedgerDesktopTests(unittest.TestCase):
         alias, _ = make_reuse(
             self.media, dict(REQUEST), origin, final, sha, size, plan_sha
         )
-        p = done_planner(self.plan_path, final, [origin, alias])
+        done_planner(self.plan_path, final, [origin, alias])
         corrupt(final)
         Ledger(self.media).reconcile(full=True)
         reopened = Planner(self.plan_path)
@@ -317,10 +317,9 @@ class LedgerDesktopTests(unittest.TestCase):
 
     def test_unreadable_or_missing_ledger_never_shows_verified(self):
         _request, origin, final, _sha, _size, _plan = make_archive(self.media)
-        p = done_planner(self.plan_path, final, [origin])
+        done_planner(self.plan_path, final, [origin])
         db = self.media / ".natslive" / "recorder.sqlite"
         raw = db.read_bytes()
-        before_mtime = db.stat().st_mtime_ns
 
         db.write_bytes(b"broken ledger bytes")
         broken_hash = digest(db.read_bytes())

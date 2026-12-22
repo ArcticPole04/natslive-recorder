@@ -40,7 +40,10 @@ def proc_stats(pid, prev_cpu=None):
         pmc = PMC()
         pmc.cb = ctypes.sizeof(PMC)
         mem = psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
-        kernel = wt.FILETIME(); user = wt.FILETIME(); create = wt.FILETIME(); exit_t = wt.FILETIME()
+        kernel = wt.FILETIME()
+        user = wt.FILETIME()
+        create = wt.FILETIME()
+        exit_t = wt.FILETIME()
         times = k32.GetProcessTimes(h, ctypes.byref(create), ctypes.byref(exit_t), ctypes.byref(kernel), ctypes.byref(user))
         cpu = (kernel.dwHighDateTime << 32) + kernel.dwLowDateTime + (user.dwHighDateTime << 32) + user.dwLowDateTime
         out = {"pid": pid, "alive": True, "cpu_total_s": round(cpu / 1e7, 2) if times else None,

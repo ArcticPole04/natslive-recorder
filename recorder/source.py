@@ -6,11 +6,10 @@ is made here. Tests inject a fake transport.
 from __future__ import annotations
 
 import json
-import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Callable
 
 from .credential import CredentialError, CredentialErrorKind, TokenManager
 from .retry import RetryError, RetryPolicy, request_json

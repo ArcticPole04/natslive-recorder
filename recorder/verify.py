@@ -16,7 +16,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from .util import StorageError, read_json, sha256_file, utc_stamp, write_json_atomic
@@ -99,7 +99,9 @@ def dts_non_monotonic(path: str | Path, timeout: float = 180.0) -> int | None:
         stamps = [float(line.split(",")[0]) for line in result.stdout.splitlines() if line.strip(", ")]
         if not stamps or not all(math.isfinite(t) for t in stamps):
             return None
-        return sum(a > b for a, b in zip(stamps, stamps[1:]))
+        # Deliberate offset pairing: the two sides differ in length by one by
+        # construction, so strict=True would always raise.
+        return sum(a > b for a, b in zip(stamps, stamps[1:]))  # noqa: B905
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
