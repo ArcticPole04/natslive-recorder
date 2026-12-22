@@ -6,7 +6,7 @@
 
 从项目根运行，使用 Windows、本地支持硬链接的 NTFS 卷、Python 3.11+、配置指定的 Streamlink 8.6.3 模块目录、N_m3u8DL-RE 0.6.0，以及 PATH 中的 FFmpeg/ffprobe。配置路径相对项目根，绝对路径也可。所有调用端必须用同一 `paths.media_root` 和相同的并发配置。不要并行运行绕过账本的旧录制器。新工作树不会自动携带私有配置、账号、外部引擎、运行目录或切换已有定时任务。
 
-Python 依赖见 `requirements.txt`（PySide6-Essentials 6.12.0、psutil 7.2.2）。Streamlink、N_m3u8DL-RE 与 FFmpeg/FFprobe 需另行获取并核对版本。`recorder/config.toml` 的 `paths.auth_state` 默认是 `private_inputs/auth_state.json`，须由使用者在合法授权范围内自备；本仓库不提供获取、填写或导出账号凭据的交互。
+Python 依赖见 `requirements.txt`（PySide6-Essentials 6.12.0、psutil 7.2.2）。Streamlink、N_m3u8DL-RE 与 FFmpeg/FFprobe 需另行获取并核对版本。`recorder/config.toml` 的 `paths.auth_state` 默认是 `private_inputs/auth_state.json`，须由使用者在合法授权范围内自备；本工具不收集密码、不代跑自动登录，仅支持用户本人在浏览器完成官方登录后通过 `auth-setup` 或桌面端「账号接入」导入本人续期凭据。
 
 `NATSLIVE_TOOLS_ROOT` 是 `recorder/config.toml` 中**相对工具路径的根**：不设置时为仓库根，设置后解析为 `<$NATSLIVE_TOOLS_ROOT>/tools/...`（默认配置的 `tools/...` 前缀需保留）。测试用的 `NATSLIVE_TEST_TOOLS`（兼容旧名 `P1_TEST_TOOLS`）则直接指向包含 `streamlink-8.6.3/` 与 `nm3u8dl-0.6.0/` 的 `tools/` 目录，两者不是同一含义。`tools/` 不纳入版本库。
 
@@ -14,6 +14,9 @@ Python 依赖见 `requirements.txt`（PySide6-Essentials 6.12.0、psutil 7.2.2�
 
 ```powershell
 python -m recorder.cli doctor
+python -m recorder.cli doctor --deep
+python -m recorder.cli auth-status
+python -m recorder.cli auth-setup
 python -m recorder.cli list
 python -m recorder.cli record-live --episode-id 18286 --preferred main --quality best
 python -m recorder.cli record-vod --episode-gid $episodeGid --preferred main --quality 720p
@@ -21,7 +24,7 @@ python -m recorder.cli monitor-once --episode-id 18286 --episode-id 18287
 python -m recorder.cli reconcile
 ```
 
-以上 ID 仅演示格式。`doctor` 只检查工具/目录是否存在，不证明引擎能写盘，也不验证桌面依赖（PySide6/psutil）、登录是否有效或硬链接实际可用。`monitor-once` 在当前在播列表与显式白名单的交集上派单；按目标持久去重，首次接单即占用自动派单资格。失败、部分成功、被杀后均不因下一次轮询重置重试预算。被拦截的既有无产物 `FATAL` 记录最多允许自动重试 1 次；已有产物或重试后仍失败时不自动再试。根据 `ALREADY_MONITORED` 中的既有批次人工判断，确定要重录再执行 `record-live`。容量不足、目标忙时未接单，可以下次轮询再试。监控命令同步等本次派出的任务结束，不是常驻队列；超过容量的任务不保证本轮执行。
+以上 ID 仅演示格式。自检分为三层边界：基础 `doctor` 严格只读，仅检查工具/目录/凭据文件存在性、字段结构与文件/目录 ACL 权限，不写盘也不验证桌面依赖或硬链接；`doctor --deep` 会额外探测工具可执行性、桌面依赖（`PySide6`/`psutil`），并在 `media_root` 或其最近已存在上级目录短暂创建并立即清理两个 `.natslive_doctor_*` 探测文件以验证写盘与同卷硬链接能力；上述两项均**不联网**，不能证明真实账号仍有效（需通过 `auth-setup` 联网校验或实际调用接口确认）。`monitor-once` 在当前在播列表与显式白名单的交集上派单；按目标持久去重，首次接单即占用自动派单资格。失败、部分成功、被杀后均不因下一次轮询重置重试预算。被拦截的既有无产物 `FATAL` 记录最多允许自动重试 1 次；已有产物或重试后仍失败时不自动再试。根据 `ALREADY_MONITORED` 中的既有批次人工判断，确定要重录再执行 `record-live`。容量不足、目标忙时未接单，可以下次轮询再试。监控命令同步等本次派出的任务结束，不是常驻队列；超过容量的任务不保证本轮执行。
 
 `scripts/` 随本树保留的工具包括：`live_window_probe.py`（默认只巡检，显式 `--record --episode-id N` 才走同一生产监控入口）、`live_acceptance_driver.py`（直接调用生产派单，自动模式同样去重）、`dual_window_runner.py`、`run_watch.py`、`cross_attempt_audit.py`、`resource_sampler.py`、`segment_speed_probe.py`，以及离线测试用 `_dual_selftest.py`、`legacy_isolation.py`。旧研究验收脚本不随公开树提供，其历史记录和成功断言不适用于本版；不要把它们当作现行验收入口。
 
