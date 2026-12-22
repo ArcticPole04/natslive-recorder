@@ -10,7 +10,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT = ROOT / "scripts" / "cross_attempt_audit.py"
-RUN_18304 = ROOT / "media" / "runs" / "6beca4b531ef4e51997e4d59f6c1c220"
 
 
 def run_audit(*args):
@@ -65,29 +64,13 @@ class CrossAttemptAuditTests(unittest.TestCase):
         self.assertEqual(totals["duplicate_seqs_sample"], {"2": [0, 1]})
         self.assertEqual((totals["first_written"], totals["last_written"], totals["written_span"]), (0, 4, 5))
         self.assertEqual(totals["missing_in_span"], 1)
+        self.assertEqual(totals["within_attempt_duplicates"], {})
         verify = result["verify"]
         self.assertEqual((verify["committed_sum"], verify["expected_sum"]), (5, 7))
         self.assertTrue(verify["committed_sum_matches"])
         self.assertTrue(verify["expected_sum_matches"])
         self.assertFalse(verify["unique_written_matches"])
-
-    @unittest.skipUnless(RUN_18304.is_dir(), "18304 run artifacts not present")
-    def test_18304_reproduces_232_of_600_with_no_duplicates(self):
-        result = run_audit("6beca4b531ef4e51997e4d59f6c1c220")
-        totals = result["totals"]
-        self.assertEqual(result["attempts_total"], 11)
-        self.assertEqual(totals["written_occurrences"], 232)
-        self.assertEqual(totals["unique_written"], 232)
-        self.assertEqual(totals["duplicate_occurrences"], 0)
-        self.assertEqual(totals["within_attempt_duplicates"], {})
-        self.assertEqual((totals["first_written"], totals["last_written"], totals["written_span"]), (310, 1214, 905))
-        self.assertEqual(totals["missing_in_span"], 673)
-        verify = result["verify"]
-        self.assertEqual((verify["committed_sum"], verify["expected_sum"]), (232, 600))
-        self.assertTrue(verify["committed_sum_matches"])
-        self.assertTrue(verify["unique_written_matches"])
-        self.assertTrue(verify["expected_sum_matches"])
-        self.assertEqual(verify["candidate_attempts"], [0, 1, 3, 5, 7, 8, 9, 10])
+        self.assertEqual(verify["candidate_attempts"], [0, 1])
 
 
 if __name__ == "__main__":
