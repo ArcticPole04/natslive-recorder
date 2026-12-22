@@ -112,7 +112,7 @@ def _alert_details(events):
              "last_ts": _iso_utc(d["last"]), "seqs": d["seqs"]} for d in merged.values()]
 
 
-def _drain(pipe, path, alerts, alert_events, worker_errors, lock):
+def _drain(pipe, path, alerts, alert_events, worker_errors, lock, on_alert=None):
     try:
         with pipe, path.open("x", encoding="utf-8") as log:
             for raw in iter(lambda: pipe.readline(16 * 1024), b""):
@@ -135,6 +135,11 @@ def _drain(pipe, path, alerts, alert_events, worker_errors, lock):
                             alert_events.append({"code": name, "ts": ts, "seq": seq})
                         log.write(f"{ts:.3f} {name}\n")
                         log.flush()
+                        if on_alert is not None:
+                            try:
+                                on_alert(name)
+                            except Exception:
+                                pass
                         break
     except OSError:
         with lock:
@@ -217,10 +222,25 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
         job = ChildJob()
         job.attach(proc)
         owner.note(item)
+        alert_cb = (
+            (lambda code, att=item.get("attempt", 0): owner.emit_alert(code, att))
+            if hasattr(owner, "emit_alert")
+            else None
+        )
         for name in ("stdout", "stderr"):
-            thread = threading.Thread(target=_drain, args=(getattr(proc, name), folder / (name + ".log"),
-                                                           alerts, alert_events, worker_errors, alert_lock),
-                                      daemon=True)
+            thread = threading.Thread(
+                target=_drain,
+                args=(
+                    getattr(proc, name),
+                    folder / (name + ".log"),
+                    alerts,
+                    alert_events,
+                    worker_errors,
+                    alert_lock,
+                    alert_cb,
+                ),
+                daemon=True,
+            )
             thread.start()
             readers.append(thread)
         if request:

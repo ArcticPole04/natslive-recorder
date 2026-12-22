@@ -15,19 +15,8 @@ from .core import Episode, Result
 def translate(report: dict, cancelled: bool) -> Result:
     state = report["status"]
     codes = set(report.get("reasons", []))
-    if state not in ("VERIFIED", "ALREADY_COMPLETE"):
-        if cancelled:
-            state = "INTERRUPTED"
-        elif state == "PARTIAL" and not codes.intersection(
-            {
-                "COVERAGE_GAP",
-                "BACKEND_INCOMPLETE",
-                "NO_PRODUCT",
-                "DURATION_MISMATCH",
-                "DECODE_FAILED",
-            }
-        ):
-            state = "UNKNOWN"
+    if state not in ("VERIFIED", "ALREADY_COMPLETE") and cancelled:
+        state = "INTERRUPTED"
     msg = {
         "UNKNOWN": "证据不足，无法确认录全",
         "INTERRUPTED": "任务中断",

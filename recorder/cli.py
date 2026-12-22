@@ -277,27 +277,58 @@ def record(cfg, mode, episode, preferred="main", *, quality="best", playlist=Non
             def resolver():
                 return source.resolve_archive(request["episode"], request["camera"])
 
+        _BENIGN_EVENT_REASONS = frozenset({"RESOLVING", "RUNNING", "END", "ALREADY_COMPLETE"})
+        _SAFE_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,47}$")
+
+        def _forward_event(summary: dict) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(summary)
+            except Exception:
+                pass
+
+        def _on_alert(code: str, attempt_0based: int) -> None:
+            if not _SAFE_CODE_RE.fullmatch(str(code)):
+                return
+            _forward_event({
+                "event": "alert",
+                "attempt": max(1, int(attempt_0based) + 1),
+                "reason": str(code),
+                "error": "",
+                "http_status": 403 if code == "HTTP_403" else None,
+            })
+
         def _note(item):
             ledger.note(rid, item)
             if on_event is not None and isinstance(item, dict):
                 # Forward only sanitized allowlisted fields (never URLs, tokens, or file paths).
+                raw_att = item.get("ordinal") if "ordinal" in item else item.get("attempt")
+                att_1based = int(raw_att) + 1 if type(raw_att) is int and raw_att >= 0 else 0
+                raw_reason = str(item.get("reason") or item.get("status") or "").strip()
+                safe_reason = (
+                    raw_reason
+                    if (_SAFE_CODE_RE.fullmatch(raw_reason) and raw_reason not in _BENIGN_EVENT_REASONS)
+                    else ""
+                )
                 err = item.get("error")
-                err_type = err.get("type") if isinstance(err, dict) else (str(err)[:40] if err else "")
-                summary = {
-                    "event": str(item.get("event") or ("attempt" if "ordinal" in item else "note")),
-                    "attempt": int(item.get("ordinal", 0)) + 1 if "ordinal" in item else int(item.get("attempt", 0)),
-                    "reason": str(item.get("reason") or item.get("status") or ""),
-                    "error": str(err_type or ""),
-                    "http_status": item.get("http_status"),
-                }
-                try:
-                    on_event(summary)
-                except Exception:
-                    pass
+                raw_err_type = err.get("type") if isinstance(err, dict) else ""
+                safe_err = raw_err_type[:40] if (isinstance(raw_err_type, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", raw_err_type)) else ""
+                alerts_list = item.get("alerts") if isinstance(item.get("alerts"), (list, tuple, set)) else ()
+                http_status = 403 if (item.get("http_status") == 403 or "HTTP_403" in alerts_list) else None
+                if att_1based > 1 or safe_reason or safe_err or http_status == 403:
+                    _forward_event({
+                        "event": str(item.get("event") or ("attempt" if raw_att is not None else "note")),
+                        "attempt": att_1based,
+                        "reason": safe_reason,
+                        "error": safe_err,
+                        "http_status": http_status,
+                    })
 
         sup = Supervisor(resolver, mode, settings, work, f"{mode}_{episode}",
                          note=_note, request=request, assertion=assertion,
-                         reuse=lambda digest: ledger.previous(request, digest))
+                         reuse=lambda digest: ledger.previous(request, digest),
+                         on_alert=_on_alert if on_event is not None else None)
         if on_start:
             on_start(sup)
         result = sup.run(max_runtime_s)

@@ -136,6 +136,7 @@ class Runtime:
         self.closing = False
         self.folders: dict[str, Path] = {}
         self.live_alerts: dict[str, str] = {}
+        self._task_saw_403: set[str] = set()
         self.task_started: dict[str, int] = {}
         self.schedule_truncated = False
         self._next_probe: dict[str, int] = {}
@@ -261,9 +262,11 @@ class Runtime:
                     parts.append(f"第 {att} 次尝试")
                 reason = str(value.get("reason") or value.get("error") or "").strip()
                 http_s = value.get("http_status")
-                if http_s == 403:
+                if http_s == 403 or reason == "HTTP_403":
+                    self._task_saw_403.add(k)
+                if k in self._task_saw_403:
                     parts.append("HTTP 403")
-                elif reason:
+                if reason and reason != "HTTP_403":
                     parts.append(reason[:48])
                 if parts:
                     self.live_alerts[k] = " · ".join(parts)
@@ -289,6 +292,7 @@ class Runtime:
             self.running.pop(k, None)
             self.folders.pop(k, None)
             self.live_alerts.pop(k, None)
+            self._task_saw_403.discard(k)
             self.task_started.pop(k, None)
 
     def step(self, now: int) -> None:

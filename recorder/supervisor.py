@@ -11,12 +11,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .backend import EngineError, build_nm3u8dl_cmd, capture, clean_transient, prepare_vod
+from .backend import ALERTS, EngineError, build_nm3u8dl_cmd, capture, clean_transient, prepare_vod
 from .credential import CredentialError
 from .retry import RetryError
 from .util import build_logger, error_record, utc_stamp, write_json_atomic
 
 LOG = build_logger("recorder.supervisor")
+_ALLOWED_ALERT_CODES = frozenset(name for name, _ in ALERTS)
 
 
 @dataclass
@@ -93,12 +94,13 @@ def bounded_resolve(fn, timeout):
 
 class Supervisor:
     def __init__(self, resolver, mode, cfg, out_dir, task_name, log_dir=None, *,
-                 note=None, request=None, assertion=None, reuse=None):
+                 note=None, request=None, assertion=None, reuse=None, on_alert=None):
         self.resolver = resolver
         self.mode = mode
         self.cfg = cfg
         self.task_name = task_name
         self.note = note or (lambda item: None)
+        self.on_alert = on_alert
         self.request = request
         self.quality = request["quality"] if request else "best"
         self.assertion = assertion
@@ -203,6 +205,15 @@ class Supervisor:
                       work_dir=str(self.out_dir), previous=previous)
         write_json_atomic(self.out_dir / "supervisor.json", result)
         return result
+
+    def emit_alert(self, code: str, attempt: int = 0) -> None:
+        """Forward an allowlisted backend alert code in real time without touching ledger rows."""
+        if self.on_alert is None or code not in _ALLOWED_ALERT_CODES:
+            return
+        try:
+            self.on_alert(code, int(attempt))
+        except Exception:
+            pass
 
     def terminate(self):
         self.stop_event.set()

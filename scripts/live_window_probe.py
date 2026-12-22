@@ -5,12 +5,16 @@
   python live_window_probe.py --coverage  # 收尾对账：今日已开播场次 vs 已测窗口，报漏测
 
 输出约定（供定时任务判断）：
-  NO_LIVE              无在播，且无临近开播
-  STARTING_SOON ...     无在播，但有节目在 ±15 分钟内开播（需要加密巡检）
-  LIVE_ALREADY_TESTED   在播但本窗口已测过
-  NEW_WINDOW ...        在播且新窗口，已记录
-  COVERAGE_OK           今日无漏测
-  COVERAGE_GAPS n ...   今日有 n 场开播但从未被测试
+  NO_LIVE                    无在播，且无临近开播
+  STARTING_SOON ...          无在播，但有节目在 ±15 分钟内开播（需要加密巡检）
+  LIVE_ALREADY_TESTED        在播但本窗口已测过
+  NEW_WINDOW ...             在播且新窗口，已记录
+  COVERAGE_OK                今日无漏测且全部 VERIFIED（退出码 0）
+  COVERAGE_ZERO_EPISODES     今日无已结束节目（退出码 0）
+  COVERAGE_GAP ...           今日存在未测场次（退出码 2）
+  COVERAGE_WITH_FAILURES ... 今日无未测但存在未通过场次（退出码 2）
+  COVERAGE_INCOMPLETE ...    节目清单分页截断，无法证明当日覆盖完整（退出码 2）
+  PROBE_ERROR ...            网络、接口或账本查询失败（退出码 1）
 """
 import json
 import os
@@ -454,20 +458,90 @@ def _failed(stage, exc):
     return 1
 
 
-def coverage(op, idt, *, db_path=None):
-    """今日（北京日期）覆盖对账：TESTED_OK / TESTED_FAILED / NEVER_TESTED 三分类。"""
-    q = ('{ episodes(liveStatus: ENDED, first: 60, orderBy:{orderDirection: DESC, episodeOrderField: STARTED_AT}) '
-         '{ edges { node { id title startedAt endedAt } } } }')
-    try:
-        episodes = _episodes(gql(op, idt, q), 'episodes')
-    except Exception as exc:
-        return _failed('graphql', exc)
-    if len(episodes) >= 60:
-        print(f'LIST_TRUNCATED ended={len(episodes)}')
+def _episodes_page(payload: dict, field: str) -> tuple[list[dict], bool, str | None, bool]:
+    """Parse GraphQL connection page -> (nodes, has_next_page, end_cursor, has_valid_page_info)."""
+    nodes = _episodes(payload, field)
+    page = payload.get('data', {}).get(field, {})
+    pinfo = page.get('pageInfo') if isinstance(page, dict) else None
+    if isinstance(pinfo, dict) and isinstance(pinfo.get('hasNextPage'), bool):
+        has_next = pinfo['hasNextPage']
+        raw_cur = pinfo.get('endCursor')
+        cursor = str(raw_cur) if isinstance(raw_cur, str) and raw_cur else None
+        return nodes, has_next, cursor, True
+    return nodes, False, None, False
+
+
+def coverage(op, idt, *, db_path=None, max_pages: int = 10):
+    """今日（北京日期）覆盖对账：分页跨过当日边界，区分覆盖通过(0)、缺口/失败/截断(2)与查询错误(1)。"""
     BJ = datetime.timezone(datetime.timedelta(hours=8))
     now_bj = datetime.datetime.now(BJ)
     now_jst = now_bj.astimezone(JST)
     date_bj = now_bj.strftime('%Y-%m-%d')
+    today_bj = now_bj.date()
+
+    page_size = 60
+    episodes: list[dict] = []
+    seen_ids: set[int] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    pages_fetched = 0
+    truncated = False
+    crossed_day_boundary = False
+    out_of_order = False
+    prev_ts: datetime.datetime | None = None
+
+    while pages_fetched < max(1, int(max_pages)):
+        after_clause = f', after: {json.dumps(cursor)}' if cursor else ''
+        q = (
+            f'{{ episodes(liveStatus: ENDED, first: {page_size}{after_clause}, '
+            'orderBy:{orderDirection: DESC, episodeOrderField: STARTED_AT}) '
+            '{ pageInfo { hasNextPage endCursor } edges { node { id title startedAt endedAt } } } }'
+        )
+        try:
+            page_nodes, has_next, end_cursor, has_page_info = _episodes_page(gql(op, idt, q), 'episodes')
+        except Exception as exc:
+            return _failed('graphql', exc)
+        pages_fetched += 1
+        oldest_date = None
+        for node in page_nodes:
+            nid = _numeric_id(node['id'])
+            if nid not in seen_ids:
+                seen_ids.add(nid)
+                episodes.append(node)
+            ts = parse_ts(node.get('startedAt'))
+            if ts:
+                if prev_ts is not None and ts > prev_ts:
+                    out_of_order = True
+                prev_ts = ts
+                d = ts.astimezone(BJ).date()
+                if oldest_date is None or d < oldest_date:
+                    oldest_date = d
+        if not out_of_order and oldest_date is not None and oldest_date < today_bj:
+            crossed_day_boundary = True
+            break
+        if has_page_info:
+            if not has_next:
+                break
+            if not end_cursor or end_cursor in seen_cursors:
+                truncated = True
+                break
+            seen_cursors.add(end_cursor)
+            cursor = end_cursor
+        else:
+            # Server/mock omitted valid pageInfo: a full page whose oldest item is still today (or out-of-order) cannot prove completeness.
+            if len(page_nodes) >= page_size or out_of_order:
+                truncated = True
+            break
+    else:
+        if not crossed_day_boundary:
+            truncated = True
+
+    if out_of_order:
+        truncated = True
+
+    if truncated:
+        print(f'LIST_TRUNCATED ended={len(episodes)} pages={pages_fetched}')
+
     l_kind, l_status, l_err = ledger_status_detail(db_path)
     if l_kind == 'unreadable':
         print(f'LEDGER_UNREADABLE {l_err}')
@@ -477,7 +551,7 @@ def coverage(op, idt, *, db_path=None):
     rows = []
     for n in episodes:
         s = parse_ts(n.get('startedAt'))
-        if not s or s.astimezone(BJ).date() != now_bj.date():
+        if not s or s.astimezone(BJ).date() != today_bj:
             continue
         nid = _numeric_id(n['id'])
         result = by_id.get(nid)
@@ -498,15 +572,18 @@ def coverage(op, idt, *, db_path=None):
     for hm, title, cls, result in rows:
         print(f'  {hm} {cls:<13} result={result or "-"} {title}')
 
+    if truncated:
+        print(f'COVERAGE_INCOMPLETE truncated=true total={total} ok={ok} failed={failed} never_tested={never}')
+        return 2
     if total == 0:
         print('COVERAGE_ZERO_EPISODES')
         return 0
     if never > 0:
         print(f'COVERAGE_GAP never_tested={never} failed={failed} ok={ok}')
-        return 0
+        return 2
     if failed > 0:
         print(f'COVERAGE_WITH_FAILURES never_tested=0 failed={failed} ok={ok}')
-        return 0
+        return 2
     print(f'COVERAGE_OK total={total} ok={ok}')
     return 0
 
@@ -537,6 +614,11 @@ def main():
         rc = check(op, idt, db_path=db_path)
         if rc == 0:
             note_probe_success()
+        elif rc == 2:
+            try:
+                note_probe_success()
+            except (OSError, RuntimeError, ValueError) as state_exc:
+                print(f'PROBE_STATE_WARN {type(state_exc).__name__}', file=sys.stderr)
         return rc
     except (OSError, RuntimeError) as exc:
         if isinstance(exc, ProbeNetworkFailure):
