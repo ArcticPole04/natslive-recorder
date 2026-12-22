@@ -47,6 +47,32 @@ jobs:
       - name: Byte-compile all sources
         run: python -B -m compileall -q recorder desktop scripts tests
 
+      - name: Validate tools lock file
+        run: |
+          # tools.lock.json is the single source of truth for engine versions.
+          # Fail early if it is malformed or loses a pinned field, so a bad edit
+          # cannot silently weaken the Windows job's hash verification.
+          python -B - <<'PY'
+          import json, sys
+          lock = json.load(open("tools.lock.json", encoding="utf-8"))
+          nm = lock["tools"]["n_m3u8dl"]
+          required = ["version", "installDir", "entrypoint", "sha256", "source"]
+          missing = [k for k in required if k not in nm]
+          if missing:
+              sys.exit(f"tools.lock.json n_m3u8dl missing fields: {missing}")
+          src = nm["source"]
+          for k in ("repo", "tag", "assetPattern", "assetName", "assetSha256"):
+              if k not in src:
+                  sys.exit(f"tools.lock.json n_m3u8dl.source missing field: {k}")
+          if len(nm["sha256"]) != 64 or len(src["assetSha256"]) != 64:
+              sys.exit("tools.lock.json SHA-256 fields must be 64 hex chars")
+          sl = lock["tools"]["streamlink"]
+          for k in ("version", "installDir", "source"):
+              if k not in sl:
+                  sys.exit(f"tools.lock.json streamlink missing field: {k}")
+          print("tools.lock.json OK: n_m3u8dl", nm["version"], "streamlink", sl["version"])
+          PY
+
       - name: Verify tracked test helpers exist
         run: |
           # tests/_tiers.py is imported by six tracked test modules.
@@ -95,45 +121,66 @@ jobs:
         run: choco install ffmpeg -y --no-progress
         shell: pwsh
 
-      - name: Provision Streamlink 8.6.3 module directory
+      - name: Provision Streamlink module directory
         shell: pwsh
         run: |
           # Streamlink must live at <tools>/streamlink-8.6.3/streamlink so that
           # tests can sys.path.insert() the parent and `import streamlink`.
-          $tools = Join-Path $PWD "tools"
-          $sl = Join-Path $tools "streamlink-8.6.3"
-          New-Item -ItemType Directory -Force -Path $sl | Out-Null
-          python -m pip install --target $sl "streamlink==8.6.3"
-          if (-not (Test-Path (Join-Path $sl "streamlink"))) {
-            throw "streamlink package did not land in $sl"
+          # Version comes from tools.lock.json, not from this file.
+          $ErrorActionPreference = "Stop"
+          $lock = Get-Content "tools.lock.json" -Raw | ConvertFrom-Json
+          $sl = $lock.tools.streamlink
+          $target = Join-Path $PWD $sl.installDir
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          python -m pip install --target $target "$($sl.source.package)==$($sl.source.version)"
+          if (-not (Test-Path (Join-Path $target "streamlink"))) {
+            throw "streamlink package did not land in $target"
           }
 
       - name: Provision N_m3u8DL-RE
         shell: pwsh
         run: |
-          # The upstream project publishes only "-beta" tags and its asset names
-          # carry a build-date suffix, so the URL cannot be hardcoded. Resolve the
-          # Windows x64 asset through the API and pin the version we validated.
+          # Version, tag and expected hashes all come from tools.lock.json.
+          # The asset name carries a build-date suffix and upstream publishes
+          # only '-beta' tags, so resolve it through the API and then verify the
+          # bytes against the pinned digests.
           $ErrorActionPreference = "Stop"
-          $tag = "v0.6.0-beta"
-          $tools = Join-Path $PWD "tools"
-          $nm = Join-Path $tools "nm3u8dl-0.6.0"
-          New-Item -ItemType Directory -Force -Path $nm | Out-Null
+          $lock = Get-Content "tools.lock.json" -Raw | ConvertFrom-Json
+          $nm = $lock.tools.n_m3u8dl
+          $src = $nm.source
+          $target = Join-Path $PWD $nm.installDir
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
 
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/tags/$tag"
-          $asset = $release.assets | Where-Object { $_.name -match 'win-x64' } | Select-Object -First 1
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$($src.repo)/releases/tags/$($src.tag)"
+          $asset = $release.assets | Where-Object { $_.name -match $src.assetPattern } | Select-Object -First 1
           if (-not $asset) {
             $names = ($release.assets.name -join ", ")
-            throw "No win-x64 asset for $tag. Available: $names"
+            throw "No asset matching '$($src.assetPattern)' for $($src.tag). Available: $names"
+          }
+          if ($asset.name -ne $src.assetName) {
+            throw "Asset name drifted: lock pins $($src.assetName), release offers $($asset.name). Update tools.lock.json after re-validating."
           }
           Write-Host "Downloading $($asset.name) ($($asset.size) bytes)"
 
           $zip = Join-Path $env:RUNNER_TEMP "nm3u8dl.zip"
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $nm -Force
 
-          $exe = Get-ChildItem -Path $nm -Filter "N_m3u8DL-RE.exe" -Recurse | Select-Object -First 1
-          if (-not $exe) { throw "N_m3u8DL-RE.exe not found after extraction" }
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($zipHash -ne $src.assetSha256) {
+            throw "Archive SHA-256 mismatch: expected $($src.assetSha256), got $zipHash"
+          }
+          Write-Host "Archive SHA-256 verified: $zipHash"
+
+          Expand-Archive -Path $zip -DestinationPath $target -Force
+
+          $exe = Get-ChildItem -Path $target -Filter $nm.entrypoint -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "$($nm.entrypoint) not found after extraction" }
+
+          $exeHash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($exeHash -ne $nm.sha256) {
+            throw "Binary SHA-256 mismatch: expected $($nm.sha256), got $exeHash"
+          }
+          Write-Host "Binary SHA-256 verified: $exeHash"
           Write-Host "Provisioned: $($exe.FullName)"
 
       - name: Report tool versions

@@ -29,6 +29,27 @@ tools/
     └── N_m3u8DL-RE.exe
 ```
 
+### 工具版本锁定
+
+**`tools.lock.json` 是外部引擎版本的唯一事实来源。** 它钉住了版本、下载地址与 SHA-256，CI 直接从它读取并校验字节。
+
+校验本地 `tools/` 是否与 lock 一致：
+
+```powershell
+python -B scripts/check_tools_lock.py
+```
+
+全部匹配时退出码为 `0`；哈希或版本不符时退出码为 `1` 并打印期望值与实际值。
+
+**升级引擎的正确顺序**：
+
+1. 更新 `tools.lock.json`（版本、tag、资源名、哈希）
+2. 运行 `python -B scripts/check_tools_lock.py` 确认本地与新 lock 一致
+3. 同步 `README.md`、`docs/RELIABILITY.md`、`recorder/config.toml` 中的版本描述
+4. 跑完整测试后再提交
+
+不要在 CI 或文档里硬编码版本号——CI 会校验 lock 文件的字段完整性，字段缺失会直接失败。
+
 注意 `NATSLIVE_TEST_TOOLS` 与 `NATSLIVE_TOOLS_ROOT` 含义不同：前者直接指向 `tools/` 目录本身，后者是 `recorder/config.toml` 中相对工具路径的根。细节见 [docs/RELIABILITY.md](docs/RELIABILITY.md)。
 
 ## 跑测试
