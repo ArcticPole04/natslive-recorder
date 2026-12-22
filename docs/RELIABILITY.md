@@ -8,6 +8,10 @@
 
 Python 依赖见 `requirements.txt`（PySide6-Essentials 6.12.0、psutil 7.2.2）。Streamlink、N_m3u8DL-RE 与 FFmpeg/FFprobe 需另行获取并核对版本。`recorder/config.toml` 的 `paths.auth_state` 默认是 `private_inputs/auth_state.json`，须由使用者在合法授权范围内自备；本仓库不提供获取、填写或导出账号凭据的交互。
 
+`NATSLIVE_TOOLS_ROOT` 是 `recorder/config.toml` 中**相对工具路径的根**：不设置时为仓库根，设置后解析为 `<$NATSLIVE_TOOLS_ROOT>/tools/...`（默认配置的 `tools/...` 前缀需保留）。测试用的 `NATSLIVE_TEST_TOOLS`（兼容旧名 `P1_TEST_TOOLS`）则直接指向包含 `streamlink-8.6.3/` 与 `nm3u8dl-0.6.0/` 的 `tools/` 目录，两者不是同一含义。`tools/` 不纳入版本库。
+
+账号接入（`python -m recorder.cli auth-setup`，或桌面端「账号接入」向导）只接受用户本人在系统浏览器完成官方登录后导入的本地续期凭据；不接受 `--refresh-token` / `--api-key` 明文参数，交互输入不回显，验证失败不会覆盖已有有效凭据。`--from-file` 默认联网做一次安全校验，`--no-verify` 仅离线落盘，覆盖已有有效凭据需加 `--force`。`doctor --deep` 会在 `media_root` 或其最近已存在上级目录短暂创建并立即清理两个 `.natslive_doctor_*` 探测文件，用于确认写盘与同卷硬链接能力。
+
 ```powershell
 python -m recorder.cli doctor
 python -m recorder.cli list
@@ -35,7 +39,7 @@ python -m recorder.cli reconcile
 
 `0`：`VERIFIED`，或 VOD 在重核后 `ALREADY_COMPLETE`。`2`：`UNKNOWN`（边界或机位未证实）、`PARTIAL`（存在缺口、异常或技术检查失败）；监控时也可表示无匹配或已派单。`1`：无可用素材、录制失败、忙、存储或对账错误（`reconcile` 在存在 `faults`、`LOST` 或孤立 `REUSE_INVALIDATED` 回执时均返回 `1`，仅存在 `busy` 时返回 `2`，其余返回 `0`）。`INTERRUPTED` 是属主异常退出（或对账确认属主已退出）；先保留素材，再决定是否重录。手动 `verify` 只做诊断，无法凭一份事后清单签发归档资格；`recorder/config.toml` 的 `[verify] duration_tolerance_factor` 仅用于手动 `verify`，生产归档证据（`recorder/evidence.py`）固定使用 `0.5`，不可通过配置调宽。
 
-并发上限与安全回收：所有入口（含桌面端动态准入与 CLI）统一受 `recorder/config.toml` 的 `[supervisor] max_concurrent` 硬上限约束，动态准入只能向下收紧。`python -m recorder.cli storage` 可只读查看空间分布与可回收原片/分片；`python -m recorder.cli reclaim --run-id <rid> [--execute]` 默认仅干跑预览，显式加 `--execute` 后仅将安全终态的 `runs/<run_id>/aNNN/` 移入系统回收站（绝不降级为永久删除，始终保留 `verified/` 成片、`verify.json` 与账本）。401 强刷后重放走有界瞬时重试（强刷严格限 1 次，若重放遇 404/429 将按 `RetryError` 抛出）。
+并发上限与安全回收：所有入口（含桌面端动态准入与 CLI）统一受 `recorder/config.toml` 的 `[supervisor] max_concurrent` 硬上限约束，动态准入只能向下收紧。`python -m recorder.cli storage` 可只读查看空间分布与可回收原片/分片；`python -m recorder.cli reclaim --run-id <rid> [--execute]` 默认仅干跑预览，显式加 `--execute` 后仅将安全终态的 `runs/<run_id>/aNNN/` 移入系统回收站（绝不降级为永久删除，始终保留 `verified/` 成片、`verify.json` 与账本）。可回收范围仅限成片大小/哈希/独立性复核通过的 `VERIFIED`，以及 `FATAL`、`INTERRUPTED`；`PARTIAL`、`UNKNOWN`、`LOST` 与活跃任务一律排除。实际可恢复性取决于目标卷的 Windows 回收站策略与配额。401 强刷后重放走有界瞬时重试（强刷严格限 1 次，若重放遇 404/429 将按 `RetryError` 抛出）。
 
 ## 离线验收与开放项
 
