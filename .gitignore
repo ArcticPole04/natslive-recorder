@@ -44,3 +44,6 @@ debug.log
 # 受控合成测试夹具（必须纳入版本库）
 !tests/fixtures/
 !tests/fixtures/**
+
+# 验证证据（harness 通用引擎输出，不提交）
+.verify/
