@@ -20,6 +20,14 @@ LOG = build_logger("recorder.supervisor")
 _ALLOWED_ALERT_CODES = frozenset(name for name, _ in ALERTS)
 
 
+def validate_thread_count(value, *, allow_none: bool = False) -> int | None:
+    if value is None and allow_none:
+        return None
+    if type(value) is not int or not (1 <= value <= 10):
+        raise ValueError("INVALID_RETRY_BUDGET")
+    return value
+
+
 @dataclass
 class SupervisorConfig:
     live_backend: str = "streamlink"
@@ -31,6 +39,7 @@ class SupervisorConfig:
     streamlink_segment_attempts: int = 12
     streamlink_playlist_reload_attempts: int = 10
     streamlink_segment_threads: int = 1
+    n_m3u8dl_thread_count: int | None = None
     n_m3u8dl_retry_count: int = 20
     restart_max: int = 10
     restart_base_s: float = 2.0
@@ -45,7 +54,9 @@ class SupervisorConfig:
         for value in (self.startup_timeout_s, self.stall_timeout_s, self.max_runtime_s, self.poll_interval_s):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("INVALID_TIMEOUT")
-        if not (0 <= self.restart_max <= 50 and 1 <= self.streamlink_segment_threads <= 10
+        validate_thread_count(self.streamlink_segment_threads)
+        validate_thread_count(self.n_m3u8dl_thread_count, allow_none=True)
+        if not (0 <= self.restart_max <= 50
                 and 1 <= self.streamlink_segment_attempts <= 100 and 1 <= self.streamlink_playlist_reload_attempts <= 100
                 and 1 <= self.n_m3u8dl_retry_count <= 100 and 0 <= self.restart_base_s <= self.restart_cap_s <= 300):
             raise ValueError("INVALID_RETRY_BUDGET")

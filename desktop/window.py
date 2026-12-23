@@ -1043,6 +1043,34 @@ class Window(W.QMainWindow):
                 True,
             )
         )
+        threads_row = W.QHBoxLayout()
+        threads_row.addWidget(label("单任务分片并发下载线程数", "teal"))
+        threads_row.addStretch()
+        threads_spin = W.QSpinBox()
+        threads_spin.setRange(1, 10)
+        threads_spin.setSuffix(" 线程")
+        default_threads = 1
+        if self.p.download_threads is not None:
+            default_threads = self.p.download_threads
+        elif not self.offline:
+            try:
+                cfg = self._load_p1_config()
+                sup = cfg.get("supervisor") if isinstance(cfg, dict) else None
+                raw = sup.get("streamlink_segment_threads", 1) if isinstance(sup, dict) else 1
+                if type(raw) is int and 1 <= raw <= 10:
+                    default_threads = raw
+            except Exception:
+                default_threads = 1
+        threads_spin.setValue(max(1, min(10, default_threads)))
+        threads_row.addWidget(threads_spin)
+        lay.addLayout(threads_row)
+        lay.addWidget(
+            label(
+                "保存在本地桌面设置（plan.json），同时应用于直播分片与回放下载（1–10，默认 1，对新开始的录制生效；过高可能触发平台限流或 HTTP 403）。",
+                "muted",
+                True,
+            )
+        )
         lay.addWidget(label("已关注的出演者", "teal"))
         names = W.QListWidget()
         names.addItems(self.p.follows)
@@ -1072,9 +1100,11 @@ class Window(W.QMainWindow):
                 return
             try:
                 self.p.update_settings(
-                    stay.isChecked(), [names.item(i).text() for i in range(names.count())]
+                    stay.isChecked(),
+                    [names.item(i).text() for i in range(names.count())],
+                    download_threads=threads_spin.value(),
                 )
-            except OSError:
+            except (OSError, ValueError):
                 W.QMessageBox.warning(
                     dlg,
                     "保存失败",

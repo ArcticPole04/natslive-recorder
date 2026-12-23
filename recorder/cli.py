@@ -31,7 +31,7 @@ from .credential import (
     setup_auth_state,
 )
 from .source import SourceClient, SourceConfig
-from .supervisor import Supervisor, SupervisorConfig
+from .supervisor import Supervisor, SupervisorConfig, validate_thread_count
 from .util import StorageError, error_record
 from .ledger import Busy, Ledger, Monitored
 from .evidence import verdict
@@ -102,7 +102,8 @@ def make_supervisor_cfg(cfg: dict) -> SupervisorConfig:
         streamlink_retry_max=max(1, int(s.get("streamlink_retry_max", 3))),
         streamlink_segment_attempts=int(s.get("streamlink_segment_attempts", 12)),
         streamlink_playlist_reload_attempts=int(s.get("streamlink_playlist_reload_attempts", 10)),
-        streamlink_segment_threads=int(s.get("streamlink_segment_threads", 1)),
+        streamlink_segment_threads=validate_thread_count(s.get("streamlink_segment_threads", 1)),
+        n_m3u8dl_thread_count=validate_thread_count(s.get("n_m3u8dl_thread_count"), allow_none=True),
         n_m3u8dl_retry_count=int(s.get("n_m3u8dl_retry_count", 20)),
         restart_max=int(s.get("restart_max", 10)),
         restart_base_s=float(s.get("restart_base_s", 2.0)),

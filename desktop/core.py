@@ -156,6 +156,7 @@ class Planner:
         self.seen: set[str] = set()
         self.stay = False
         self.tip = False
+        self.download_threads: int | None = None
         self.fresh = 0
         self.air: set[str] = set()
         self.upcoming: set[str] = set()
@@ -193,6 +194,11 @@ class Planner:
                         raise ValueError("task string fields must be strings")
                 stay = data.get("stay", False)
                 tip = data.get("tip", False)
+                raw_threads = data.get("download_threads")
+                if raw_threads is not None:
+                    if type(raw_threads) is not int or not (1 <= raw_threads <= 10):
+                        raise ValueError("download_threads must be int in 1..10 or null")
+                download_threads = raw_threads
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 self.recovery_needed = True
                 self.plan_error = f"{type(exc).__name__}: {exc}"[:200]
@@ -204,6 +210,7 @@ class Planner:
             self.seen = seen
             self.stay = stay
             self.tip = tip
+            self.download_threads = download_threads
         changed = False
         for t in self.tasks.values():
             if t.phase in ACTIVE:
@@ -263,6 +270,7 @@ class Planner:
                 "seen": sorted(self.seen),
                 "stay": self.stay,
                 "tip": self.tip,
+                "download_threads": self.download_threads,
             },
             default=asdict,
             ensure_ascii=False,
@@ -300,6 +308,7 @@ class Planner:
             "seen": set(self.seen),
             "stay": self.stay,
             "tip": self.tip,
+            "download_threads": self.download_threads,
             "fresh": self.fresh,
             "air": set(self.air),
             "upcoming": set(self.upcoming),
@@ -327,6 +336,7 @@ class Planner:
         self.seen.update(state["seen"])
         self.stay = state["stay"]
         self.tip = state["tip"]
+        self.download_threads = state["download_threads"]
         self.fresh = state["fresh"]
         self.air.clear()
         self.air.update(state["air"])
@@ -362,7 +372,17 @@ class Planner:
         return backup
 
     @_atomic
-    def update_settings(self, stay: bool, follows: list[str]) -> None:
+    def update_settings(
+        self,
+        stay: bool,
+        follows: list[str],
+        *,
+        download_threads: int | None = None,
+    ) -> None:
+        if download_threads is not None:
+            if type(download_threads) is not int or not (1 <= download_threads <= 10):
+                raise ValueError("并发下载线程数必须在 1 到 10 之间")
+            self.download_threads = download_threads
         self.stay = stay
         self.follows = list(follows)
         self.save()

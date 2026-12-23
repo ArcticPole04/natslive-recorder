@@ -63,10 +63,14 @@ def prepare_vod(cfg, url, quality, assertion, timeout):
 
 
 def build_nm3u8dl_cmd(cfg, url, save_dir, save_name, tmp_dir):
-    return [cfg.n_m3u8dl_exe, str(url), "--save-dir", str(save_dir), "--save-name", save_name,
-            "--tmp-dir", str(tmp_dir), "--no-log", "--auto-select", "--download-retry-count",
-            str(cfg.n_m3u8dl_retry_count), "--check-segments-count", "--write-meta-json",
-            "--binary-merge", "--del-after-done", "false"]
+    cmd = [cfg.n_m3u8dl_exe, str(url), "--save-dir", str(save_dir), "--save-name", save_name,
+           "--tmp-dir", str(tmp_dir), "--no-log", "--auto-select", "--download-retry-count",
+           str(cfg.n_m3u8dl_retry_count), "--check-segments-count", "--write-meta-json",
+           "--binary-merge", "--del-after-done", "false"]
+    threads = getattr(cfg, "n_m3u8dl_thread_count", None)
+    if threads is not None:
+        cmd.extend(["--thread-count", str(int(threads))])
+    return cmd
 
 
 def clean_transient(folder):

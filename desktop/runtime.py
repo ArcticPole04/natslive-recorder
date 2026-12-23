@@ -381,12 +381,24 @@ class Runtime:
             def on_rec_event(summary: dict, key: str = k) -> None:
                 self.events.put(("rec_event", key, summary))
 
+            def _effective_cfg() -> dict:
+                base = dict(self.cfg) if isinstance(self.cfg, dict) else {}
+                threads = getattr(self.p, "download_threads", None)
+                if type(threads) is int and 1 <= threads <= 10:
+                    sup = dict(base.get("supervisor") or {})
+                    sup["streamlink_segment_threads"] = threads
+                    sup["n_m3u8dl_thread_count"] = threads
+                    base["supervisor"] = sup
+                return base
+
+            effective_cfg = _effective_cfg()
+
             def _run_record(
                 ep=p.episodes[k],
                 rk=kind,
                 sl=slots,
                 st=stop,
-                cf=self.cfg,
+                cf=effective_cfg,
                 cl=self.client,
                 nt=notify,
                 ev=on_rec_event,
