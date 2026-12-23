@@ -30,6 +30,7 @@ from recorder.ledger import Ledger, read_ledger
 from recorder.storage import inspect_storage, reclaim_runs
 from recorder.util import StorageError
 
+from . import icons, theme
 from .core import (
     ACTIVE,
     DEFAULT_MAX_RUNTIME_S,
@@ -56,41 +57,18 @@ from .live_watch import (
 )
 from .runtime import _AUTH_ERROR_MESSAGES, production
 from .source import lookup_episode
+from .widgets import (
+    Divider,
+    EmptyStateWidget,
+    EpisodeDelegate,
+    MonitorBar,
+    StatusBadgeDelegate,
+    StatusPill,
+    SwitchCheckBox,
+    TaskCard,
+    TimeOrReadDelegate,
+)
 from .windows import set_startup, startup
-
-STYLE = """
-QWidget {font-family:"Microsoft YaHei UI","Yu Gothic UI";font-size:14px;color:#1a3441;}
-QMainWindow, QWidget#root, QDialog {background:#f4f7f9;}
-QFrame#sheet,QWidget#side,QScrollArea {background:#ffffff;border:none;}
-QLabel {background:transparent;}
-QLabel#logo {font-size:20px;font-weight:750;letter-spacing:1px;}
-QLabel#headline {font-size:21px;font-weight:650;}
-QLabel#muted {color:#526774;font-size:13px;}
-QLabel#teal {color:#006b66;font-weight:650;}
-QLabel#alert {color:#984413;font-weight:600;}
-QPushButton,QLineEdit,QComboBox {border:1px solid #bdcdd4; background:white; border-radius:5px; min-height:22px; padding:6px 12px;}
-QLineEdit {padding:7px 12px;selection-background-color:#006960;}
-QPushButton:hover,QComboBox:hover {background:#edf7f6;border-color:#679e9a;}
-QPushButton:pressed {background:#cde9e4;}
-QPushButton:disabled {background:#eff3f6;color:#647784;border-color:#dce4e8;}
-QPushButton#primary {background:#006d65;color:white;font-weight:650;border:1px solid #006d65;padding:9px 18px;}
-QPushButton#primary:hover {background:#00574f;}
-QPushButton#primary:disabled {background:#d7e5e4;color:#4c6261;border-color:#d7e5e4;}
-QPushButton#tab {background:transparent;padding:9px 12px;border:none;border-radius:0;color:#526774;}
-QPushButton#tab:checked {border-bottom:3px solid #00746d;color:#005e58;font-weight:650;}
-QPushButton#tab:hover {background:#e5eeef;}
-QPushButton:focus,QLineEdit:focus,QComboBox:focus,QTableWidget:focus {border:1px solid #007b73;}
-QTableWidget,QListWidget {border:0;background:white;selection-background-color:#d8f0ec;selection-color:#123c3c;outline:0;}
-QTableWidget::item {padding:6px 8px;border-bottom:1px solid #e8eef0;}
-QTableWidget::item:hover:!selected {background:#f0f8f8;}
-QHeaderView::section {background:#eaf0f3;color:#425c68;padding:9px 8px;font-size:13px;font-weight:600;border:none;}
-QCheckBox {spacing:8px;min-height:28px;}
-QSplitter::handle {background:#e2eaee;}
-QTextEdit {border:none;background:#f3f7f9;padding:7px;selection-background-color:#006d65;}
-QMenu {background:white;border:1px solid #c9d5db;}
-QMenu::item {padding:8px 20px;} QMenu::item:selected {background:#d8f0ec;}
-"""
-
 
 def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
     w = W.QLabel(text)
@@ -202,15 +180,16 @@ def _select_combo_data(combo: W.QComboBox, value: object) -> None:
     combo.setCurrentIndex(idx if idx >= 0 else 0)
 
 
-def mark() -> G.QIcon:
+def mark(mode: str | None = None) -> G.QIcon:
+    m = theme.resolve_mode(mode or theme.current_mode())
     image = G.QPixmap(64, 64)
     image.fill(C.Qt.transparent)
     painter = G.QPainter(image)
     painter.setRenderHint(G.QPainter.Antialiasing)
     painter.setPen(C.Qt.NoPen)
-    painter.setBrush(G.QColor("#006d65"))
+    painter.setBrush(G.QColor(theme.token(m, "brand")))
     painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
-    painter.setBrush(G.QColor("#ffffff"))
+    painter.setBrush(G.QColor(theme.token(m, "text-on-brand")))
     for x, h in [(13, 14), (23, 32), (33, 22), (43, 38)]:
         painter.drawRoundedRect(x, 32 - h // 2, 6, h, 3, 3)
     painter.end()
@@ -256,10 +235,10 @@ class Window(W.QMainWindow):
         self.quitting = False
         self.tray = None
         self.setWindowTitle("NATSLIVE Recorder" + (" · 离线预览" if offline else ""))
+        theme.apply_theme(W.QApplication.instance(), getattr(p, "ui_theme", "system"))
         self.setWindowIcon(mark())
-        self.setStyleSheet(STYLE)
-        self.resize(1160, 736)
-        self.setMinimumSize(820, 540)
+        self.resize(1280, 800)
+        self.setMinimumSize(960, 600)
         root = W.QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
@@ -299,9 +278,6 @@ class Window(W.QMainWindow):
         self.search = W.QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索出演者、节目名或简介    Ctrl+F")
-        palette = self.search.palette()
-        palette.setColor(G.QPalette.PlaceholderText, G.QColor("#526774"))
-        self.search.setPalette(palette)
         self.search.setAccessibleName("搜索节目")
         self.search.setMaxLength(80)
         self.search.textChanged.connect(self.render)
@@ -338,19 +314,24 @@ class Window(W.QMainWindow):
         t.setShowGrid(False)
         t.setWordWrap(False)
         t.verticalHeader().hide()
-        t.verticalHeader().setDefaultSectionSize(66)
+        t.verticalHeader().setDefaultSectionSize(56)
         t.setSelectionBehavior(W.QAbstractItemView.SelectRows)
         t.setSelectionMode(W.QAbstractItemView.SingleSelection)
         t.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         t.setTextElideMode(C.Qt.ElideRight)
+        t.setMouseTracking(True)
+        t.horizontalHeader().setFixedHeight(36)
         t.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
         t.horizontalHeader().setSectionResizeMode(1, W.QHeaderView.Stretch)
-        t.setColumnWidth(0, 136)
-        t.setColumnWidth(2, 108)
+        t.setColumnWidth(0, 150)
+        t.setColumnWidth(2, 140)
+        t.setItemDelegateForColumn(0, TimeOrReadDelegate(t))
+        t.setItemDelegateForColumn(1, EpisodeDelegate(t))
+        t.setItemDelegateForColumn(2, StatusBadgeDelegate(t))
         t.currentCellChanged.connect(self.select)
-        t.setMinimumWidth(378)
-        self.empty = label("", "muted", True)
-        self.empty.setAlignment(C.Qt.AlignCenter)
+        t.setMinimumWidth(420)
+        self.empty = EmptyStateWidget()
+        self.empty.action_triggered.connect(self._on_empty_action)
         lay.addWidget(self.empty, 1)
         self.summary = label()
         self.summary.setContentsMargins(14, 10, 14, 12)
@@ -506,6 +487,17 @@ class Window(W.QMainWindow):
         self.only.setChecked(False)
         self.search.clear()
         self.render()
+
+    def _on_empty_action(self) -> None:
+        if self.search.text().strip() or self.only.isChecked():
+            self.search.clear()
+            self.only.setChecked(False)
+            self.render()
+            return
+        if self.mode == 0:
+            self.reload()
+        elif self.mode == 1:
+            self.switch(0)
 
     @staticmethod
     def _valid_run_id(value: object) -> bool:
@@ -1297,8 +1289,7 @@ class Window(W.QMainWindow):
                         k,
                         (
                             local(e.start),
-                            ("★  " if any(t.important for _, t in tasks) else "")
-                            + (e.cast or "出演名单待更新")
+                            (e.cast or "出演名单待更新")
                             + "\n"
                             + (" · ".join(filter(None, [e.series, e.title]))),
                             state,
@@ -1321,32 +1312,39 @@ class Window(W.QMainWindow):
                 previous_note and note and previous_note["id"] == note["id"]
             ):
                 target = i
+            ep_obj = p.episodes.get(k) if self.mode != 3 else None
+            is_imp = bool(
+                self.mode != 3 and any(tk_obj.important for _, tk_obj in p.episode_tasks(k))
+            )
+            jst_sub = ""
+            if ep_obj is not None:
+                jst_dt = datetime.fromtimestamp(ep_obj.start, timezone(timedelta(hours=9)))
+                jst_sub = "JST " + jst_dt.strftime("%m/%d %H:%M")
             for col, value in enumerate(values):
                 item = W.QTableWidgetItem(value)
-                if col == 2 or (note and not note["read"]):
-                    item.setForeground(
-                        G.QColor(
-                            "#91600a"
-                            if any(
-                                w in value
-                                for w in ("疑似出演", "待确认", "未完成", "部分完成", "已失效", "待核对")
-                            )
-                            else "#00665e"
-                        )
-                    )
+                if col == 0 and jst_sub:
+                    item.setData(C.Qt.UserRole + 2, jst_sub)
+                if col == 1 and is_imp:
+                    item.setData(C.Qt.UserRole + 1, True)
                 t.setItem(i, col, item)
         t.setVisible(bool(rows))
         self.empty.setVisible(not rows)
-        self.empty.setText(
-            "没有匹配的节目\n换个名字，或清除筛选条件。"
-            if q or self.only.isChecked()
-            else [
-                "暂无节目 · 可点右上角刷新",
-                "还没有预约 · 到节目表选择场次",
-                "录制开始后，这里会保留结果和素材",
-                "关注出演者后，新场次会显示在这里",
-            ][self.mode]
-        )
+        if q or self.only.isChecked():
+            self.empty.configure(
+                "search",
+                "没有匹配的节目",
+                "换个名字，或清除筛选条件",
+                "清除筛选",
+            )
+        else:
+            empty_specs = [
+                ("calendar_search", "暂无节目", "点右上角刷新获取最新节目表", "刷新节目表", not self.offline),
+                ("calendar_add", "还没有预约", "到节目表选择场次后预约录制", "去节目表", True),
+                ("film", "录制开始后这里会保留结果", "已核验的成片会出现在这里", "", False),
+                ("bell", "关注出演者后新场次会出现在这里", "", "", False),
+            ]
+            ic_name, e_title, e_desc, e_act, e_en = empty_specs[self.mode]
+            self.empty.configure(ic_name, e_title, e_desc, e_act, e_en)
         if rows:
             t.setCurrentCell(target, 1)
         t.blockSignals(False)
