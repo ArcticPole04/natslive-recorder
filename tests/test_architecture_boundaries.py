@@ -245,6 +245,28 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         forbidden = {"recorder.backend", "recorder.supervisor", "recorder.source", "recorder.service", "recorder.cli"}
         self.assertEqual(ledger_deps & forbidden, set(), f"Ledger must not depend on {ledger_deps & forbidden}")
 
+    def test_desktop_ui_presentation_layer_never_imports_recorder(self):
+        edges = _collect_internal_imports()
+        ui_modules = (
+            "desktop.window",
+            "desktop.dialogs",
+            "desktop.watch_bridge",
+            "desktop.widgets",
+            "desktop.theme",
+            "desktop.icons",
+        )
+        violations: list[str] = []
+        for mod in ui_modules:
+            self.assertIn(mod, edges, f"Expected UI module {mod} to exist")
+            for dst, _, ln, _ in edges[mod]:
+                if dst == "recorder" or dst.startswith("recorder."):
+                    violations.append(f"{mod}:{ln} -> {dst}")
+        self.assertEqual(
+            violations,
+            [],
+            f"Layer-5 UI modules must talk through desktop.services, never recorder.*: {violations}",
+        )
+
     def test_desktop_and_recorder_internals_never_import_recorder_cli(self):
         edges = _collect_internal_imports()
         violations = [

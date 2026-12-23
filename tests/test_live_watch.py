@@ -547,7 +547,7 @@ class LiveWatchBridgeTests(unittest.TestCase):
         win_off.select(0)
         self.assertTrue(win_off.watch_btn.isHidden())
         with patch("desktop.window.G.QDesktopServices.openUrl", side_effect=AssertionError("offline must not open url")), \
-             patch("desktop.window.launch_external_player", side_effect=AssertionError("offline must not launch player")):
+             patch("desktop.watch_bridge.launch_external_player", side_effect=AssertionError("offline must not launch player")):
             win_off.watch_live()
         self.assertIsNone(win_off._watch_server)
 
@@ -593,7 +593,7 @@ class LiveWatchBridgeTests(unittest.TestCase):
                 act.trigger()
                 return act
 
-        with patch("desktop.window.discover_players", return_value=fake_players), \
+        with patch("desktop.watch_bridge.discover_players", return_value=fake_players), \
              patch("desktop.window.W.QMenu", TriggerBrowserMenu), \
              patch("desktop.window.G.QDesktopServices.openUrl", side_effect=lambda qurl: opened_urls.append(qurl.toString())):
             win_off.watch_live()
@@ -604,9 +604,9 @@ class LiveWatchBridgeTests(unittest.TestCase):
         self.assertTrue(opened_urls[0].startswith("http://127.0.0.1:"))
         self.assertIn("/watch?episode=18350", opened_urls[0])
 
-        with patch("desktop.window.discover_players", return_value=fake_players), \
+        with patch("desktop.watch_bridge.discover_players", return_value=fake_players), \
              patch("desktop.window.W.QMenu", TriggerVlcDualMenu), \
-             patch("desktop.window.launch_external_player", side_effect=lambda kind, url, **kw: launched.append((kind, url, kw))):
+             patch("desktop.watch_bridge.launch_external_player", side_effect=lambda kind, url, **kw: launched.append((kind, url, kw))):
             win_off.watch_live()
 
         self.assertEqual(len(launched), 2)

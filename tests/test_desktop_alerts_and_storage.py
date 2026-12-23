@@ -147,7 +147,7 @@ class DesktopBacklogW01W03W04Tests(unittest.TestCase):
         rt = Mock()
         rt.cfg = {"paths": {"media_root": str(self.root / "m1")}}
         win.runtime = rt
-        with patch("desktop.window.read_ledger", return_value={"status": "unavailable", "runs": {}, "error": "LedgerUnavailable"}) as rl:
+        with patch("desktop.services.read_ledger", return_value={"status": "unavailable", "runs": {}, "error": "LedgerUnavailable"}) as rl:
             win._refresh_ledger()
             win._refresh_ledger()  # cached hit -> must NOT call read_ledger again
             self.assertEqual(rl.call_count, 1)

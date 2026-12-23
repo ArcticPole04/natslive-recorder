@@ -813,3 +813,21 @@ def add_password_toggle(edit: W.QLineEdit) -> None:
 
     action.triggered.connect(toggle)
 
+
+def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
+    w = W.QLabel(text)
+    w.setObjectName(role)
+    w.setTextFormat(C.Qt.PlainText)
+    w.setWordWrap(wrap)
+    if wrap:
+        w.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+    return w
+
+
+def button(text: str, fn, role: str = "") -> W.QPushButton:
+    b = W.QPushButton(text)
+    b.setObjectName(role)
+    b.clicked.connect(fn)
+    b.setCursor(C.Qt.PointingHandCursor)
+    return b
+

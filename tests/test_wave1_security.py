@@ -361,10 +361,10 @@ class R2OfflinePreviewIsolationTests(unittest.TestCase):
         # Direct programmatic calls must all be blocked with zero real config/network/disk/desktop calls
         with patch.object(W.QMessageBox, "information") as info_box, \
              patch.object(G.QDesktopServices, "openUrl", side_effect=AssertionError("must not open url/file")), \
-             patch("desktop.window.setup_auth_state", side_effect=AssertionError("must not save auth")), \
-             patch("desktop.window.run_doctor", side_effect=AssertionError("must not run doctor")), \
-             patch("desktop.window.inspect_storage", side_effect=AssertionError("must not inspect storage")), \
-             patch("desktop.window.reclaim_runs", side_effect=AssertionError("must not reclaim")), \
+             patch("desktop.services.setup_auth_state", side_effect=AssertionError("must not save auth")), \
+             patch("desktop.services.run_doctor", side_effect=AssertionError("must not run doctor")), \
+             patch("desktop.services.inspect_storage", side_effect=AssertionError("must not inspect storage")), \
+             patch("desktop.services.reclaim_runs", side_effect=AssertionError("must not reclaim")), \
              patch.object(win, "_load_p1_config", side_effect=AssertionError("must not load real config")):
             win.auth_setup()
             win.doctor_dialog()

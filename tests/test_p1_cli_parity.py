@@ -553,7 +553,7 @@ class P1WindowUiTests(unittest.TestCase):
             with (
                 patch.object(Window, "install_tray"),
                 patch.object(Window, "reload"),
-                patch("desktop.window.startup", return_value=False),
+                patch("desktop.dialogs.startup", return_value=False),
             ):
                 win = Window(p, offline=False)
         self.addCleanup(_close_window, win)
@@ -589,7 +589,7 @@ class P1WindowUiTests(unittest.TestCase):
         with (
             patch.object(win_off, "_load_p1_config") as load_cfg,
             patch.object(W.QDialog, "exec", drive_offline),
-            patch("desktop.window.set_startup"),
+            patch("desktop.dialogs.set_startup"),
         ):
             win_off.settings()
 
@@ -617,7 +617,7 @@ class P1WindowUiTests(unittest.TestCase):
             prod_rts.append(rt_combo.currentData())
             return 0
 
-        with patch.object(W.QDialog, "exec", drive_prod), patch("desktop.window.set_startup"):
+        with patch.object(W.QDialog, "exec", drive_prod), patch("desktop.dialogs.set_startup"):
             with patch.object(win_prod, "_load_p1_config", return_value={"supervisor": {"max_runtime_s": 5400}}):
                 win_prod.settings()
             with patch.object(win_prod, "_load_p1_config", return_value={"supervisor": {"max_runtime_s": True}}):
@@ -643,7 +643,7 @@ class P1WindowUiTests(unittest.TestCase):
 
         with (
             patch.object(W.QDialog, "exec", drive_custom),
-            patch("desktop.window.set_startup"),
+            patch("desktop.dialogs.set_startup"),
         ):
             win_custom.settings()
         self.assertEqual(seen_custom, {"q": "240p", "rt": 5400})

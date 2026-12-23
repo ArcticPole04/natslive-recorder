@@ -169,7 +169,7 @@ class P01ReconcileTests(unittest.TestCase):
         on_done = Mock()
         main_ident = threading.get_ident()
         with (
-            patch("desktop.window.Ledger", FakeLedger),
+            patch("desktop.services.Ledger", FakeLedger),
             patch.object(W.QMessageBox, "information", side_effect=lambda _p, t, m: infos.append((t, m))),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -250,7 +250,7 @@ class P01ReconcileTests(unittest.TestCase):
                 return {"states": {"VERIFIED": 1}, "busy": [], "faults": []}
 
         with (
-            patch("desktop.window.Ledger", FakeLedger),
+            patch("desktop.services.Ledger", FakeLedger),
             patch.object(W.QMessageBox, "information"),
             patch.object(W.QMessageBox, "warning"),
         ):
@@ -353,7 +353,7 @@ class P01ReconcileTests(unittest.TestCase):
                 return {"states": {"VERIFIED": 1}, "busy": [], "faults": []}
 
         with (
-            patch("desktop.window.Ledger", PromotingLedger),
+            patch("desktop.services.Ledger", PromotingLedger),
             patch.object(W.QMessageBox, "information"),
             patch.object(W.QMessageBox, "warning"),
         ):
@@ -387,8 +387,8 @@ class P01ReconcileTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.startup", side_effect=AssertionError("must not read startup in recovery")),
-            patch("desktop.window.set_startup", side_effect=AssertionError("must not write registry in recovery")),
+            patch("desktop.dialogs.startup", side_effect=AssertionError("must not read startup in recovery")),
+            patch("desktop.dialogs.set_startup", side_effect=AssertionError("must not write registry in recovery")),
             patch.object(W.QDialog, "exec", drive_settings),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -406,8 +406,8 @@ class P01ReconcileTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.startup", return_value=False),
-            patch("desktop.window.set_startup", side_effect=AssertionError("must not write startup before plan.save")),
+            patch("desktop.dialogs.startup", return_value=False),
+            patch("desktop.dialogs.set_startup", side_effect=AssertionError("must not write startup before plan.save")),
             patch.object(p_ok, "save", side_effect=OSError("disk full")),
             patch.object(W.QDialog, "exec", drive_save_fail),
             patch.object(W.QMessageBox, "warning"),
@@ -417,8 +417,8 @@ class P01ReconcileTests(unittest.TestCase):
         # 3. storage_dialog, reconcile_ledger, add_episode_dialog all blocked in recovery_needed.
         warnings.clear()
         with (
-            patch("desktop.window.Ledger", side_effect=AssertionError("must not reconcile in recovery")),
-            patch("desktop.window.inspect_storage", side_effect=AssertionError("must not inspect storage in recovery")),
+            patch("desktop.services.Ledger", side_effect=AssertionError("must not reconcile in recovery")),
+            patch("desktop.services.inspect_storage", side_effect=AssertionError("must not inspect storage in recovery")),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
             win.reconcile_ledger()
@@ -450,7 +450,7 @@ class P01ReconcileTests(unittest.TestCase):
         with (
             patch.object(win, "_load_p1_config", return_value={}),
             patch(
-                "desktop.window.run_doctor",
+                "desktop.services.run_doctor",
                 side_effect=lambda _cfg, **kw: doctor_calls.append(("recovery", kw, True)) or fake_report,
             ),
             patch.object(W.QDialog, "exec", record_doctor("recovery")),
@@ -460,7 +460,7 @@ class P01ReconcileTests(unittest.TestCase):
         with (
             patch.object(win_ok, "_load_p1_config", return_value={}),
             patch(
-                "desktop.window.run_doctor",
+                "desktop.services.run_doctor",
                 side_effect=lambda _cfg, **kw: doctor_calls.append(("normal", kw, False)) or fake_report,
             ),
             patch.object(W.QDialog, "exec", record_doctor("normal")),
@@ -479,7 +479,7 @@ class P01ReconcileTests(unittest.TestCase):
         p = Planner(self.root / "plan3.json")
         win = self._window(p, offline=True)
         with (
-            patch("desktop.window.Ledger", side_effect=AssertionError("must not touch ledger")),
+            patch("desktop.services.Ledger", side_effect=AssertionError("must not touch ledger")),
             patch.object(win, "_load_p1_config", side_effect=AssertionError("must not load config")),
             patch.object(win, "_ledger_root", return_value=self.media),
         ):
@@ -501,7 +501,7 @@ class P01ReconcileTests(unittest.TestCase):
                 raise OSError("disk unavailable")
 
         with (
-            patch("desktop.window.Ledger", BrokenLedger),
+            patch("desktop.services.Ledger", BrokenLedger),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
             win.reconcile_ledger()
@@ -520,7 +520,7 @@ class P01ReconcileTests(unittest.TestCase):
 
         warnings.clear()
         with (
-            patch("desktop.window.Ledger", OkLedger),
+            patch("desktop.services.Ledger", OkLedger),
             patch.object(W.QMessageBox, "information"),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -554,7 +554,7 @@ class P01ReconcileTests(unittest.TestCase):
             self.assertIn("账本对账与恢复", texts)
             self.assertIn("打开媒体根目录", texts)
             with patch(
-                "desktop.window.inspect_storage", side_effect=lambda root: calls.append(root) or dict(info)
+                "desktop.services.inspect_storage", side_effect=lambda root: calls.append(root) or dict(info)
             ) as insp, patch.object(
                 win, "reconcile_ledger", side_effect=lambda parent=None, on_done=None: calls.append(("rec", parent, on_done))
             ), patch.object(G.QDesktopServices, "openUrl", side_effect=lambda url: opened.append(url.toString())):
@@ -597,7 +597,7 @@ class P01ReconcileTests(unittest.TestCase):
 
         with (
             patch.object(win, "_load_p1_config", return_value={}),
-            patch("desktop.window.run_doctor", return_value=report),
+            patch("desktop.services.run_doctor", return_value=report),
             patch.object(W.QDialog, "exec", drive_doctor),
         ):
             win.doctor_dialog()
@@ -624,7 +624,7 @@ class P01ReconcileTests(unittest.TestCase):
         msg_parents = []
         dlg = W.QDialog(win)
         with (
-            patch("desktop.window.Ledger", SlowLedger),
+            patch("desktop.services.Ledger", SlowLedger),
             patch.object(
                 W.QMessageBox,
                 "information",
@@ -650,7 +650,7 @@ class P01ReconcileTests(unittest.TestCase):
         win = self._window(p)
         warnings = []
         with (
-            patch("desktop.window.threading.Thread.start", side_effect=RuntimeError("thread limit")),
+            patch("desktop.dialogs.threading.Thread.start", side_effect=RuntimeError("thread limit")),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
             win.reconcile_ledger()
@@ -675,7 +675,7 @@ class P01ReconcileTests(unittest.TestCase):
 
         win2 = self._window(Planner(self.root / "plan_win_close.json"))
         with (
-            patch("desktop.window.Ledger", SlowLedger),
+            patch("desktop.services.Ledger", SlowLedger),
             patch.object(W.QMessageBox, "information", side_effect=AssertionError("must not show after close")),
         ):
             win2.reconcile_ledger()
@@ -1208,7 +1208,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
         win, _p = self._offline_window()
         self.assertFalse(win.add_ep_btn.isEnabled())
         self.assertEqual(win.add_ep_btn.text(), "按场次号添加…")
-        with patch("desktop.window.lookup_episode", side_effect=AssertionError("offline must not query")):
+        with patch("desktop.dialogs.lookup_episode", side_effect=AssertionError("offline must not query")):
             win.add_episode_dialog()
         self.assertIsNone(win.runtime)
 
@@ -1268,7 +1268,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", side_effect=fake_lookup),
+            patch("desktop.dialogs.lookup_episode", side_effect=fake_lookup),
             patch.object(W.QDialog, "exec", drive),
             patch.object(W.QMessageBox, "warning", side_effect=lambda *a: self.fail(f"unexpected warning {a}")),
         ):
@@ -1325,7 +1325,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", side_effect=fake_lookup),
+            patch("desktop.dialogs.lookup_episode", side_effect=fake_lookup),
             patch.object(W.QDialog, "exec", drive),
             patch.object(W.QMessageBox, "warning", side_effect=lambda *a: self.fail(f"unexpected warning {a}")),
         ):
@@ -1362,7 +1362,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", side_effect=RuntimeError("未找到对应场次或返回归属不匹配")),
+            patch("desktop.dialogs.lookup_episode", side_effect=RuntimeError("未找到对应场次或返回归属不匹配")),
             patch.object(W.QDialog, "exec", drive),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -1394,7 +1394,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", return_value=result),
+            patch("desktop.dialogs.lookup_episode", return_value=result),
             patch.object(W.QDialog, "exec", drive2),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -1436,7 +1436,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.threading.Thread.start", side_effect=RuntimeError("thread limit")),
+            patch("desktop.dialogs.threading.Thread.start", side_effect=RuntimeError("thread limit")),
             patch.object(W.QDialog, "exec", drive_start_fail),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -1475,7 +1475,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", side_effect=slow_lookup),
+            patch("desktop.dialogs.lookup_episode", side_effect=slow_lookup),
             patch.object(W.QDialog, "exec", drive_close_mid),
             patch.object(W.QMessageBox, "warning", side_effect=AssertionError("no warning after close")),
         ):
@@ -1526,7 +1526,7 @@ class P02WindowAddDialogTests(unittest.TestCase):
             return 0
 
         with (
-            patch("desktop.window.lookup_episode", side_effect=fake_lookup),
+            patch("desktop.dialogs.lookup_episode", side_effect=fake_lookup),
             patch.object(W.QDialog, "exec", drive),
             patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
         ):
@@ -1802,7 +1802,7 @@ class P03WindowSettingsTests(unittest.TestCase):
         with (
             patch.object(Window, "install_tray"),
             patch.object(Window, "reload"),
-            patch("desktop.window.startup", return_value=False),
+            patch("desktop.dialogs.startup", return_value=False),
         ):
             win = Window(p, offline=False)
         self.addCleanup(_close_window, win)
@@ -1838,7 +1838,7 @@ class P03WindowSettingsTests(unittest.TestCase):
         with (
             patch.object(win, "_load_p1_config") as load_config,
             patch.object(W.QDialog, "exec", drive),
-            patch("desktop.window.set_startup"),
+            patch("desktop.dialogs.set_startup"),
         ):
             win.settings()
         load_config.assert_not_called()
@@ -1872,7 +1872,7 @@ class P03WindowSettingsTests(unittest.TestCase):
             ({"supervisor": "not-a-dict"}, (1, 2)),
             ({"supervisor": {"streamlink_segment_threads": 3, "max_concurrent": 4}}, (3, 4)),
         ]
-        with patch.object(W.QDialog, "exec", drive), patch("desktop.window.set_startup"):
+        with patch.object(W.QDialog, "exec", drive), patch("desktop.dialogs.set_startup"):
             for cfg, _expected in cases:
                 with patch.object(win, "_load_p1_config", return_value=cfg):
                     win.settings()
@@ -1900,7 +1900,7 @@ class P03WindowSettingsTests(unittest.TestCase):
         with (
             patch.object(win2, "_load_p1_config", side_effect=lambda: called.append(1) or {}),
             patch.object(W.QDialog, "exec", drive2),
-            patch("desktop.window.set_startup"),
+            patch("desktop.dialogs.set_startup"),
         ):
             win2.settings()
         self.assertEqual(seen, [(3, 6)])

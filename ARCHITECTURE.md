@@ -53,11 +53,11 @@
 | `app.py` | 单实例锁（`Instance`）、`--preview` 离线沙盒入口与生产模式启动 |
 | `core.py` | 单写入者预约状态机（`Planner`、`Task`、`Episode`）：双机位键（`eid` / `eid::secondary`）、全局与单场画质/时长覆盖、R10 恢复对账、故障退避与回滚 |
 | `runtime.py` | 单 UI 线程调度器（`Runtime`、`Meter`）：后台任务派单与配置快照隔离、实时事件流消费（防 403/告警覆盖）、账本只读轮询 |
-| `engine.py` | 桌面任务到内核的桥接（`record`、`translate`）：副机位自动解析、结果状态归一化（`ARCHIVE_NOT_READY` / `NO_CAMERA` / `FATAL`） |
+| `engine.py` / `services.py` | 任务录制桥接（副机位解析、状态归一化）；桌面 L4 后端网关（唯一对接 `recorder.*` 的账本/自检/存储/凭据适配器） |
 | `source.py` | 节目排期拉取（含 `onAirEpisodes` 多机位预知）、公开页面补全与按 ID/URL 手动查询（`lookup_episode`） |
-| `live_watch.py` | 只读本地回环实时观看服务（`LiveWatchServer`）：从 `events.jsonl` 与 `capture.ts` 动态构建虚拟 HLS 与连续 HTTP-TS，含外置播放器探测 |
+| `live_watch.py` / `watch_bridge.py` | 只读本地回环实时观看服务（虚拟 HLS + HTTP-TS + 播放器探测）与 UI 桥接菜单控制器 |
 | `assets/` | 浏览器双镜头观看页 `watch.html`、内置 `hls.light.min.js`（Apache-2.0）与 Fluent SVG 图标集 |
-| `window.py` | 主窗口与全部弹窗（节目表、Inspector 可折叠高级选项、设置、账号接入、环境自检、存储清理、手动添加场次、实时观看入口） |
+| `window.py` / `dialogs.py` | 主窗口壳层（节目表与 Inspector）与独立业务弹窗模块（设置/账号接入/存储回收/环境自检/手动添加/异步对账，零 `recorder.*` 依赖） |
 | `theme.py` / `widgets.py` / `icons.py` | Fluent 3 浅/深色 Design Tokens 与 QSS 构建、表格 Delegate / 状态胶囊组件、图标着色缓存 |
 | `windows.py` | Windows 当前用户开机自启注册表管理与录制期间防休眠电源请求（`Power`） |
 

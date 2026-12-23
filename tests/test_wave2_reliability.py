@@ -155,7 +155,7 @@ class R7AuthSaveErrorHandlingTests(unittest.TestCase):
                 for cb in dlg.findChildren(W.QCheckBox):
                     cb.setChecked(True)
                 save_btn = next(b for b in dlg.findChildren(W.QPushButton) if "验证并保存" in b.text())
-                with patch("desktop.window.setup_auth_state", side_effect=exc):
+                with patch("desktop.services.setup_auth_state", side_effect=exc):
                     save_btn.click()
                 alerts = [lbl.text() for lbl in dlg.findChildren(W.QLabel) if lbl.objectName() == "alert" and lbl.text()]
                 observed["hint"] = alerts[0] if alerts else ""  # noqa: B023
@@ -269,7 +269,7 @@ class R3PartialReclaimReportingTests(unittest.TestCase):
                 with patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.Yes), \
                      patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))), \
                      patch.object(W.QMessageBox, "information", side_effect=lambda _p, t, m: infos.append((t, m))), \
-                     patch("desktop.window.reclaim_runs", side_effect=reclaim_fn):
+                     patch("desktop.services.reclaim_runs", side_effect=reclaim_fn):
                     btn.click()
                 return 0
             return _exec

@@ -203,7 +203,7 @@ class DownloadThreadsSettingTests(unittest.TestCase):
         p2 = Planner(self.root / "plan2.json")
         with patch.object(Window, "install_tray"), \
              patch.object(Window, "reload"), \
-             patch("desktop.window.startup", return_value=False):
+             patch("desktop.dialogs.startup", return_value=False):
             win_prod = Window(p2, offline=False)
             self.addCleanup(win_prod.close)
             prod_vals = []

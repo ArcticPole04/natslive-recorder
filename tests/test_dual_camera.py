@@ -722,7 +722,7 @@ class DualCameraPlannerAndRuntimeTests(unittest.TestCase):
                 rid_s: {"state": "LOST", "reasons": ["PUBLISHED_FILE_MISSING_OR_CHANGED"]},
             },
         }
-        with patch("desktop.window.read_ledger", return_value=lost_snap):
+        with patch("desktop.services.read_ledger", return_value=lost_snap):
             win._refresh_ledger(force=True)
             win.render()
             self.assertFalse(win.reacquire_btn.isHidden())
