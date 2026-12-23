@@ -26,7 +26,16 @@ from recorder.ledger import read_ledger
 from recorder.storage import inspect_storage, reclaim_runs
 from recorder.util import StorageError
 
-from .core import ACTIVE, PENDING, STATUS, Planner, match, normalized
+from .core import (
+    ACTIVE,
+    PENDING,
+    STATUS,
+    Planner,
+    camera_label,
+    match,
+    normalized,
+    task_camera,
+)
 from .runtime import _AUTH_ERROR_MESSAGES, production
 from .windows import set_startup, startup
 
@@ -109,6 +118,7 @@ class Window(W.QMainWindow):
         self.runtime = None
         self._shutdown_runtime = None
         self.key = ""
+        self._synced_camera_mode = ""
         self.mode = 0
         self.rows = []
         self._ledger_snapshot = {
@@ -260,6 +270,17 @@ class Window(W.QMainWindow):
         self.replay.setAccessibleName("回放标记")
         self.replay.addItems(["回放情况：未知", "有回放", "没有回放 · 优先保留直播"])
         panel.addWidget(self.replay)
+        self.camera_box = W.QComboBox()
+        self.camera_box.setAccessibleName("录制机位")
+        self.camera_box.addItems([
+            "录制机位：仅主机位（默认）",
+            "录制机位：主 + 副双机位并发",
+            "录制机位：仅副机位",
+        ])
+        self.camera_box.setToolTip(
+            "同场双机位将占用 2 路并发槽位；建议将单任务分片线程数控制在 1–3 以降低限流风险"
+        )
+        panel.addWidget(self.camera_box)
         self.book_btn = button("预约录制", self.book, "primary")
         actions = W.QHBoxLayout()
         actions.addWidget(self.book_btn, 1)
@@ -580,6 +601,86 @@ class Window(W.QMainWindow):
                 return "lost"
         return "pending"
 
+    def _episode_display_state(self, eid: str, suspect: bool) -> str:
+        tasks = self.p.episode_tasks(eid)
+        if not tasks:
+            return "直播中" if eid in self.p.air else ("疑似出演" if suspect else "待开播")
+        active_tasks = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
+        pool = active_tasks or tasks
+        if len(pool) == 1:
+            tk, t = pool[0]
+            state = STATUS.get(t.phase, "")
+            ledger = self._task_ledger(t)
+            if t.phase == "done" and ledger and ledger.get("label"):
+                state = ledger["label"]
+            if task_camera(tk, t) != "main":
+                return f"副机位·{state}"
+            return state
+        phases = [t.phase for _, t in pool]
+        active_n = sum(ph in ACTIVE for ph in phases)
+        if active_n == len(pool):
+            return "录制中·双机位"
+        if active_n:
+            return f"录制中({active_n}/{len(pool)})"
+        if all(ph == "wait" for ph in phases):
+            return "已预约·双机位"
+        ledgers = [self._task_ledger(t) for _, t in pool]
+        if all(ph == "done" for ph in phases):
+            if any(ld and ld.get("kind") == "lost" for ld in ledgers):
+                return "已失效·双机位"
+            if any(ld and ld.get("kind") != "verified" for ld in ledgers):
+                return "待核对·双机位"
+            return "已核验·双机位"
+        if any(ph == "backup" for ph in phases):
+            return "等待回放·双机位"
+        if any(ph == "done" for ph in phases) and any(ph in ("failed", "review", "cancelled") for ph in phases):
+            return "部分完成·双机位"
+        if any(ph == "review" for ph in phases):
+            return "待确认·双机位"
+        if any(ph == "failed" for ph in phases):
+            return "未完成·双机位"
+        if any(ph == "wait" for ph in phases):
+            return "已预约·双机位"
+        return "已取消·双机位"
+
+    def _format_task_report(self, tk: str, t, *, include_prefix: bool) -> str:
+        phase = t.phase
+        ledger = self._task_ledger(t)
+        msg = t.detail
+        if phase == "done" and ledger and ledger.get("kind") != "verified":
+            msg = ledger.get("detail") or ""
+        elif phase == "done" and ledger and ledger.get("detail"):
+            msg = (msg + " · " if msg else "") + ledger["detail"]
+        if phase in ACTIVE and self.runtime and tk in self.runtime.folders:
+            try:
+                if phase == "vod":
+                    total = sum(
+                        f.stat().st_size
+                        for f in self.runtime.folders[tk].glob("a*/**/*.ts")
+                        if f.is_file()
+                    )
+                    msg += f" · 回放下载中（暂存 {total / 1048576:.1f} MB，合并前不含最终成片）"
+                else:
+                    total = sum(
+                        f.stat().st_size
+                        for f in self.runtime.folders[tk].glob("a*/capture.ts")
+                    )
+                    msg += f" · 已写入 {total / 1048576:.1f} MB"
+            except OSError:
+                msg += " · 等待写入"
+            alert = getattr(self.runtime, "live_alerts", {}).get(tk, "")
+            if alert:
+                msg += f" · 告警：{alert}"
+        if phase == "backup" and t.after:
+            msg += " · 下次尝试 " + local(t.after)
+        if not include_prefix:
+            return msg
+        st = STATUS.get(phase, "")
+        if phase == "done" and ledger and ledger.get("label"):
+            st = ledger["label"]
+        head = f"【{camera_label(tk, t)} · {st}】"
+        return f"{head} {msg}" if msg else head
+
     def render(self, *_) -> None:
         p = self.p
         self._refresh_ledger()
@@ -619,8 +720,7 @@ class Window(W.QMainWindow):
                 p.episodes.values(), key=lambda x: x.start, reverse=self.mode == 2
             ):
                 k = e.eid
-                t = p.tasks.get(k)
-                phase = t.phase if t else ""
+                tasks = p.episode_tasks(k)
                 if (
                     self.mode == 0
                     and not self.offline
@@ -628,9 +728,9 @@ class Window(W.QMainWindow):
                     and k not in p.air | p.upcoming
                 ):
                     continue
-                if self.mode == 1 and phase not in PENDING:
+                if self.mode == 1 and not any(t.phase in PENDING for _, t in tasks):
                     continue
-                if self.mode == 2 and (not t or phase == "wait"):
+                if self.mode == 2 and (not tasks or all(t.phase == "wait" for _, t in tasks)):
                     continue
                 if q and not match(e, q):
                     continue
@@ -640,19 +740,13 @@ class Window(W.QMainWindow):
                 )
                 if self.only.isChecked() and not any(hits):
                     continue
-                state = STATUS.get(
-                    phase,
-                    "直播中" if k in p.air else ("疑似出演" if suspect else "待开播"),
-                )
-                ledger = self._task_ledger(t) if t else None
-                if phase == "done" and ledger and ledger.get("label"):
-                    state = ledger["label"]
+                state = self._episode_display_state(k, suspect)
                 rows.append(
                     (
                         k,
                         (
                             local(e.start),
-                            ("★  " if t and t.important else "")
+                            ("★  " if any(t.important for _, t in tasks) else "")
                             + (e.cast or "出演名单待更新")
                             + "\n"
                             + (" · ".join(filter(None, [e.series, e.title]))),
@@ -682,8 +776,10 @@ class Window(W.QMainWindow):
                     item.setForeground(
                         G.QColor(
                             "#91600a"
-                            if value in ("疑似出演", "待确认", "未完成")
-                            or value.startswith(("已失效", "待核对"))
+                            if any(
+                                w in value
+                                for w in ("疑似出演", "待确认", "未完成", "部分完成", "已失效", "待核对")
+                            )
                             else "#00665e"
                         )
                     )
@@ -709,9 +805,29 @@ class Window(W.QMainWindow):
         )
         self.notify()
 
+    def _sync_inspector_controls(self, k: str) -> None:
+        tasks = self.p.episode_tasks(k)
+        non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
+        ref_pool = non_cancelled or tasks
+        ref_task = next(
+            (t for tk, t in ref_pool if task_camera(tk, t) == "main"),
+            ref_pool[0][1] if ref_pool else None,
+        )
+        cam_modes = ("main", "both", "secondary")
+        self.important.setChecked(bool(ref_task and ref_task.important))
+        self.replay.setCurrentIndex(
+            ["unknown", "yes", "no"].index(ref_task.replay) if ref_task else 0
+        )
+        mode_val = self.p.episode_camera_mode(k)
+        self.camera_box.setCurrentIndex(
+            cam_modes.index(mode_val) if mode_val in cam_modes else 0
+        )
+        self._synced_camera_mode = mode_val
+
     def select(self, row: int, *_) -> None:
         if row < 0 or row >= len(self.rows):
             self.key = ""
+            self._synced_camera_mode = ""
             self.inspector.hide()
             self.reacquire_btn.setVisible(False)
             return
@@ -721,21 +837,33 @@ class Window(W.QMainWindow):
         self.inspector.show()
         self._refresh_ledger()
         e = self.p.episodes.get(k)
-        t = self.p.tasks.get(k)
-        phase = t.phase if t else ""
+        tasks = self.p.episode_tasks(k)
         if not e:
+            self._synced_camera_mode = ""
             self.inspector.hide()
             self.reacquire_btn.setVisible(False)
             return
+        non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
+        ref_pool = non_cancelled or tasks
+        current_mode = self.p.episode_camera_mode(k)
         if changed:
-            self.important.setChecked(bool(t and t.important))
-            self.replay.setCurrentIndex(
-                ["unknown", "yes", "no"].index(t.replay) if t else 0
+            self._sync_inspector_controls(k)
+        elif current_mode != self._synced_camera_mode:
+            cam_modes = ("main", "both", "secondary")
+            self.camera_box.setCurrentIndex(
+                cam_modes.index(current_mode) if current_mode in cam_modes else 0
             )
-        ledger = self._task_ledger(t) if t else None
+            self._synced_camera_mode = current_mode
         display_state = values[2]
-        if phase == "done" and ledger and ledger.get("label"):
-            display_state = ledger["label"]
+        if len(ref_pool) == 1:
+            t0 = ref_pool[0][1]
+            ledger0 = self._task_ledger(t0)
+            if t0.phase == "done" and ledger0 and ledger0.get("label"):
+                display_state = (
+                    f"副机位·{ledger0['label']}"
+                    if task_camera(ref_pool[0][0], t0) != "main"
+                    else ledger0["label"]
+                )
         self.state.setText(
             note["title"] if note else display_state + "   /   " + (e.series or "NATSLIVE")
         )
@@ -748,59 +876,47 @@ class Window(W.QMainWindow):
         body = note["body"] if note else e.description or "暂无节目简介"
         if self.body.toPlainText() != body:
             self.body.setPlainText(body)
-        msg = t.detail if t else ""
-        if phase == "done" and ledger and ledger.get("kind") != "verified":
-            msg = ledger.get("detail") or ""
-        elif phase == "done" and ledger and ledger.get("detail"):
-            msg = (msg + " · " if msg else "") + ledger["detail"]
-        if t and t.phase in ACTIVE and self.runtime and k in self.runtime.folders:
-            try:
-                if t.phase == "vod":
-                    total = sum(
-                        f.stat().st_size
-                        for f in self.runtime.folders[k].glob("a*/**/*.ts")
-                        if f.is_file()
-                    )
-                    msg += f" · 回放下载中（暂存 {total / 1048576:.1f} MB，合并前不含最终成片）"
-                else:
-                    total = sum(
-                        f.stat().st_size
-                        for f in self.runtime.folders[k].glob("a*/capture.ts")
-                    )
-                    msg += f" · 已写入 {total / 1048576:.1f} MB"
-            except OSError:
-                msg += " · 等待写入"
-            alert = getattr(self.runtime, "live_alerts", {}).get(k, "")
-            if alert:
-                msg += f" · 告警：{alert}"
-        if t and phase == "backup" and t.after:
-            msg += " · 下次尝试 " + local(t.after)
+        include_prefix = len(tasks) > 1 or any(task_camera(tk, t) != "main" for tk, t in tasks)
+        report_lines = [
+            line
+            for tk, t in tasks
+            if (line := self._format_task_report(tk, t, include_prefix=include_prefix))
+        ]
+        msg = "\n".join(report_lines)
         self.report.setText(msg)
         self.report.setVisible(bool(msg))
-        edit = phase in ("", "wait", "cancelled")
-        self.important.setVisible(edit)
-        self.replay.setVisible(edit)
-        self.book_btn.setText(
-            "保存预约设置"
-            if phase == "wait"
-            else (
-                "补录回放"
-                if phase in ("review", "failed")
+        all_editable = not tasks or all(t.phase in ("wait", "cancelled") for _, t in tasks)
+        can_add_camera = (
+            not all_editable
+            and any(t.phase in ACTIVE for _, t in tasks)
+            and len(non_cancelled) < 2
+        )
+        has_wait = any(t.phase == "wait" for _, t in tasks)
+        has_retryable = any(t.phase in ("review", "failed") for _, t in tasks)
+        has_pending = any(t.phase in PENDING for _, t in tasks)
+        has_active = any(t.phase in ACTIVE for _, t in tasks)
+        can_reacquire = any(
+            t.phase == "done" and bool((self._task_ledger(t) or {}).get("can_reacquire"))
+            for _, t in tasks
+        )
+        self.important.setVisible(all_editable)
+        self.replay.setVisible(all_editable)
+        self.camera_box.setVisible(all_editable or can_add_camera)
+        if all_editable:
+            self.book_btn.setText(
+                "保存预约设置"
+                if has_wait
                 else ("立即录制" if k in self.p.air else "预约录制")
             )
-        )
-        self.book_btn.setVisible(edit or phase in ("review", "failed"))
-        self.cancel_btn.setVisible(phase in PENDING)
-        self.cancel_btn.setText("停止录制" if phase in ACTIVE else "取消预约")
-        self.reacquire_btn.setVisible(
-            bool(
-                t
-                and phase == "done"
-                and ledger
-                and ledger.get("can_reacquire")
-            )
-        )
-        self.files.setVisible(bool(t and (t.files or t.runs)))
+        elif can_add_camera:
+            self.book_btn.setText("追加另一机位")
+        elif has_retryable:
+            self.book_btn.setText("补录回放")
+        self.book_btn.setVisible(all_editable or can_add_camera or has_retryable)
+        self.cancel_btn.setVisible(has_pending)
+        self.cancel_btn.setText("停止录制" if has_active else "取消预约")
+        self.reacquire_btn.setVisible(can_reacquire)
+        self.files.setVisible(any(t.files or t.runs for _, t in tasks))
 
     def _save_failed(self) -> None:
         message = "保存失败：无法写入预约计划，请检查磁盘空间和写入权限；本次操作未生效。"
@@ -827,15 +943,35 @@ class Window(W.QMainWindow):
     def book(self) -> None:
         if not self.key:
             return
-        t = self.p.tasks.get(self.key)
+        tasks = self.p.episode_tasks(self.key)
+        all_editable = not tasks or all(t.phase in ("wait", "cancelled") for _, t in tasks)
+        non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
+        can_add_camera = (
+            not all_editable
+            and any(t.phase in ACTIVE for _, t in tasks)
+            and len(non_cancelled) < 2
+        )
+        retryable = [tk for tk, t in tasks if t.phase in ("review", "failed")]
+        cam_modes = ("main", "both", "secondary")
+        selected_cam = cam_modes[self.camera_box.currentIndex()]
         try:
-            if t and t.phase in ("review", "failed"):
-                self.p.retry(self.key)
+            if not all_editable and not can_add_camera and retryable:
+                self.p.retry_many(retryable)
+            elif can_add_camera:
+                ref = non_cancelled[0][1]
+                self.p.book(
+                    self.key,
+                    ref.important,
+                    ref.replay,
+                    cameras="both" if selected_cam != "both" else selected_cam,
+                )
+                self.camera_box.setCurrentIndex(1)
             else:
                 self.p.book(
                     self.key,
                     self.important.isChecked(),
                     ["unknown", "yes", "no"][self.replay.currentIndex()],
+                    cameras=selected_cam,
                 )
         except OSError:
             self._save_failed()
@@ -850,18 +986,16 @@ class Window(W.QMainWindow):
         if not self.key:
             return
         self._refresh_ledger(force=True)
-        t = self.p.tasks.get(self.key)
-        ledger = self._task_ledger(t) if t else None
-        if (
-            t is None
-            or t.phase != "done"
-            or ledger is None
-            or not ledger.get("can_reacquire")
-        ):
+        targets = [
+            tk
+            for tk, t in self.p.episode_tasks(self.key)
+            if t.phase == "done" and bool((self._task_ledger(t) or {}).get("can_reacquire"))
+        ]
+        if not targets:
             self.status.setText("无法重新获取：权威账本不可用或未确认归档失效。")
             return
         try:
-            applied = self.p.reacquire(self.key)
+            applied = self.p.reacquire_many(targets)
         except OSError:
             self._save_failed()
             return
@@ -875,18 +1009,19 @@ class Window(W.QMainWindow):
             "已请求重新获取；旧原片与失效回执保留，新素材将重新下载并核验。"
         )
 
-    def cancel(self) -> None:
-        k = self.key
-        t = self.p.tasks.get(k)
-        if t is None or t.phase not in PENDING:
+    def _confirm_cancel_tasks(self, targets: list[tuple[str, int, str, str]]) -> None:
+        if not targets:
             return
-        version = t.version
-        phase = t.phase
+        if len(targets) == 1:
+            prompt = "停止此场并取消后续自动补录？已经录到的文件会保留。"
+        else:
+            names = "、".join(lbl for _, _, _, lbl in targets)
+            prompt = f"停止此场（{names}）并取消后续自动补录？已经录到的文件会保留。"
         if (
             W.QMessageBox.question(
                 self,
                 "取消任务",
-                "停止此场并取消后续自动补录？已经录到的文件会保留。",
+                prompt,
                 W.QMessageBox.Yes | W.QMessageBox.No,
                 W.QMessageBox.No,
             )
@@ -894,15 +1029,42 @@ class Window(W.QMainWindow):
         ):
             return
         try:
-            applied = self.p.cancel(
-                k, expected_version=version, expected_phase=phase
+            applied = self.p.cancel_many(
+                [(tk, version, phase) for tk, version, phase, _lbl in targets]
             )
         except OSError:
             self._save_failed()
             return
+        if applied and self.key:
+            self._sync_inspector_controls(self.key)
         self.render()
         if not applied:
             self.status.setText("任务状态已更新，未执行取消。")
+
+    def cancel(self) -> None:
+        if not self.key:
+            return
+        pending = [
+            (tk, t.version, t.phase, camera_label(tk, t))
+            for tk, t in self.p.episode_tasks(self.key)
+            if t.phase in PENDING
+        ]
+        if not pending:
+            return
+        if len(pending) == 1:
+            self._confirm_cancel_tasks(pending)
+            return
+        menu = W.QMenu(self)
+        menu.addAction(
+            "停止 / 取消全部机位",
+            lambda _checked=False, items=pending: self._confirm_cancel_tasks(items),
+        )
+        for item in pending:
+            menu.addAction(
+                f"仅停止 / 取消 {item[3]}",
+                lambda _checked=False, one=(item,): self._confirm_cancel_tasks(list(one)),
+            )
+        menu.exec(self.cancel_btn.mapToGlobal(C.QPoint(0, 0)))
 
     def following(self) -> str:
         return next(
@@ -939,11 +1101,12 @@ class Window(W.QMainWindow):
         if root is None or not self.key:
             return []
         self._refresh_ledger()
-        t = self.p.tasks.get(self.key)
-        if not t:
+        tasks = self.p.episode_tasks(self.key)
+        if not tasks:
             return []
         entries: list[tuple[str, Path]] = []
         seen: set[str] = set()
+        multi = len(tasks) > 1 or any(task_camera(tk, t) != "main" for tk, t in tasks)
 
         def add(label_text: str, path: Path, open_path: Path | None = None) -> None:
             key = str(path.resolve())
@@ -952,50 +1115,52 @@ class Window(W.QMainWindow):
             seen.add(key)
             entries.append((label_text, open_path or path))
 
-        for raw in t.files:
-            path = Path(raw).resolve()
-            if not path.is_file() or path.suffix.lower() != ".ts":
-                continue
-            try:
-                rel = path.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            rid = self._file_run_id(path)
-            row_state = (
-                self._ledger_row_state(rid)
-                if rid
-                else str(self._ledger_snapshot.get("status") or "unavailable")
-            )
-            if path.parent.name == "verified":
-                if row_state == "verified":
-                    label_text = "已归档 · " + rel
-                elif row_state == "lost":
-                    label_text = "失效归档（不可用） · " + rel
-                else:
-                    label_text = "待核对（未确认有效） · " + rel
-            else:
-                label_text = "原片（保留） · " + rel
-            add(label_text, path, path.parent)
-        for rid in self._task_run_ids(t):
-            work = (root / "runs" / rid).resolve()
-            if not work.is_dir():
-                continue
-            for raw in sorted(work.glob("a*/capture.ts")):
-                path = raw.resolve()
+        for tk, t in tasks:
+            prefix = f"[{camera_label(tk, t)}] " if multi else ""
+            for raw in t.files:
+                path = Path(raw).resolve()
+                if not path.is_file() or path.suffix.lower() != ".ts":
+                    continue
                 try:
                     rel = path.relative_to(root).as_posix()
                 except ValueError:
                     continue
-                add("原片（保留） · " + rel, path, path.parent)
-            receipt = (work / "verify.json").resolve()
-            row_state = self._ledger_row_state(rid)
-            if receipt.is_file() and row_state == "lost":
-                rel = receipt.relative_to(root).as_posix()
-                add("失效回执 · " + rel, receipt, receipt)
-            elif receipt.is_file() and row_state != "verified":
-                rel = receipt.relative_to(root).as_posix()
-                add("待核对回执 · " + rel, receipt, receipt)
-            add("批次目录 · " + rid[:12], work, work)
+                rid = self._file_run_id(path)
+                row_state = (
+                    self._ledger_row_state(rid)
+                    if rid
+                    else str(self._ledger_snapshot.get("status") or "unavailable")
+                )
+                if path.parent.name == "verified":
+                    if row_state == "verified":
+                        label_text = "已归档 · " + rel
+                    elif row_state == "lost":
+                        label_text = "失效归档（不可用） · " + rel
+                    else:
+                        label_text = "待核对（未确认有效） · " + rel
+                else:
+                    label_text = "原片（保留） · " + rel
+                add(prefix + label_text, path, path.parent)
+            for rid in self._task_run_ids(t):
+                work = (root / "runs" / rid).resolve()
+                if not work.is_dir():
+                    continue
+                for raw in sorted(work.glob("a*/capture.ts")):
+                    path = raw.resolve()
+                    try:
+                        rel = path.relative_to(root).as_posix()
+                    except ValueError:
+                        continue
+                    add(prefix + "原片（保留） · " + rel, path, path.parent)
+                receipt = (work / "verify.json").resolve()
+                row_state = self._ledger_row_state(rid)
+                if receipt.is_file() and row_state == "lost":
+                    rel = receipt.relative_to(root).as_posix()
+                    add(prefix + "失效回执 · " + rel, receipt, receipt)
+                elif receipt.is_file() and row_state != "verified":
+                    rel = receipt.relative_to(root).as_posix()
+                    add(prefix + "待核对回执 · " + rel, receipt, receipt)
+                add(prefix + "批次目录 · " + rid[:12], work, work)
         return entries
 
     def outputs(self) -> None:

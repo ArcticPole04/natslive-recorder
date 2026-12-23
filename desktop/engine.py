@@ -3,13 +3,44 @@
 from __future__ import annotations
 
 import base64
+import re
 import threading
 from pathlib import Path
 
 from recorder import cli
 from recorder.ledger import Busy
 
-from .core import Episode, Result
+from .core import SECONDARY_CAMERA, Episode, Result
+
+_CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+
+
+def _resolve_secondary_camera(
+    source: object, kind: str, ep: Episode, target: str
+) -> tuple[str | None, Result | None]:
+    if kind == "live":
+        if not hasattr(source, "list_live_cameras"):
+            return None, Result("FATAL", "当前来源不支持副机位探测")
+        cameras = source.list_live_cameras(int(ep.eid))
+    else:
+        if not hasattr(source, "list_archive_cameras"):
+            return None, Result("FATAL", "当前来源不支持副机位探测")
+        cameras = source.list_archive_cameras(target)
+    recognized = [
+        c
+        for c in (cameras or ())
+        if isinstance(c, str) and c != "unknown" and _CAMERA_RE.fullmatch(c)
+    ]
+    if not recognized:
+        return None, Result("FATAL", "未找到可识别机位 · STREAM_TARGET_NOT_FOUND")
+    others = [c for c in recognized if c != "main"]
+    if not others:
+        return None, Result("NO_CAMERA", "本场未提供副机位")
+    if "sub" in others:
+        return "sub", None
+    if "second" in others:
+        return "second", None
+    return others[0], None
 
 
 def translate(report: dict, cancelled: bool) -> Result:
@@ -43,6 +74,9 @@ def record(
     client: object = None,
     progress=None,
     on_event=None,
+    *,
+    camera: str = "main",
+    on_camera=None,
 ) -> Result:
     if cancel.is_set():
         return Result("INTERRUPTED", "已停止")
@@ -65,6 +99,22 @@ def record(
         if str(cli.numeric_episode(target)) != ep.eid:
             raise ValueError("场次不一致")
 
+    preferred = (camera or "main").strip().casefold().replace("_", "-")
+    if not _CAMERA_RE.fullmatch(preferred):
+        raise ValueError("无效机位")
+    source = client
+    if preferred == SECONDARY_CAMERA:
+        source = client or cli.make_source(settings, cli.make_tokens(settings))
+        resolved, early = _resolve_secondary_camera(source, kind, ep, target)
+        if early is not None:
+            return early
+        preferred = str(resolved)
+        if on_camera is not None:
+            try:
+                on_camera(preferred)
+            except Exception:
+                pass
+
     def started(sup):
         sup.stop_event = cancel
         if progress is not None:
@@ -75,11 +125,11 @@ def record(
             settings,
             kind,
             target,
-            client=client,
+            client=source,
             on_start=started,
             on_event=on_event,
             quality="best",
-            preferred="main",
+            preferred=preferred,
         )
     except Busy:
         return Result("BUSY", "正在使用录制资源")

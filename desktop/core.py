@@ -19,6 +19,53 @@ from recorder.util import sha256_file
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+SECONDARY_CAMERA = "secondary"
+
+
+def normalize_camera(camera: str | None) -> str:
+    value = (camera or "main").strip().casefold().replace("_", "-")
+    if not _CAMERA_RE.fullmatch(value) or value == "unknown":
+        raise ValueError(f"无效机位名: {camera!r}")
+    return value
+
+
+def _strict_camera_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cam = value.strip().casefold().replace("_", "-")
+    if not _CAMERA_RE.fullmatch(cam) or cam == "unknown":
+        return None
+    return cam
+
+
+def task_key(eid: str, camera: str = "main") -> str:
+    cam = normalize_camera(camera)
+    return eid if cam == "main" else f"{eid}::{cam}"
+
+
+def task_episode_id(key: str) -> str:
+    return key.split("::", 1)[0]
+
+
+def task_camera(key: str, task: Task | None = None) -> str:
+    if task is not None and task.camera:
+        return task.camera
+    if "::" in key:
+        return key.split("::", 1)[1]
+    return "main"
+
+
+def camera_label(key: str, task: Task | None = None) -> str:
+    cam = task_camera(key, task)
+    if cam == "main":
+        return "主机位"
+    resolved = task.resolved_camera if task is not None else ""
+    if resolved:
+        return f"副机位（{resolved}）"
+    if cam == SECONDARY_CAMERA:
+        return "副机位"
+    return f"机位 {cam}"
 
 
 class PlanRecoveryRequired(OSError):
@@ -69,6 +116,7 @@ class Task:
     runs: list[str] = field(default_factory=list)
     after: int = 0
     retries: int = 0
+    camera_retries: int = 0
     broken: bool = False
     stopping: str = ""
     started: int = 0
@@ -77,6 +125,8 @@ class Task:
     active_run: str = ""
     pending_check_run: str = ""
     pending_check_mode: str = ""
+    camera: str = "main"
+    resolved_camera: str = ""
 
 
 STATUS = {
@@ -182,16 +232,39 @@ class Planner:
                 seen = set(data.get("seen", []))
                 if not isinstance(follows, list) or not isinstance(notices, list):
                     raise ValueError("follows/notices must be lists")
-                for task in tasks.values():
+                for k, task in tasks.items():
+                    if not isinstance(k, str) or not task_episode_id(k):
+                        raise ValueError("task key must be a non-empty string")
                     if not isinstance(task.files, list) or not isinstance(task.runs, list):
                         raise ValueError("task files/runs must be lists")
                     if not all(isinstance(x, str) for x in task.files) or not all(isinstance(x, str) for x in task.runs):
                         raise ValueError("task files/runs entries must be strings")
                     if not all(
                         isinstance(x, str)
-                        for x in (task.phase, task.stopping, task.active_run, task.pending_check_run, task.pending_check_mode)
+                        for x in (
+                            task.phase,
+                            task.stopping,
+                            task.active_run,
+                            task.pending_check_run,
+                            task.pending_check_mode,
+                            task.camera,
+                            task.resolved_camera,
+                        )
                     ):
                         raise ValueError("task string fields must be strings")
+                    if not _CAMERA_RE.fullmatch(task.camera) or task.camera == "unknown":
+                        raise ValueError("task camera invalid")
+                    if task.resolved_camera:
+                        if not _CAMERA_RE.fullmatch(task.resolved_camera) or task.resolved_camera == "unknown":
+                            raise ValueError("task resolved_camera invalid")
+                        if task.camera == SECONDARY_CAMERA and task.resolved_camera == "main":
+                            raise ValueError("secondary task cannot resolve to main camera")
+                        if task.camera != SECONDARY_CAMERA and task.resolved_camera != task.camera:
+                            raise ValueError("explicit camera task resolved_camera mismatch")
+                    if type(task.camera_retries) is not int or task.camera_retries < 0:
+                        raise ValueError("task camera_retries must be non-negative int")
+                    if k != task_key(task_episode_id(k), task.camera):
+                        raise ValueError("task key does not match camera")
                 stay = data.get("stay", False)
                 tip = data.get("tip", False)
                 raw_threads = data.get("download_threads")
@@ -387,6 +460,50 @@ class Planner:
         self.follows = list(follows)
         self.save()
 
+    def episode_tasks(self, eid: str) -> list[tuple[str, Task]]:
+        items = [
+            (k, t)
+            for k, t in self.tasks.items()
+            if task_episode_id(k) == eid
+        ]
+        items.sort(key=lambda pair: (0 if task_camera(pair[0], pair[1]) == "main" else 1, pair[0]))
+        return items
+
+    def episode_camera_mode(self, eid: str) -> str:
+        tasks = self.episode_tasks(eid)
+        if not tasks:
+            return "main"
+        active = [(k, t) for k, t in tasks if t.phase != "cancelled"]
+        pool = active or tasks
+        cams = {task_camera(k, t) for k, t in pool}
+        has_main = "main" in cams
+        has_other = any(c != "main" for c in cams)
+        if has_main and has_other:
+            return "both"
+        if has_other:
+            return "secondary"
+        return "main"
+
+    @_atomic
+    def note_camera(self, k: str, resolved: str) -> None:
+        cam = normalize_camera(resolved)
+        t = self.tasks.get(k)
+        if t is None:
+            return
+        if t.camera == SECONDARY_CAMERA and cam == "main":
+            raise ValueError("副机位不能解析为主机位")
+        if t.camera != SECONDARY_CAMERA and cam != t.camera:
+            raise ValueError("机位名与任务机位不一致")
+        dirty = False
+        if t.resolved_camera != cam:
+            t.resolved_camera = cam
+            dirty = True
+        if t.detail == "副机位 · 最高画质":
+            t.detail = f"副机位（{cam}） · 最高画质"
+            dirty = True
+        if dirty:
+            self.save()
+
     @_atomic
     def note_run(self, k: str, name: str) -> None:
         t = self.tasks[k]
@@ -469,18 +586,47 @@ class Planner:
             self.save()
             return resolved
 
+        def _row_matches_task(
+            candidate: object,
+            valid_eps: set[str],
+            cam: str,
+            resolved_camera: str,
+            expected_mode: str,
+        ) -> tuple[bool, str]:
+            if not isinstance(candidate, dict) or candidate.get("mode") != expected_mode:
+                return False, ""
+            req = candidate.get("request")
+            if not isinstance(req, dict):
+                return False, ""
+            raw_ep = req.get("episode")
+            if not isinstance(raw_ep, (str, int)) or isinstance(raw_ep, bool):
+                return False, ""
+            if str(raw_ep) not in valid_eps:
+                return False, ""
+            req_cam = _strict_camera_str(req.get("camera"))
+            if not req_cam:
+                return False, ""
+            if cam == "main":
+                return req_cam == "main", req_cam
+            if cam == SECONDARY_CAMERA:
+                if resolved_camera:
+                    if resolved_camera in ("main", "unknown"):
+                        return False, ""
+                    return req_cam == resolved_camera, req_cam
+                return req_cam != "main", req_cam
+            return req_cam == cam, req_cam
+
         runs_map = snap.get("runs") or {}
         for k, t in pending:
             rid = t.pending_check_run
             expected_mode = t.pending_check_mode
             row = runs_map.get(rid)
-            ep = self.episodes.get(k)
-            valid_eps = {k} | ({ep.gid} if ep and ep.gid else set())
-            req_ep = str((row.get("request") or {}).get("episode", "")) if isinstance(row, dict) else ""
-            matches = (
-                isinstance(row, dict)
-                and row.get("mode") == expected_mode
-                and req_ep in valid_eps
+            eid = task_episode_id(k)
+            cam = task_camera(k, t)
+            ep = self.episodes.get(eid)
+            valid_eps = {eid} | ({ep.gid} if ep and ep.gid else set())
+            matches, req_cam = _row_matches_task(
+                row, valid_eps, cam, t.resolved_camera, expected_mode
             )
             if not matches:
                 t.phase = "review"
@@ -509,8 +655,13 @@ class Planner:
                         rec_bytes = report.get("product_bytes")
                         orig_bytes = orig_rep.get("product_bytes")
                         bytes_ok = (rec_bytes is None) or (type(rec_bytes) is int and rec_bytes == orig_bytes)
+                        orig_match, orig_cam = _row_matches_task(
+                            orig_row, valid_eps, cam, t.resolved_camera, expected_mode
+                        )
                         origin_ok = (
-                            isinstance(orig_row, dict)
+                            orig_match
+                            and orig_cam == req_cam
+                            and isinstance(orig_row, dict)
                             and orig_row.get("state") == "VERIFIED"
                             and orig_row.get("mode") == row.get("mode")
                             and bool(row.get("target"))
@@ -529,9 +680,12 @@ class Planner:
                         t.files.append(vstr)
                     if rid not in t.runs:
                         t.runs.append(rid)
+                    if cam == SECONDARY_CAMERA and not t.resolved_camera and req_cam and req_cam != "main":
+                        t.resolved_camera = req_cam
                     t.phase = "done"
                     t.broken = False
                     t.retries = 0
+                    t.camera_retries = 0
                     t.manual_replay = False
                     t.pending_check_run = ""
                     t.pending_check_mode = ""
@@ -624,10 +778,11 @@ class Planner:
         self.upcoming = {e.eid for e in episodes if not e.live}
         for k in self.air | self.upcoming:
             self._confirmed_not_live.pop(k, None)
+        active_eids = {task_episode_id(tk) for tk in self.tasks}
         for k, old in list(self.episodes.items()):
             if old.live and k not in self.air:
                 self.episodes[k] = replace(old, live=False)
-            if k not in self.tasks and old.end < now - 86400 and k not in self.air:
+            if k not in active_eids and old.end < now - 86400 and k not in self.air:
                 self.episodes.pop(k)
         for e in episodes:
             old = self.episodes.get(e.eid)
@@ -639,10 +794,9 @@ class Planner:
                     description=e.description or old.description,
                 )
                 if (
-                    e.eid in self.tasks
-                    and not e.live
+                    not e.live
                     and old.start != e.start
-                    and self.tasks[e.eid].phase == "wait"
+                    and any(t.phase == "wait" for _, t in self.episode_tasks(e.eid))
                 ):
                     self.notify(e.eid, "开播时间有变 · 预约已更新", e.title)
             self.episodes[e.eid] = e
@@ -660,24 +814,110 @@ class Planner:
         self.save()
 
     @_atomic
-    def book(self, k: str, important: bool = False, replay: str = "unknown") -> None:
-        if k not in self.episodes or replay not in ("yes", "no", "unknown"):
+    def book(
+        self,
+        k: str,
+        important: bool = False,
+        replay: str = "unknown",
+        *,
+        cameras: str | list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        eid = task_episode_id(k)
+        if eid not in self.episodes or replay not in ("yes", "no", "unknown"):
             raise ValueError("预约信息无效")
-        t = self.tasks.setdefault(k, Task())
-        if t.phase == "cancelled":
-            self.recovering.discard(k)
-            t.manual_replay = False
-            t.broken = False
-            t.phase = "wait"
-            t.detail = ""
-            t.after = 0
-            t.retries = 0
-            t.active_run = ""
-            t.pending_check_run = ""
-            t.pending_check_mode = ""
-        t.important = important
-        t.replay = replay
-        t.version += 1
+        if cameras is None:
+            cam = task_camera(k)
+            tk = task_key(eid, cam)
+            t = self.tasks.setdefault(tk, Task(camera=cam))
+            if t.phase == "cancelled":
+                self.recovering.discard(tk)
+                t.manual_replay = False
+                t.broken = False
+                t.phase = "wait"
+                t.detail = ""
+                t.after = 0
+                t.retries = 0
+                t.camera_retries = 0
+                t.active_run = ""
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                if cam == SECONDARY_CAMERA:
+                    t.resolved_camera = ""
+            t.important = important
+            t.replay = replay
+            t.version += 1
+            self.save()
+            return
+
+        if isinstance(cameras, str):
+            mode = cameras.strip().casefold()
+            if mode == "main":
+                desired = ["main"]
+            elif mode == "both":
+                desired = ["main", SECONDARY_CAMERA]
+            elif mode == "secondary":
+                desired = [SECONDARY_CAMERA]
+            else:
+                raise ValueError("机位选择无效")
+        elif isinstance(cameras, (list, tuple)):
+            desired = []
+            for raw in cameras:
+                if not isinstance(raw, str):
+                    raise ValueError("机位选择无效")
+                cam = normalize_camera(raw)
+                if cam not in desired:
+                    desired.append(cam)
+            if not desired:
+                raise ValueError("机位选择无效")
+        else:
+            raise ValueError("机位选择无效")
+
+        for cam in desired:
+            tk = task_key(eid, cam)
+            existing = self.tasks.get(tk)
+            if existing is None:
+                self.tasks[tk] = Task(
+                    important=important,
+                    replay=replay,
+                    camera=cam,
+                    version=1,
+                )
+            elif existing.phase == "cancelled":
+                self.recovering.discard(tk)
+                existing.manual_replay = False
+                existing.broken = False
+                existing.phase = "wait"
+                existing.detail = ""
+                existing.after = 0
+                existing.retries = 0
+                existing.camera_retries = 0
+                existing.active_run = ""
+                existing.pending_check_run = ""
+                existing.pending_check_mode = ""
+                if cam == SECONDARY_CAMERA:
+                    existing.resolved_camera = ""
+                existing.important = important
+                existing.replay = replay
+                existing.version += 1
+            elif existing.phase == "wait":
+                existing.important = important
+                existing.replay = replay
+                existing.version += 1
+
+        for tk, t in list(self.episode_tasks(eid)):
+            if task_camera(tk, t) in desired:
+                continue
+            if t.phase == "wait":
+                if not t.runs and not t.files and not t.pending_check_run:
+                    self.recovering.discard(tk)
+                    self.tasks.pop(tk, None)
+                else:
+                    t.phase = "cancelled"
+                    t.active_run = ""
+                    t.pending_check_run = ""
+                    t.pending_check_mode = ""
+                    t.detail = "已取消，不再自动补录"
+                    t.version += 1
         self.save()
 
     @_atomic
@@ -709,6 +949,36 @@ class Planner:
         return True
 
     @_atomic
+    def cancel_many(
+        self,
+        targets: list[tuple[str, int | None, str | None]],
+    ) -> bool:
+        if not targets:
+            return False
+        for k, expected_version, expected_phase in targets:
+            t = self.tasks.get(k)
+            if t is None or t.phase in ("done", "cancelled"):
+                return False
+            if expected_version is not None and t.version != expected_version:
+                return False
+            if expected_phase is not None and t.phase != expected_phase:
+                return False
+        for k, _v, _p in targets:
+            t = self.tasks[k]
+            t.manual_replay = False
+            if t.phase in ACTIVE:
+                t.stopping = "cancel"
+            else:
+                t.phase = "cancelled"
+                t.active_run = ""
+                t.pending_check_run = ""
+                t.pending_check_mode = ""
+                t.detail = "已取消，不再自动补录"
+            t.version += 1
+        self.save()
+        return True
+
+    @_atomic
     def retry(self, k: str) -> None:
         t = self.tasks[k]
         if t.phase not in ("failed", "review"):
@@ -716,6 +986,7 @@ class Planner:
         t.phase = "backup"
         t.after = 0
         t.retries = 0
+        t.camera_retries = 0
         t.manual_replay = True
         t.active_run = ""
         t.pending_check_run = ""
@@ -723,6 +994,29 @@ class Planner:
         t.detail = "已手动请求补录"
         t.version += 1
         self.save()
+
+    @_atomic
+    def retry_many(self, keys: list[str]) -> bool:
+        if not keys:
+            return False
+        for k in keys:
+            t = self.tasks.get(k)
+            if t is None or t.phase not in ("failed", "review"):
+                return False
+        for k in keys:
+            t = self.tasks[k]
+            t.phase = "backup"
+            t.after = 0
+            t.retries = 0
+            t.camera_retries = 0
+            t.manual_replay = True
+            t.active_run = ""
+            t.pending_check_run = ""
+            t.pending_check_mode = ""
+            t.detail = "已手动请求补录"
+            t.version += 1
+        self.save()
+        return True
 
     @_atomic
     def reacquire(self, k: str) -> bool:
@@ -735,6 +1029,7 @@ class Planner:
         t.pending_check_mode = ""
         t.after = 0
         t.retries = 0
+        t.camera_retries = 0
         t.manual_replay = True
         t.stopping = ""
         t.broken = False
@@ -743,8 +1038,34 @@ class Planner:
         self.save()
         return True
 
+    @_atomic
+    def reacquire_many(self, keys: list[str]) -> bool:
+        if not keys:
+            return False
+        for k in keys:
+            t = self.tasks.get(k)
+            if t is None or t.phase != "done":
+                return False
+        for k in keys:
+            t = self.tasks[k]
+            t.phase = "backup"
+            t.active_run = ""
+            t.pending_check_run = ""
+            t.pending_check_mode = ""
+            t.after = 0
+            t.retries = 0
+            t.camera_retries = 0
+            t.manual_replay = True
+            t.stopping = ""
+            t.broken = False
+            t.detail = "已请求重新获取失效归档"
+            t.version += 1
+        self.save()
+        return True
+
     def _backup(self, k: str, now: int, *, ended: bool = False) -> None:
         t = self.tasks[k]
+        eid = task_episode_id(k)
         if t.replay == "no" and not t.manual_replay:
             t.phase = "failed"
             t.detail += " · 已标记无回放"
@@ -753,9 +1074,10 @@ class Planner:
             t.detail += " · 回放情况未知，请确认后手动补录"
         else:
             t.phase = "backup"
-            t.after = now if ended else max(now, self.episodes[k].end + 60)
+            t.after = now if ended else max(now, self.episodes[eid].end + 60)
             t.detail += " · 等待回放"
-        self.notify(k, STATUS[t.phase], self.episodes[k].title + " · " + t.detail)
+        prefix = f"[{camera_label(k, t)}] " if task_camera(k, t) != "main" else ""
+        self.notify(eid, STATUS[t.phase], prefix + self.episodes[eid].title + " · " + t.detail)
 
     def _schedule_fresh(self, now: int) -> bool:
         return bool(self.fresh and 0 <= now - self.fresh < 90)
@@ -764,15 +1086,17 @@ class Planner:
         """Classify the episode from fresh schedule facts, never its estimated end."""
         if not self._schedule_fresh(now):
             return "unknown"
-        if k in self.air:
+        eid = task_episode_id(k)
+        if eid in self.air:
             return "live"
-        if k in self.upcoming:
+        if eid in self.upcoming:
             return "upcoming"
         return "ended"
 
     @_atomic
     def finish(self, k: str, r: Result, now: int, folder: str = "") -> None:
         t = self.tasks[k]
+        eid = task_episode_id(k)
         live = t.phase == "live"
         stopping = t.stopping
         t.stopping = ""
@@ -790,10 +1114,21 @@ class Planner:
         schedule_state = self._live_state(k, now) if live else ""
         if stopping.startswith("cancel"):
             t.phase = "cancelled"
+            t.camera_retries = 0
             t.detail = "已停止，保留已有素材"
         elif r.state in ("VERIFIED", "ALREADY_COMPLETE"):
             t.phase = "done"
+            t.camera_retries = 0
             t.detail = ("直播" if live else "回放") + "已通过完整性核验"
+        elif r.state == "NO_CAMERA":
+            if live and t.camera_retries < 2 and schedule_state != "ended":
+                t.phase = "wait"
+                t.camera_retries += 1
+                t.after = now + 30
+                t.detail = f"暂未发现副机位，30 秒后复查（{t.camera_retries}/2）"
+            else:
+                t.phase = "failed"
+                t.detail = r.detail or "本场未提供副机位"
         elif r.state == "BUSY" or (not live and stopping):
             t.phase = "wait" if live else "backup"
             t.after = now + 15
@@ -839,13 +1174,15 @@ class Planner:
             t.phase = "failed"
         if t.phase not in PENDING:
             t.manual_replay = False
-            self.notify(k, STATUS[t.phase], self.episodes[k].title + " · " + t.detail)
+            prefix = f"[{camera_label(k, t)}] " if task_camera(k, t) != "main" else ""
+            self.notify(eid, STATUS[t.phase], prefix + self.episodes[eid].title + " · " + t.detail)
         self.save()
 
     @_atomic
     def tick(self, now: int, slots: int) -> list[tuple[str, str]]:
         actions = []
         touched: set[str] = set()
+        consumed_not_live: set[str] = set()
         active = [k for k, t in self.tasks.items() if t.phase in ACTIVE]
         fresh = self._schedule_fresh(now)
         for k in active:
@@ -855,36 +1192,42 @@ class Planner:
                 touched.add(k)
                 actions.append(("stop", k))
 
-        def rank(k: str) -> tuple[bool, bool, bool]:
+        def rank(k: str) -> tuple[bool, bool, bool, bool]:
             t = self.tasks[k]
-            return (t.phase in ("live", "wait"), t.replay == "no", t.important)
+            return (
+                t.phase in ("live", "wait"),
+                task_camera(k, t) == "main",
+                t.replay == "no",
+                t.important,
+            )
 
         ready = []
         for k, t in self.tasks.items():
             if t.pending_check_run:
                 continue
-            e = self.episodes[k]
+            eid = task_episode_id(k)
+            e = self.episodes[eid]
             missed_allowed = (
-                (k in self._confirmed_not_live and now > e.end + 60)
+                (eid in self._confirmed_not_live and now > e.end + 60)
                 if self.schedule_truncated
                 else (t.broken or now > e.end + 60)
             )
             if (
                 t.phase == "wait"
                 and fresh
-                and k not in self.air
-                and k not in self.upcoming
+                and eid not in self.air
+                and eid not in self.upcoming
                 and missed_allowed
             ):
                 t.detail = "已错过直播窗口"
                 t.retries = 0
-                self._confirmed_not_live.pop(k, None)
+                consumed_not_live.add(eid)
                 self._backup(k, now, ended=True)
                 touched.add(k)
             if t.phase == "backup":
                 if not fresh:
                     continue
-                if k in self.recovering and (k in self.air or k in self.upcoming):
+                if k in self.recovering and (eid in self.air or eid in self.upcoming):
                     t.phase = "wait"
                     t.manual_replay = False
                     t.after = t.retries = 0
@@ -896,17 +1239,19 @@ class Planner:
                     touched.add(k)
                     continue
             if fresh and t.after <= now and (
-                (t.phase == "wait" and k in self.air)
-                or (t.phase == "backup" and k not in self.air and k not in self.upcoming)
+                (t.phase == "wait" and eid in self.air)
+                or (t.phase == "backup" and eid not in self.air and eid not in self.upcoming)
             ):
                 ready.append(k)
+        for eid in consumed_not_live:
+            self._confirmed_not_live.pop(eid, None)
         for k in sorted(ready, key=rank, reverse=True):
             t = self.tasks[k]
             if len(active) < slots:
                 t.phase = "live" if t.phase == "wait" else "vod"
                 t.started = now
                 t.active_run = ""
-                t.detail = "主机位 · 最高画质"
+                t.detail = f"{camera_label(k, t)} · 最高画质"
                 touched.add(k)
                 actions.append((t.phase, k))
                 active.append(k)
@@ -919,9 +1264,11 @@ class Planner:
                 choices = [
                     v
                     for v in active
-                    if rank(v) < rank(k)
+                    if task_episode_id(v) != task_episode_id(k)
+                    and rank(v) < rank(k)
                     and (
                         self.tasks[v].phase == "vod"
+                        or task_camera(v, self.tasks[v]) != "main"
                         or self.tasks[v].replay != "unknown"
                         or t.important
                         and not self.tasks[v].important
@@ -933,9 +1280,9 @@ class Planner:
                     touched.add(v)
                     actions.append(("stop", v))
                     self.notify(
-                        v,
+                        task_episode_id(v),
                         "资源冲突 · 将保留已录素材",
-                        f"{self.episodes[v].title} 让位给 {self.episodes[k].title}",
+                        f"{self.episodes[task_episode_id(v)].title} 让位给 {self.episodes[task_episode_id(k)].title}",
                     )
                     break
         for k in touched:

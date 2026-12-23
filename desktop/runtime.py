@@ -20,7 +20,7 @@ from recorder import cli
 from recorder.credential import CredentialError, inspect_auth_file
 from recorder.doctor import nearest_existing_dir
 
-from .core import Planner, Result, capacity, power_plan
+from .core import Planner, Result, capacity, power_plan, task_camera, task_episode_id
 from .engine import record
 from .source import details, fetch_with_meta, probe_episode_state
 from .windows import Power
@@ -254,6 +254,9 @@ class Runtime:
         elif topic == "folder":
             self.p.note_run(k, value.name)
             self.folders[k] = value
+        elif topic == "camera":
+            if k in self.p.tasks and isinstance(value, str) and value:
+                self.p.note_camera(k, value)
         elif topic == "rec_event":
             if isinstance(value, dict):
                 parts = []
@@ -301,7 +304,7 @@ class Runtime:
             return
         p = self.p
         due = [
-            p.episodes[k].start if t.phase == "wait" else t.after
+            p.episodes[task_episode_id(k)].start if t.phase == "wait" else t.after
             for k, t in p.tasks.items()
             if t.phase in ("wait", "backup")
         ]
@@ -312,7 +315,7 @@ class Runtime:
         except OSError:
             self.power_error = "无法请求唤醒，请让电脑保持运行"
         near = any(
-            t.phase == "wait" and p.episodes[k].start <= now + 600
+            t.phase == "wait" and p.episodes[task_episode_id(k)].start <= now + 600
             for k, t in p.tasks.items()
         )
         if not self.pending and (
@@ -329,18 +332,19 @@ class Runtime:
             background(self.events, "schedule", "", fetch_with_meta, self.client)
         if self.schedule_truncated and self.client is not None:
             for k, t in p.tasks.items():
-                e = p.episodes.get(k)
+                eid = task_episode_id(k)
+                e = p.episodes.get(eid)
                 if (
                     e is not None
                     and t.phase == "wait"
-                    and k not in p.air
-                    and k not in p.upcoming
+                    and eid not in p.air
+                    and eid not in p.upcoming
                     and now > e.end + 60
-                    and k not in self._probing
-                    and self._next_probe.get(k, 0) <= now
+                    and eid not in self._probing
+                    and self._next_probe.get(eid, 0) <= now
                 ):
-                    self._probing.add(k)
-                    background(self.events, "probe_ep", k, probe_episode_state, self.client, e.gid)
+                    self._probing.add(eid)
+                    background(self.events, "probe_ep", eid, probe_episode_state, self.client, e.gid)
                     break
         if not self.info and now >= self.next_meta:
             for k in self.source_ids:
@@ -381,6 +385,9 @@ class Runtime:
             def on_rec_event(summary: dict, key: str = k) -> None:
                 self.events.put(("rec_event", key, summary))
 
+            def on_camera(resolved: str, key: str = k) -> None:
+                self.events.put(("camera", key, resolved))
+
             def _effective_cfg() -> dict:
                 base = dict(self.cfg) if isinstance(self.cfg, dict) else {}
                 threads = getattr(self.p, "download_threads", None)
@@ -392,9 +399,11 @@ class Runtime:
                 return base
 
             effective_cfg = _effective_cfg()
+            eid = task_episode_id(k)
+            cam = task_camera(k, p.tasks[k])
 
             def _run_record(
-                ep=p.episodes[k],
+                ep=p.episodes[eid],
                 rk=kind,
                 sl=slots,
                 st=stop,
@@ -402,10 +411,29 @@ class Runtime:
                 cl=self.client,
                 nt=notify,
                 ev=on_rec_event,
+                cm=cam,
+                oc=on_camera,
             ):
-                if "on_event" in inspect.signature(record).parameters:
-                    return record(ep, rk, sl, st, cf, cl, nt, on_event=ev)
-                return record(ep, rk, sl, st, cf, cl, nt)
+                target_fn = (
+                    record.side_effect
+                    if callable(getattr(record, "side_effect", None))
+                    else record
+                )
+                params = inspect.signature(target_fn).parameters
+                has_varkw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in params.values()
+                )
+                if cm != "main" and not ("camera" in params or has_varkw):
+                    raise RuntimeError("RECORD_BACKEND_NO_CAMERA_SUPPORT")
+                kwargs: dict[str, object] = {}
+                if "on_event" in params or has_varkw:
+                    kwargs["on_event"] = ev
+                if "camera" in params or has_varkw:
+                    kwargs["camera"] = cm
+                if "on_camera" in params or has_varkw:
+                    kwargs["on_camera"] = oc
+                return record(ep, rk, sl, st, cf, cl, nt, **kwargs)
 
             background(self.events, "finish", k, _run_record)
 

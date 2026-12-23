@@ -103,11 +103,24 @@ def find_streams(payload: dict | list) -> list[dict]:
     return out
 
 
+def _normalize_camera(value: object) -> str:
+    return str(value or "unknown").casefold().replace("_", "-")
+
+
+def _extract_camera_names(streams: list[dict]) -> list[str]:
+    names: list[str] = []
+    for s in streams:
+        cam = _normalize_camera(s.get("type"))
+        if cam and cam not in names:
+            names.append(cam)
+    return names
+
+
 def _pick_stream(streams: list[dict], preferred: str = "main") -> dict | None:
     if not streams:
         return None
     candidates = {s["url"]: s for s in streams
-                  if str(s.get("type", "")).casefold().replace("_", "-") == preferred}
+                  if _normalize_camera(s.get("type", "")) == preferred}
     if len(candidates) > 1:
         raise RuntimeError("AMBIGUOUS_STREAM_TARGET")
     if candidates:
@@ -255,6 +268,15 @@ class SourceClient:
         return StreamDescriptor(url=stream["url"], mode=mode, title=node.get("title", ""),
                                 episode_id=episode_gid, streaming_type=stream["type"])
 
+    def list_archive_cameras(self, episode_gid: str) -> list[str]:
+        status, payload = self._graphql(self.ARCHIVE_DETAIL, {"episodeId": episode_gid})
+        if status != 200:
+            raise RuntimeError(f"EpisodeDetail HTTP {status}")
+        node = (payload.get("data") or {}).get("node") or {}
+        if payload.get("errors") or str(node.get("id")) != episode_gid:
+            raise RuntimeError("UNBOUND_EPISODE")
+        return _extract_camera_names(find_streams(node.get("archiveStreamings", [])))
+
     def resolve_archive(self, episode_gid: str, preferred: str = "main") -> StreamDescriptor:
         return self._resolve_graphql(self.ARCHIVE_DETAIL, episode_gid, "vod", preferred)
 
@@ -262,6 +284,17 @@ class SourceClient:
         return self._resolve_graphql(self.EPISODE_DETAIL, episode_gid, mode, preferred)
 
     LIVE_FIELDS = "episode[__default__,live_streamings[__default__,variants]]"
+
+    def list_live_cameras(self, episode_id: int) -> list[str]:
+        status, payload = self._rest_get(f"/live_episodes/{episode_id}?fields={self.LIVE_FIELDS}")
+        if status != 200:
+            raise RuntimeError(f"live_episodes HTTP {status}")
+        owners = [n for n in _walk(payload, set()) if str(n.get("id")) == str(episode_id)
+                  and ("live_streamings" in n or "liveStreamings" in n)]
+        if len(owners) != 1:
+            raise RuntimeError("UNBOUND_EPISODE")
+        node = owners[0]
+        return _extract_camera_names(find_streams(node.get("live_streamings", node.get("liveStreamings"))))
 
     def resolve_live(self, episode_id: int, preferred: str = "main") -> StreamDescriptor:
         status, payload = self._rest_get(f"/live_episodes/{episode_id}?fields={self.LIVE_FIELDS}")
