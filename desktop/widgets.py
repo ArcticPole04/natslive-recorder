@@ -735,3 +735,78 @@ def apply_dialog_shadow(dialog: W.QDialog) -> None:
         dialog.setGraphicsEffect(effect)
     except Exception:
         pass
+
+
+def build_dialog_chrome(
+    dlg: W.QDialog,
+    title_text: str,
+    *,
+    min_width: int = 520,
+    min_height: int = 0,
+) -> tuple[W.QVBoxLayout, W.QHBoxLayout]:
+    """Apply Fluent 3 dialog skeleton: 56px header + body + 64px footer."""
+    dlg.setWindowTitle(title_text)
+    dlg.setMinimumWidth(min_width)
+    if min_height:
+        dlg.setMinimumHeight(min_height)
+    apply_dialog_shadow(dlg)
+
+    outer = W.QVBoxLayout(dlg)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+
+    header = W.QFrame()
+    header.setObjectName("dialog_header")
+    header.setFixedHeight(56)
+    h_lay = W.QHBoxLayout(header)
+    h_lay.setContentsMargins(24, 0, 16, 0)
+    h_lay.setSpacing(8)
+    title_lbl = W.QLabel(title_text)
+    title_lbl.setObjectName("headline")
+    title_lbl.setTextFormat(C.Qt.PlainText)
+    h_lay.addWidget(title_lbl, 1)
+    close_btn = W.QPushButton()
+    close_btn.setObjectName("icon_btn")
+    close_btn.setFixedSize(30, 30)
+    close_btn.setIcon(icons.icon("dismiss", 16, color="text-secondary"))
+    close_btn.setToolTip("关闭")
+    close_btn.setCursor(C.Qt.PointingHandCursor)
+    close_btn.clicked.connect(dlg.reject)
+    h_lay.addWidget(close_btn)
+    outer.addWidget(header)
+
+    body_wrap = W.QWidget()
+    body_lay = W.QVBoxLayout(body_wrap)
+    body_lay.setContentsMargins(24, 18, 24, 18)
+    body_lay.setSpacing(12)
+    outer.addWidget(body_wrap, 1)
+
+    footer = W.QFrame()
+    footer.setObjectName("dialog_footer")
+    footer.setFixedHeight(64)
+    f_lay = W.QHBoxLayout(footer)
+    f_lay.setContentsMargins(24, 12, 24, 12)
+    f_lay.setSpacing(10)
+    outer.addWidget(footer)
+
+    return body_lay, f_lay
+
+
+def add_password_toggle(edit: W.QLineEdit) -> None:
+    """Add trailing eye/eye_off toggle button to a masked QLineEdit."""
+    action = edit.addAction(
+        icons.icon("eye", 16, color="text-tertiary"),
+        W.QLineEdit.TrailingPosition,
+    )
+    action.setToolTip("显示 / 隐藏输入")
+
+    def toggle() -> None:
+        if edit.echoMode() == W.QLineEdit.Password:
+            edit.setEchoMode(W.QLineEdit.Normal)
+            action.setIcon(icons.icon("eye_off", 16, color="text-secondary"))
+        else:
+            edit.setEchoMode(W.QLineEdit.Password)
+            action.setIcon(icons.icon("eye", 16, color="text-tertiary"))
+
+    action.triggered.connect(toggle)
+

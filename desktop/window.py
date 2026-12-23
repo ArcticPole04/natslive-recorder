@@ -67,6 +67,8 @@ from .widgets import (
     SwitchCheckBox,
     TaskCard,
     TimeOrReadDelegate,
+    add_password_toggle,
+    build_dialog_chrome,
 )
 from .windows import set_startup, startup
 
@@ -473,7 +475,7 @@ class Window(W.QMainWindow):
         self.body.setReadOnly(True)
         self.body.setAccessibleName("节目原文与提醒")
         self.body.setMinimumHeight(56)
-        self.body.setMaximumHeight(120)
+        self.body.setMaximumHeight(96)
         self.body.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Maximum)
         panel.addWidget(self.body)
 
@@ -1060,10 +1062,7 @@ class Window(W.QMainWindow):
             return
         client = getattr(self.runtime, "client", None) if self.runtime is not None else None
         dlg = W.QDialog(parent or self)
-        dlg.setWindowTitle("按场次号添加")
-        dlg.setMinimumWidth(520)
-        lay = W.QVBoxLayout(dlg)
-        lay.setSpacing(10)
+        lay, footer = build_dialog_chrome(dlg, "按场次号添加", min_width=540)
         lay.addWidget(
             label(
                 "输入纯数字场次号、官方节目链接（https://natslive.jp/episodes/…）或 Base64 GID。",
@@ -1072,30 +1071,36 @@ class Window(W.QMainWindow):
             )
         )
         ref_row = W.QHBoxLayout()
+        ref_row.setSpacing(8)
         ref_edit = W.QLineEdit()
         ref_edit.setPlaceholderText("例如 18304 或 https://natslive.jp/episodes/18304")
         ref_row.addWidget(ref_edit, 1)
         query_btn = button("查询场次", lambda: start_lookup(False))
+        query_btn.setIcon(icons.icon("search", 15, color="text-secondary"))
         ref_row.addWidget(query_btn)
         lay.addLayout(ref_row)
+        info_card = W.QFrame()
+        info_card.setObjectName("card")
+        ic_lay = W.QVBoxLayout(info_card)
+        ic_lay.setContentsMargins(12, 10, 12, 10)
         info_lbl = label("尚未查询场次", "muted", True)
-        lay.addWidget(info_lbl)
-        cam_row = W.QHBoxLayout()
-        cam_row.addWidget(label("机位", "teal"))
+        ic_lay.addWidget(info_lbl)
+        lay.addWidget(info_card)
+        form = W.QFormLayout()
+        form.setContentsMargins(0, 4, 0, 0)
+        form.setSpacing(10)
         cam_box = W.QComboBox()
         cam_box.addItems(["仅主机位", "主 + 副双机位并发", "仅副机位"])
-        cam_row.addWidget(cam_box, 1)
-        lay.addLayout(cam_row)
-        mode_row = W.QHBoxLayout()
-        mode_row.addWidget(label("模式", "teal"))
+        form.addRow(label("录制机位", "muted"), cam_box)
         mode_box = W.QComboBox()
         mode_box.addItems([
             "自动判断（未播/在播预约直播，已结束补回放）",
             "直接补录回放",
             "预约直播",
         ])
-        mode_row.addWidget(mode_box, 1)
-        lay.addLayout(mode_row)
+        form.addRow(label("录制模式", "muted"), mode_box)
+        lay.addLayout(form)
+        lay.addStretch()
         add_btn = W.QPushButton("添加到队列")
         add_btn.setObjectName("primary")
         add_btn.setCursor(C.Qt.PointingHandCursor)
@@ -1239,11 +1244,9 @@ class Window(W.QMainWindow):
                 start_lookup(True)
 
         add_btn.clicked.connect(on_add)
-        btns = W.QHBoxLayout()
-        btns.addStretch()
-        btns.addWidget(button("关闭", dlg.reject))
-        btns.addWidget(add_btn)
-        lay.addLayout(btns)
+        footer.addStretch()
+        footer.addWidget(button("关闭", dlg.reject))
+        footer.addWidget(add_btn)
         dlg.exec()
 
     def _task_run_ids(self, t) -> list[str]:
@@ -2417,37 +2420,102 @@ class Window(W.QMainWindow):
 
     def settings(self) -> None:
         dlg = W.QDialog(self)
-        dlg.setWindowTitle("设置与关注")
-        dlg.setMinimumWidth(470)
-        lay = W.QVBoxLayout(dlg)
-        lay.setSpacing(12)
+        body_lay, footer = build_dialog_chrome(dlg, "设置与关注", min_width=640, min_height=440)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(0)
         in_recovery = bool(getattr(self.p, "recovery_needed", False))
         if in_recovery:
-            lay.addWidget(
+            warn_wrap = W.QWidget()
+            wl = W.QVBoxLayout(warn_wrap)
+            wl.setContentsMargins(20, 12, 20, 0)
+            wl.addWidget(
                 label(
                     "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」后再保存设置。",
                     "alert",
                     True,
                 )
             )
-        auto = W.QCheckBox("登录 Windows 后在托盘恢复预约")
+            body_lay.addWidget(warn_wrap)
+
+        split = W.QHBoxLayout()
+        split.setContentsMargins(0, 0, 0, 0)
+        split.setSpacing(0)
+        body_lay.addLayout(split, 1)
+
+        nav_frame = W.QFrame()
+        nav_frame.setObjectName("dialog_nav")
+        nav_frame.setFixedWidth(136)
+        nav_lay = W.QVBoxLayout(nav_frame)
+        nav_lay.setContentsMargins(10, 14, 10, 14)
+        nav_lay.setSpacing(4)
+        split.addWidget(nav_frame)
+
+        stack = W.QStackedWidget()
+        split.addWidget(stack, 1)
+
+        nav_group = W.QButtonGroup(dlg)
+        nav_items = [
+            ("通用", "settings"),
+            ("录制", "record"),
+            ("关注", "person"),
+            ("存储", "folder_open"),
+        ]
+        for idx, (nav_title, ic_name) in enumerate(nav_items):
+            nb = button(nav_title, lambda _, i=idx: stack.setCurrentIndex(i), "nav_item")
+            nb.setCheckable(True)
+            nb.setIcon(icons.icon(ic_name, 16, color="text-secondary"))
+            nav_group.addButton(nb)
+            nav_lay.addWidget(nb)
+            if idx == 0:
+                nb.setChecked(True)
+        nav_lay.addStretch()
+
+        # --- Page 0: 通用 ---
+        p_gen = W.QWidget()
+        gen_lay = W.QVBoxLayout(p_gen)
+        gen_lay.setContentsMargins(22, 18, 22, 18)
+        gen_lay.setSpacing(12)
+        gen_lay.addWidget(label("常规与启动", "subtitle"))
+        auto = SwitchCheckBox("登录 Windows 后在托盘恢复预约")
         auto.setEnabled(not self.offline and not in_recovery)
         if not self.offline and not in_recovery:
             try:
                 auto.setChecked(startup())
             except OSError:
                 auto.setEnabled(False)
-        stay = W.QCheckBox("只要有待录预约就保持唤醒")
+        stay = SwitchCheckBox("只要有待录预约就保持唤醒")
         stay.setChecked(self.p.stay)
-        lay.addWidget(auto)
-        lay.addWidget(stay)
-        lay.addWidget(
+        gen_lay.addWidget(auto)
+        gen_lay.addWidget(stay)
+        gen_lay.addWidget(
             label(
                 "默认提前 5 分钟请求唤醒。请确认 Windows 允许唤醒定时器。\n录制期间阻止自动睡眠，仍可锁屏。",
                 "muted",
                 True,
             )
         )
+        gen_lay.addWidget(Divider())
+        gen_lay.addWidget(label("外观", "subtitle"))
+        theme_row = W.QHBoxLayout()
+        theme_row.addWidget(label("界面主题", "muted"))
+        theme_row.addStretch()
+        theme_combo = W.QComboBox()
+        theme_combo.setObjectName("ui_theme_combo")
+        theme_combo.addItem("跟随系统", "system")
+        theme_combo.addItem("浅色（Fluent Light）", "light")
+        theme_combo.addItem("深色（Fluent Dark）", "dark")
+        _select_combo_data(theme_combo, getattr(self.p, "ui_theme", "system"))
+        theme_row.addWidget(theme_combo)
+        gen_lay.addLayout(theme_row)
+        gen_lay.addStretch()
+        stack.addWidget(p_gen)
+
+        # --- Page 1: 录制 ---
+        p_rec = W.QWidget()
+        rec_lay = W.QVBoxLayout(p_rec)
+        rec_lay.setContentsMargins(22, 18, 22, 18)
+        rec_lay.setSpacing(12)
+        rec_lay.addWidget(label("录制与并发", "subtitle"))
         cfg_sup = None
         if not self.offline and (
             self.p.download_threads is None
@@ -2462,7 +2530,7 @@ class Window(W.QMainWindow):
             except Exception:
                 cfg_sup = None
         threads_row = W.QHBoxLayout()
-        threads_row.addWidget(label("单任务分片并发下载线程数", "teal"))
+        threads_row.addWidget(label("单任务分片并发下载线程数", "muted"))
         threads_row.addStretch()
         threads_spin = W.QSpinBox()
         threads_spin.setObjectName("download_threads_spin")
@@ -2477,8 +2545,8 @@ class Window(W.QMainWindow):
                 default_threads = raw
         threads_spin.setValue(max(1, min(10, default_threads)))
         threads_row.addWidget(threads_spin)
-        lay.addLayout(threads_row)
-        lay.addWidget(
+        rec_lay.addLayout(threads_row)
+        rec_lay.addWidget(
             label(
                 "保存在本地桌面设置（plan.json），同时应用于直播分片与回放下载（1–10，默认 1，对新开始的录制生效；过高可能触发平台限流或 HTTP 403）。",
                 "muted",
@@ -2486,7 +2554,7 @@ class Window(W.QMainWindow):
             )
         )
         conc_row = W.QHBoxLayout()
-        conc_row.addWidget(label("最大同时录制路数", "teal"))
+        conc_row.addWidget(label("最大同时录制路数", "muted"))
         conc_row.addStretch()
         conc_spin = W.QSpinBox()
         conc_spin.setObjectName("max_concurrent_spin")
@@ -2501,25 +2569,26 @@ class Window(W.QMainWindow):
                 default_conc = raw
         conc_spin.setValue(max(1, min(8, default_conc)))
         conc_row.addWidget(conc_spin)
-        lay.addLayout(conc_row)
-        lay.addWidget(
+        rec_lay.addLayout(conc_row)
+        rec_lay.addWidget(
             label(
                 "保存在本地桌面设置（plan.json），默认 2 路；同场双机位占 2 路，总连接数 ≈ 同时录制路数 × 单任务分片线程数，过高可能触发限流或 HTTP 403。",
                 "muted",
                 True,
             )
         )
+        rec_lay.addWidget(Divider())
         q_row = W.QHBoxLayout()
-        q_row.addWidget(label("默认录制画质", "teal"))
+        q_row.addWidget(label("默认录制画质", "muted"))
         q_row.addStretch()
         q_combo = W.QComboBox()
         q_combo.setObjectName("quality_combo")
         _populate_quality_combo(q_combo, self.p.quality or "best", include_global=False)
         _select_combo_data(q_combo, self.p.quality or "best")
         q_row.addWidget(q_combo)
-        lay.addLayout(q_row)
+        rec_lay.addLayout(q_row)
         rt_row = W.QHBoxLayout()
-        rt_row.addWidget(label("单场最长录制时长", "teal"))
+        rt_row.addWidget(label("单场最长录制时长", "muted"))
         rt_row.addStretch()
         rt_combo = W.QComboBox()
         rt_combo.setObjectName("max_runtime_combo")
@@ -2534,24 +2603,52 @@ class Window(W.QMainWindow):
         _fill_runtime_combo(rt_combo, custom=default_rt, include_none=False)
         _select_combo_data(rt_combo, default_rt)
         rt_row.addWidget(rt_combo)
-        lay.addLayout(rt_row)
-        lay.addWidget(label("已关注的出演者", "teal"))
+        rec_lay.addLayout(rt_row)
+        rec_lay.addStretch()
+        stack.addWidget(p_rec)
+
+        # --- Page 2: 关注 ---
+        p_fol = W.QWidget()
+        fol_lay = W.QVBoxLayout(p_fol)
+        fol_lay.setContentsMargins(22, 18, 22, 18)
+        fol_lay.setSpacing(10)
+        fol_lay.addWidget(label("已关注的出演者", "subtitle"))
         names = W.QListWidget()
         names.addItems(self.p.follows)
-        lay.addWidget(names)
+        fol_lay.addWidget(names, 1)
 
         def remove() -> None:
             if names.currentRow() >= 0:
                 names.takeItem(names.currentRow())
 
-        lay.addWidget(button("移除选中的关注", remove))
+        rm_btn = button("移除选中的关注", remove)
+        rm_btn.setIcon(icons.icon("delete", 15, color="text-secondary"))
+        fol_lay.addWidget(rm_btn, 0, C.Qt.AlignLeft)
+        stack.addWidget(p_fol)
+
+        # --- Page 3: 存储 ---
+        p_sto = W.QWidget()
+        sto_lay = W.QVBoxLayout(p_sto)
+        sto_lay.setContentsMargins(22, 18, 22, 18)
+        sto_lay.setSpacing(12)
+        sto_lay.addWidget(label("存储占用与安全回收", "subtitle"))
+        sto_lay.addWidget(
+            label(
+                "查看已核验成片、活跃任务与可安全回收的临时原片目录；回收操作仅移入 Windows 回收站，不会删除已核验成片与 SQLite 账本。",
+                "muted",
+                True,
+            )
+        )
         storage_btn = button("存储与清理…", lambda: self.storage_dialog(dlg))
+        storage_btn.setIcon(icons.icon("folder_open", 15, color="text-secondary"))
         storage_btn.setEnabled(not self.offline and not in_recovery)
         if self.offline:
             storage_btn.setToolTip("离线预览模式不访问或清理真实媒体目录，请正式启动后使用")
         elif in_recovery:
             storage_btn.setToolTip("请先恢复损坏的预约计划文件后再访问存储与清理")
-        lay.addWidget(storage_btn)
+        sto_lay.addWidget(storage_btn, 0, C.Qt.AlignLeft)
+        sto_lay.addStretch()
+        stack.addWidget(p_sto)
 
         def save() -> None:
             if getattr(self.p, "recovery_needed", False):
@@ -2561,6 +2658,7 @@ class Window(W.QMainWindow):
                     "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」后再保存设置。",
                 )
                 return
+            chosen_theme = theme_combo.currentData() or "system"
             try:
                 self.p.update_settings(
                     stay.isChecked(),
@@ -2569,6 +2667,7 @@ class Window(W.QMainWindow):
                     max_concurrent=conc_spin.value(),
                     quality=q_combo.currentData(),
                     max_runtime_s=rt_combo.currentData(),
+                    ui_theme=chosen_theme,
                 )
             except (OSError, ValueError):
                 W.QMessageBox.warning(
@@ -2581,6 +2680,7 @@ class Window(W.QMainWindow):
                 if auto.isEnabled():
                     set_startup(auto.isChecked())
             except (OSError, ValueError):
+                self._apply_ui_theme(chosen_theme)
                 self.render()
                 W.QMessageBox.warning(
                     dlg,
@@ -2588,12 +2688,15 @@ class Window(W.QMainWindow):
                     "预约设置已保存，但无法更新本机登录启动项，请检查 Python 路径和系统权限。",
                 )
                 return
+            self._apply_ui_theme(chosen_theme)
             dlg.accept()
             self.render()
 
+        footer.addStretch()
+        footer.addWidget(button("取消", dlg.reject))
         save_btn = button("保存设置", save, "primary")
         save_btn.setEnabled(not in_recovery)
-        lay.addWidget(save_btn)
+        footer.addWidget(save_btn)
         dlg.exec()
 
     def storage_dialog(self, parent=None) -> None:
@@ -2623,22 +2726,27 @@ class Window(W.QMainWindow):
             )
             return
         dlg = W.QDialog(parent or self)
-        dlg.setWindowTitle("存储占用与安全回收")
-        dlg.setMinimumWidth(560)
+        lay, footer = build_dialog_chrome(dlg, "存储占用与安全回收", min_width=600, min_height=420)
         dlg_alive = [True]
         dlg.finished.connect(lambda *_a: dlg_alive.__setitem__(0, False))
         dlg.destroyed.connect(lambda *_a: dlg_alive.__setitem__(0, False))
-        lay = W.QVBoxLayout(dlg)
-        lay.setSpacing(10)
         mb = cli._fmt_bytes
+        summary_card = W.QFrame()
+        summary_card.setObjectName("card")
+        sc_lay = W.QVBoxLayout(summary_card)
+        sc_lay.setContentsMargins(14, 12, 14, 12)
+        sc_lay.setSpacing(6)
         summary_lbl = label("", "teal", True)
         retention_lbl = label(info["retention_note"], "muted", True)
-        lay.addWidget(summary_lbl)
-        lay.addWidget(retention_lbl)
+        sc_lay.addWidget(summary_lbl)
+        sc_lay.addWidget(retention_lbl)
+        lay.addWidget(summary_card)
         lst = W.QListWidget()
         lst.setSelectionMode(W.QAbstractItemView.MultiSelection)
         lay.addWidget(lst, 1)
         reclaim_btn = W.QPushButton("回收所选原片/临时素材")
+        reclaim_btn.setObjectName("danger")
+        reclaim_btn.setIcon(icons.icon("delete", 15, color="st-danger"))
         reclaim_btn.setCursor(C.Qt.PointingHandCursor)
 
         def render_storage() -> None:
@@ -2734,14 +2842,12 @@ class Window(W.QMainWindow):
                 )
 
         reclaim_btn.clicked.connect(do_reclaim)
-        btns = W.QHBoxLayout()
-        btns.addWidget(reclaim_btn)
-        btns.addWidget(button("账本对账与恢复", lambda: self.reconcile_ledger(dlg, on_done=refresh_storage)))
-        btns.addWidget(button("刷新列表", refresh_storage))
-        btns.addWidget(button("打开媒体根目录", open_media_root))
-        btns.addStretch()
-        btns.addWidget(button("关闭", dlg.accept, "primary"))
-        lay.addLayout(btns)
+        footer.addWidget(reclaim_btn)
+        footer.addWidget(button("账本对账与恢复", lambda: self.reconcile_ledger(dlg, on_done=refresh_storage)))
+        footer.addWidget(button("刷新列表", refresh_storage))
+        footer.addWidget(button("打开媒体根目录", open_media_root))
+        footer.addStretch()
+        footer.addWidget(button("关闭", dlg.accept, "primary"))
         dlg.exec()
 
     def _load_p1_config(self) -> dict:
@@ -2802,11 +2908,12 @@ class Window(W.QMainWindow):
         )
         cur = inspect_auth_file(auth_path)
         dlg = W.QDialog(self)
-        dlg.setWindowTitle("账号接入 / 重新授权")
-        dlg.setMinimumWidth(520)
-        lay = W.QVBoxLayout(dlg)
-        lay.setSpacing(10)
-        lay.addWidget(
+        lay, footer = build_dialog_chrome(dlg, "账号接入 / 重新授权", min_width=560)
+        status_card = W.QFrame()
+        status_card.setObjectName("card")
+        st_lay = W.QVBoxLayout(status_card)
+        st_lay.setContentsMargins(14, 10, 14, 10)
+        st_lay.addWidget(
             label(
                 f"当前状态：{cur['status']}  （文件：{auth_path}）\n"
                 "安全边界：本工具不收集密码、不代跑登录，仅保存你本人登录产生的本地续期凭据，绝不在日志或界面回显原文。",
@@ -2814,8 +2921,9 @@ class Window(W.QMainWindow):
                 True,
             )
         )
+        lay.addWidget(status_card)
         step1 = W.QHBoxLayout()
-        step1.addWidget(label("第 1 步：在系统浏览器亲自登录官方账号", "teal"))
+        step1.addWidget(label("第 1 步：在系统浏览器亲自登录官方账号", "subtitle"))
         step1.addStretch()
         step1.addWidget(
             button(
@@ -2834,7 +2942,9 @@ class Window(W.QMainWindow):
         json_box = W.QLineEdit()
         json_box.setEchoMode(W.QLineEdit.Password)
         json_box.setPlaceholderText("可选：直接粘贴单行 JSON（输入已遮罩）")
+        add_password_toggle(json_box)
         file_row = W.QHBoxLayout()
+        file_row.setSpacing(8)
         file_row.addWidget(json_box, 1)
 
         def pick_file() -> None:
@@ -2863,16 +2973,19 @@ class Window(W.QMainWindow):
         rt_edit = W.QLineEdit()
         rt_edit.setEchoMode(W.QLineEdit.Password)
         rt_edit.setPlaceholderText("refresh_token（输入已遮罩）")
+        add_password_toggle(rt_edit)
         ak_edit = W.QLineEdit()
         ak_edit.setEchoMode(W.QLineEdit.Password)
         ak_edit.setPlaceholderText("公开 Firebase api_key（输入已遮罩）")
+        add_password_toggle(ak_edit)
         lay.addWidget(rt_edit)
         lay.addWidget(ak_edit)
 
-        skip_verify = W.QCheckBox("跳过联网校验（仅做格式校验并离线保存）")
+        skip_verify = SwitchCheckBox("跳过联网校验（仅做格式校验并离线保存）")
         lay.addWidget(skip_verify)
         hint_lbl = label("", "alert", True)
         lay.addWidget(hint_lbl)
+        lay.addStretch()
 
         def save_auth() -> None:
             raw_json = json_box.text().strip()
@@ -2931,11 +3044,9 @@ class Window(W.QMainWindow):
             dlg.accept()
             self._apply_auth_saved()
 
-        btns = W.QHBoxLayout()
-        btns.addStretch()
-        btns.addWidget(button("取消", dlg.reject))
-        btns.addWidget(button("验证并保存", save_auth, "primary"))
-        lay.addLayout(btns)
+        footer.addStretch()
+        footer.addWidget(button("取消", dlg.reject))
+        footer.addWidget(button("验证并保存", save_auth, "primary"))
         dlg.exec()
 
     def doctor_dialog(self) -> None:
@@ -2963,11 +3074,12 @@ class Window(W.QMainWindow):
             "blocked": "不可录（存在必选失败项，请按提示修复）",
         }
         dlg = W.QDialog(self)
-        dlg.setWindowTitle("环境自检")
-        dlg.setMinimumWidth(560)
-        lay = W.QVBoxLayout(dlg)
-        lay.setSpacing(10)
-        lay.addWidget(
+        lay, footer = build_dialog_chrome(dlg, "环境自检", min_width=600, min_height=460)
+        summary_card = W.QFrame()
+        summary_card.setObjectName("card")
+        sc_lay = W.QVBoxLayout(summary_card)
+        sc_lay.setContentsMargins(14, 10, 14, 10)
+        sc_lay.addWidget(
             label(
                 f"综合结论：{summary_map.get(report['summary'], report['summary'])}\n"
                 f"工具根：{report['tools_root']} ({report['tools_source']})",
@@ -2975,27 +3087,61 @@ class Window(W.QMainWindow):
                 True,
             )
         )
-        lines = []
-        for c in report["checks"]:
-            row = f"[{c['status']}] {c['name']}: {c['detail']}"
-            if c["hint"]:
-                row += f"\n    建议：{c['hint']}"
-            lines.append(row)
-        box = W.QTextEdit()
-        box.setReadOnly(True)
-        box.setPlainText("\n".join(lines))
-        box.setMinimumHeight(260)
-        lay.addWidget(box, 1)
-        btns = W.QHBoxLayout()
-        btns.addWidget(button("打开账号接入…", lambda: (dlg.accept(), self.auth_setup())))
+        lay.addWidget(summary_card)
+
+        order = {"fail": 0, "error": 0, "warn": 1, "warning": 1, "skip": 2, "ok": 3}
+        sorted_checks = sorted(
+            report["checks"],
+            key=lambda c: order.get(str(c.get("status", "")).lower(), 2),
+        )
+        scroll = W.QScrollArea()
+        scroll.setFrameShape(W.QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        list_wrap = W.QWidget()
+        list_lay = W.QVBoxLayout(list_wrap)
+        list_lay.setContentsMargins(0, 0, 4, 0)
+        list_lay.setSpacing(8)
+        for c in sorted_checks:
+            st = str(c.get("status", "")).lower()
+            if st in ("fail", "error"):
+                ic_name, ic_color = "dismiss_circle_filled", "st-danger"
+            elif st in ("warn", "warning"):
+                ic_name, ic_color = "warning", "st-warning"
+            elif st == "ok":
+                ic_name, ic_color = "checkmark_circle_filled", "st-success"
+            else:
+                ic_name, ic_color = "info", "st-info"
+            row_card = W.QFrame()
+            row_card.setObjectName("card")
+            rl = W.QHBoxLayout(row_card)
+            rl.setContentsMargins(12, 10, 12, 10)
+            rl.setSpacing(10)
+            ic_lbl = W.QLabel()
+            ic_lbl.setFixedSize(18, 18)
+            ic_lbl.setPixmap(icons.pixmap(ic_name, 16, color=ic_color))
+            rl.addWidget(ic_lbl, 0, C.Qt.AlignTop)
+            col = W.QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(3)
+            col.addWidget(label(f"{c['name']}  [{c['status']}]", "subtitle", True))
+            if c.get("detail"):
+                col.addWidget(label(str(c["detail"]), "muted", True))
+            if c.get("hint"):
+                col.addWidget(label(f"建议：{c['hint']}", "teal", True))
+            rl.addLayout(col, 1)
+            list_lay.addWidget(row_card)
+        list_lay.addStretch()
+        scroll.setWidget(list_wrap)
+        lay.addWidget(scroll, 1)
+
+        footer.addWidget(button("打开账号接入…", lambda: (dlg.accept(), self.auth_setup())))
         reconcile_btn = button("账本对账与恢复", lambda: self.reconcile_ledger(dlg))
         if getattr(self.p, "recovery_needed", False):
             reconcile_btn.setEnabled(False)
             reconcile_btn.setToolTip("请先恢复损坏的预约计划文件后再执行账本对账")
-        btns.addWidget(reconcile_btn)
-        btns.addStretch()
-        btns.addWidget(button("关闭", dlg.accept, "primary"))
-        lay.addLayout(btns)
+        footer.addWidget(reconcile_btn)
+        footer.addStretch()
+        footer.addWidget(button("关闭", dlg.accept, "primary"))
         dlg.exec()
 
     def reload(self) -> None:

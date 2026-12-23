@@ -599,6 +599,10 @@ QCheckBox#filter_chip:checked {{
 QCheckBox#filter_chip::indicator {{
     width: 0px;
     height: 0px;
+    border: none;
+    background: transparent;
+    margin: 0px;
+    padding: 0px;
 }}
 
 /* Table & List */
