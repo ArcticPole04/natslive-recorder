@@ -148,6 +148,25 @@ class Runtime:
         self.source_ids: list[str] = []
         self._reconcile_recovered_tasks()
 
+    def _configured_max_concurrent(self) -> int | None:
+        mc = getattr(self.p, "max_concurrent", None)
+        if type(mc) is int and 1 <= mc <= 8:
+            return mc
+        cfg = self.cfg if isinstance(self.cfg, dict) else {}
+        sup = cfg.get("supervisor")
+        if isinstance(sup, dict) and "max_concurrent" in sup:
+            raw = sup["max_concurrent"]
+            value = raw if type(raw) is int else 2
+            return max(1, min(32, value))
+        meter_mc = getattr(self.meter, "max_concurrent", None)
+        if type(meter_mc) is int:
+            return max(1, min(32, meter_mc))
+        return None
+
+    def _effective_max_concurrent(self) -> int:
+        mc = self._configured_max_concurrent()
+        return 2 if mc is None else mc
+
     def _reconcile_recovered_tasks(self) -> None:
         if not any(t.pending_check_run for t in self.p.tasks.values()):
             return
@@ -352,6 +371,9 @@ class Runtime:
                     self.info = k
                     background(self.events, "info", k, details, k)
                     break
+        configured_mc = self._configured_max_concurrent()
+        if configured_mc is not None and hasattr(self.meter, "max_concurrent"):
+            self.meter.max_concurrent = configured_mc
         try:
             slots, self.health = self.meter.measure(len(self.running))
         except FileNotFoundError as exc:
@@ -363,12 +385,8 @@ class Runtime:
         except (OSError, psutil.Error, RuntimeError, NotImplementedError):
             slots = 0
             self.health = "无法读取资源或媒体目录，已暂停新增任务"
-        cfg_sup = (self.cfg or {}).get("supervisor")
-        if isinstance(cfg_sup, dict) and "max_concurrent" in cfg_sup:
-            try:
-                slots = min(slots, max(1, int(cfg_sup["max_concurrent"])))
-            except (TypeError, ValueError):
-                pass
+        if configured_mc is not None:
+            slots = min(slots, configured_mc)
         self._reconcile_recovered_tasks()
         for kind, k in p.tick(now, slots):
             if kind == "stop":
@@ -390,12 +408,16 @@ class Runtime:
 
             def _effective_cfg() -> dict:
                 base = dict(self.cfg) if isinstance(self.cfg, dict) else {}
+                raw_sup = base.get("supervisor")
+                sup = dict(raw_sup) if isinstance(raw_sup, dict) else {}
                 threads = getattr(self.p, "download_threads", None)
                 if type(threads) is int and 1 <= threads <= 10:
-                    sup = dict(base.get("supervisor") or {})
                     sup["streamlink_segment_threads"] = threads
                     sup["n_m3u8dl_thread_count"] = threads
-                    base["supervisor"] = sup
+                eff_mc = self._configured_max_concurrent()
+                if eff_mc is not None:
+                    sup["max_concurrent"] = eff_mc
+                base["supervisor"] = sup
                 return base
 
             effective_cfg = _effective_cfg()
@@ -449,5 +471,9 @@ class Runtime:
 def production(p: Planner) -> Runtime:
     cfg = cli.load_config(cli.ROOT / "recorder" / "config.toml")
     client = cli.make_source(cfg, cli.make_tokens(cfg))
-    max_c = int(cfg.get("supervisor", {}).get("max_concurrent", 2))
+    if type(p.max_concurrent) is int and 1 <= p.max_concurrent <= 8:
+        max_c = p.max_concurrent
+    else:
+        raw_mc = cfg.get("supervisor", {}).get("max_concurrent", 2)
+        max_c = max(1, min(32, raw_mc)) if type(raw_mc) is int else 2
     return Runtime(p, cfg, client, Power(), Meter(cli._media_root(cfg), max_concurrent=max_c))

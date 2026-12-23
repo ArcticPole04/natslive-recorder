@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import math
 import re
+import time
+import unicodedata
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from recorder import cli
@@ -25,9 +30,168 @@ EPISODE_STATE_QUERY = (
     "... on Episode { id liveStreamings { streamingUrl } } } }"
 )
 
+EPISODE_LOOKUP_QUERY = (
+    "query EpisodeLookup($episodeId: ID!) { node(id: $episodeId) { "
+    "... on Episode { id title startsAt startedAt endedAt "
+    "liveStreamings { streamingType streamingUrl } "
+    "archiveStreamings { streamingType streamingUrl } } } }"
+)
+
 # The schedule has no reliable live end time. This is only a fallback estimate
 # for display/replay timing; Planner reconnects from fresh ON_AIR facts.
 LIVE_ESTIMATE_SECONDS = 3600
+
+_EID_RE = re.compile(r"[1-9][0-9]{0,14}")
+_EPISODE_PATH_RE = re.compile(r"/episodes/([1-9][0-9]{0,14})/?")
+_OFFICIAL_HOSTS = ("natslive.jp", "www.natslive.jp")
+
+
+def _episode_gid(eid: str) -> str:
+    return base64.b64encode(f"Episode-{eid}".encode("ascii")).decode("ascii")
+
+
+def parse_episode_ref(raw: str) -> tuple[str, str]:
+    """Parse an episode number, official episode URL, or Base64 GID."""
+    if not isinstance(raw, str):
+        raise ValueError("场次引用无效")
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in raw):
+        raise ValueError("场次引用无效")
+    text = raw.strip()
+    if not text:
+        raise ValueError("场次引用无效")
+    if _EID_RE.fullmatch(text):
+        return text, _episode_gid(text)
+    if text.isdigit():
+        raise ValueError("场次号无效")
+    if "://" in text:
+        parts = urlsplit(text)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("场次链接无效")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("场次链接无效")
+        try:
+            port = parts.port
+        except ValueError as exc:
+            raise ValueError("场次链接无效") from exc
+        default_port = 443 if parts.scheme == "https" else 80
+        if port is not None and port != default_port:
+            raise ValueError("场次链接无效")
+        raw_host = parts.hostname or ""
+        if not raw_host.isascii() or raw_host.lower() not in _OFFICIAL_HOSTS:
+            raise ValueError("仅支持 natslive.jp 官方节目链接")
+        found = _EPISODE_PATH_RE.fullmatch(parts.path)
+        if not found:
+            raise ValueError("场次链接无效")
+        eid = found.group(1)
+        return eid, _episode_gid(eid)
+    try:
+        eid = str(cli.numeric_episode(text))
+    except ValueError as exc:
+        raise ValueError("场次引用无效") from exc
+    if not _EID_RE.fullmatch(eid):
+        raise ValueError("场次引用无效")
+    canonical_gid = _episode_gid(eid)
+    if text not in (canonical_gid, canonical_gid.rstrip("=")):
+        raise ValueError("场次引用无效")
+    return eid, canonical_gid
+
+
+def _normalized_cameras(items: object) -> list[str]:
+    cameras: list[str] = []
+    if not isinstance(items, list):
+        return cameras
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("streamingUrl") or item.get("streaming_url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        cam = str(item.get("streamingType") or item.get("streaming_type") or "unknown")
+        cam = cam.casefold().replace("_", "-")
+        if cam and cam not in cameras:
+            cameras.append(cam)
+    return cameras
+
+
+_MIN_VALID_EPOCH = 86_400
+_MAX_VALID_EPOCH = 4_102_444_800
+
+
+def _valid_epoch(value: object) -> bool:
+    if type(value) is not int or not (_MIN_VALID_EPOCH <= value <= _MAX_VALID_EPOCH):
+        return False
+    try:
+        datetime.fromtimestamp(value, UTC).astimezone()
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def _node_timestamp(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    ts: int | None = None
+    if isinstance(value, int):
+        ts = value
+    elif isinstance(value, float):
+        if math.isfinite(value):
+            ts = int(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            ts = stamp(value.strip())
+        except ValueError:
+            return None
+    if ts is None or not _valid_epoch(ts):
+        return None
+    return ts
+
+
+def lookup_episode(client: object, raw_ref: str) -> dict:
+    eid, gid = parse_episode_ref(raw_ref)
+    code, payload = client._graphql(EPISODE_LOOKUP_QUERY, {"episodeId": gid})
+    if code != 200 or not isinstance(payload, dict) or payload.get("errors"):
+        raise RuntimeError("未找到对应场次或返回归属不匹配")
+    data = payload.get("data")
+    node = data.get("node") if isinstance(data, dict) else None
+    node_id = node.get("id") if isinstance(node, dict) else None
+    if not isinstance(node_id, str) or node_id not in (gid, gid.rstrip("=")):
+        raise RuntimeError("未找到对应场次或返回归属不匹配")
+    live_cameras = _normalized_cameras(node.get("liveStreamings"))
+    archive_cameras = _normalized_cameras(node.get("archiveStreamings"))
+    now_ts = int(time.time())
+    ended = _node_timestamp(node.get("endedAt"))
+    is_ended = ended is not None and ended <= now_ts
+    has_live = bool(live_cameras) and not is_ended
+    has_archive = bool(archive_cameras)
+    started = _node_timestamp(node.get("startedAt"))
+    if started is None:
+        started = _node_timestamp(node.get("startsAt"))
+    if started is not None:
+        start = started
+        end = (
+            ended
+            if ended is not None
+            else (
+                start + LIVE_ESTIMATE_SECONDS
+                if _valid_epoch(start + LIVE_ESTIMATE_SECONDS)
+                else start
+            )
+        )
+    elif ended is not None:
+        end = ended
+        cand_start = end - LIVE_ESTIMATE_SECONDS
+        start = cand_start if _valid_epoch(cand_start) else end
+    else:
+        start = now_ts
+        end = start + LIVE_ESTIMATE_SECONDS
+    title = str(node.get("title") or "标题待公布")[:250]
+    return {
+        "episode": Episode(eid, title, "", "", "", start, end, gid, live=has_live),
+        "has_live": has_live,
+        "has_archive": has_archive,
+        "live_cameras": live_cameras,
+        "archive_cameras": archive_cameras,
+    }
 
 
 def stamp(value: str) -> int:

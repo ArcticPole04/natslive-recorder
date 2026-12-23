@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import queue
 import re
+import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
@@ -23,7 +25,7 @@ from recorder.credential import (
     setup_auth_state,
 )
 from recorder.doctor import run_doctor
-from recorder.ledger import read_ledger
+from recorder.ledger import Ledger, read_ledger
 from recorder.storage import inspect_storage, reclaim_runs
 from recorder.util import StorageError
 
@@ -46,6 +48,7 @@ from .live_watch import (
     stream_slug,
 )
 from .runtime import _AUTH_ERROR_MESSAGES, production
+from .source import lookup_episode
 from .windows import set_startup, startup
 
 STYLE = """
@@ -144,6 +147,9 @@ class Window(W.QMainWindow):
         self._ledger_signature = None
         self._ledger_stat_key = None
         self._ledger_last_read = 0.0
+        self._reconciling = False
+        self._reconcile_timer: C.QTimer | None = None
+        self._closed = False
         self.notice_ids = {n["id"] for n in p.notices}
         self.quitting = False
         self.tray = None
@@ -208,6 +214,11 @@ class Window(W.QMainWindow):
         self.refresh = button("刷新节目表", self.reload)
         self.refresh.setEnabled(not offline)
         tools.addWidget(self.refresh)
+        self.add_ep_btn = button("按场次号添加…", self.add_episode_dialog)
+        self.add_ep_btn.setEnabled(not offline)
+        if offline:
+            self.add_ep_btn.setToolTip("离线预览模式不查询真实场次，请正式启动后使用")
+        tools.addWidget(self.add_ep_btn)
         splitter = W.QSplitter()
         outer.addWidget(splitter, 1)
         splitter.setChildrenCollapsible(False)
@@ -440,6 +451,327 @@ class Window(W.QMainWindow):
         self._ledger_snapshot = snapshot
         self._ledger_signature = signature
         return changed
+
+    def reconcile_ledger(self, parent=None, on_done=None) -> None:
+        if self.offline and self.runtime is None:
+            return
+        if self._reconciling:
+            return
+        media_root = self._ledger_root()
+        if media_root is None and not self.offline:
+            try:
+                cfg = self._load_p1_config()
+                if isinstance(cfg, dict):
+                    media_root = cli._media_root(cfg)
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+                media_root = None
+        if media_root is None:
+            W.QMessageBox.warning(
+                parent or self,
+                "账本对账不可用",
+                "无法确定媒体根目录，请先检查配置或正式启动后再执行账本对账。",
+            )
+            return
+        media_root = Path(media_root).resolve()
+        owner = parent or self
+        owner_alive = [True]
+        if parent is not None:
+            if hasattr(parent, "finished"):
+                parent.finished.connect(lambda *_a: owner_alive.__setitem__(0, False))
+            if hasattr(parent, "destroyed"):
+                parent.destroyed.connect(lambda *_a: owner_alive.__setitem__(0, False))
+        result_queue: queue.Queue = queue.Queue()
+        self._reconciling = True
+        self.status.setText("正在执行账本对账与恢复…")
+        try:
+            W.QApplication.setOverrideCursor(C.Qt.WaitCursor)
+        except Exception:
+            pass
+
+        def work() -> None:
+            try:
+                result = Ledger(media_root).reconcile(full=True)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+                result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+            except Exception as exc:
+                result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+            else:
+                result_queue.put(("ok", result))
+
+        try:
+            threading.Thread(target=work, name="desktop-reconcile", daemon=True).start()
+        except Exception as exc:
+            try:
+                W.QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+            self._reconciling = False
+            self.status.setText("无法启动账本对账线程。")
+            msg_parent = owner if (parent is None or owner_alive[0]) else self
+            if not self._closed:
+                W.QMessageBox.warning(
+                    msg_parent,
+                    "账本对账失败",
+                    f"无法启动后台对账线程：{type(exc).__name__}: {exc}",
+                )
+            return
+        timer = C.QTimer(self)
+        timer.setInterval(50)
+        self._reconcile_timer = timer
+
+        def finish() -> None:
+            timer.stop()
+            timer.deleteLater()
+            if self._reconcile_timer is timer:
+                self._reconcile_timer = None
+            if self._reconciling:
+                try:
+                    W.QApplication.restoreOverrideCursor()
+                except Exception:
+                    pass
+                self._reconciling = False
+
+        def poll() -> None:
+            try:
+                kind, payload = result_queue.get_nowait()
+            except queue.Empty:
+                return
+            finish()
+            if self._closed:
+                return
+            msg_parent = owner if (parent is None or owner_alive[0]) else self
+            if kind == "error" or not isinstance(payload, dict):
+                self.status.setText("账本对账失败。")
+                W.QMessageBox.warning(
+                    msg_parent,
+                    "账本对账失败",
+                    f"执行账本对账时出错，部分检查可能未完成，已核验成片文件未被删除。\n{payload}",
+                )
+                return
+            try:
+                if any(t.pending_check_run for t in self.p.tasks.values()):
+                    self.p.reconcile_recovered(media_root)
+                self._refresh_ledger(force=True)
+                self.render()
+                if on_done is not None and (parent is None or owner_alive[0]):
+                    on_done()
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                self.status.setText("账本对账已完成，但界面刷新出错。")
+                W.QMessageBox.warning(
+                    msg_parent,
+                    "账本对账后刷新失败",
+                    f"对账已完成，但刷新界面或任务状态时出错：{type(exc).__name__}: {exc}",
+                )
+                return
+            states = payload.get("states") if isinstance(payload.get("states"), dict) else {}
+            busy = payload.get("busy") if isinstance(payload.get("busy"), list) else []
+            faults = payload.get("faults") if isinstance(payload.get("faults"), list) else []
+            state_text = "、".join(f"{k}={v}" for k, v in states.items()) or "无"
+            lines = [
+                f"媒体目录：{media_root}",
+                f"各状态计数：{state_text}",
+                f"活跃忙任务数：{len(busy)}",
+                f"异常故障数：{len(faults)}",
+            ]
+            for fault in faults[:8]:
+                if isinstance(fault, dict):
+                    lines.append(f"· 故障：{fault.get('target', '')}（{fault.get('error', '')}）")
+            self.status.setText("账本对账与恢复完成。")
+            W.QMessageBox.information(msg_parent, "账本对账完成", "\n".join(lines))
+
+        timer.timeout.connect(poll)
+        timer.start()
+
+    def add_episode_dialog(self, parent=None) -> None:
+        if self.offline and self.runtime is None:
+            return
+        client = getattr(self.runtime, "client", None) if self.runtime is not None else None
+        dlg = W.QDialog(parent or self)
+        dlg.setWindowTitle("按场次号添加")
+        dlg.setMinimumWidth(520)
+        lay = W.QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lay.addWidget(
+            label(
+                "输入纯数字场次号、官方节目链接（https://natslive.jp/episodes/…）或 Base64 GID。",
+                "muted",
+                True,
+            )
+        )
+        ref_row = W.QHBoxLayout()
+        ref_edit = W.QLineEdit()
+        ref_edit.setPlaceholderText("例如 18304 或 https://natslive.jp/episodes/18304")
+        ref_row.addWidget(ref_edit, 1)
+        query_btn = button("查询场次", lambda: start_lookup(False))
+        ref_row.addWidget(query_btn)
+        lay.addLayout(ref_row)
+        info_lbl = label("尚未查询场次", "muted", True)
+        lay.addWidget(info_lbl)
+        cam_row = W.QHBoxLayout()
+        cam_row.addWidget(label("机位", "teal"))
+        cam_box = W.QComboBox()
+        cam_box.addItems(["仅主机位", "主 + 副双机位并发", "仅副机位"])
+        cam_row.addWidget(cam_box, 1)
+        lay.addLayout(cam_row)
+        mode_row = W.QHBoxLayout()
+        mode_row.addWidget(label("模式", "teal"))
+        mode_box = W.QComboBox()
+        mode_box.addItems([
+            "自动判断（未播/在播预约直播，已结束补回放）",
+            "直接补录回放",
+            "预约直播",
+        ])
+        mode_row.addWidget(mode_box, 1)
+        lay.addLayout(mode_row)
+        add_btn = W.QPushButton("添加到队列")
+        add_btn.setObjectName("primary")
+        add_btn.setCursor(C.Qt.PointingHandCursor)
+        state = {"ref": None, "result": None, "pending_add": False, "busy": False, "closed": False}
+        lookup_queue: queue.Queue = queue.Queue()
+        timer = C.QTimer(dlg)
+        timer.setInterval(50)
+        dlg.finished.connect(lambda *_a: (state.__setitem__("closed", True), timer.stop()))
+        cam_values = ("main", "both", "secondary")
+        mode_values = ("auto", "vod", "live")
+
+        def apply_result(result: dict) -> None:
+            ep = result["episode"]
+            live_cams = "、".join(result.get("live_cameras") or ()) or "无"
+            archive_cams = "、".join(result.get("archive_cameras") or ()) or "无"
+            live_txt = f"可直播录制（机位：{live_cams}）" if result.get("has_live") else "当前不在播"
+            archive_txt = (
+                f"可补录回放（机位：{archive_cams}）" if result.get("has_archive") else "暂无可用回放"
+            )
+            info_lbl.setText(
+                f"场次 {ep.eid}：{ep.title}\n直播：{live_txt}    回放：{archive_txt}"
+            )
+            state["result"] = result
+
+        def perform_add(result: dict) -> None:
+            ep = result["episode"]
+            try:
+                touched = self.p.add_manual_episode(
+                    ep,
+                    mode=mode_values[mode_box.currentIndex()],
+                    cameras=cam_values[cam_box.currentIndex()],
+                )
+            except (OSError, ValueError) as exc:
+                W.QMessageBox.warning(
+                    dlg,
+                    "添加失败",
+                    f"无法添加场次到队列：{exc}",
+                )
+                return
+            if self.runtime is not None:
+                self.runtime.next_fetch = 0
+                sids = getattr(self.runtime, "source_ids", None)
+                if isinstance(sids, list) and ep.eid not in sids:
+                    sids.append(ep.eid)
+                ninfo = getattr(self.runtime, "next_info", None)
+                if isinstance(ninfo, dict):
+                    ninfo.pop(ep.eid, None)
+            dlg.accept()
+            ep_tasks = self.p.episode_tasks(ep.eid)
+            target_tab = 1 if any(t.phase in PENDING for _, t in ep_tasks) else 2
+            self.switch(target_tab)
+            for idx, (k, _values, _note) in enumerate(self.rows):
+                if k == ep.eid:
+                    self.table.setCurrentCell(idx, 1)
+                    self.select(idx)
+                    break
+            if touched:
+                self.status.setText(f"已添加场次 {ep.eid} 到队列。")
+            else:
+                self.status.setText(
+                    f"场次 {ep.eid} 所选机位已在录制中、已完成或待核对，未重复添加。"
+                )
+
+        def set_busy(busy: bool) -> None:
+            state["busy"] = busy
+            query_btn.setEnabled(not busy)
+            add_btn.setEnabled(not busy)
+            ref_edit.setEnabled(not busy)
+            if busy:
+                timer.start()
+            elif timer.isActive():
+                timer.stop()
+
+        def start_lookup(pending_add: bool) -> None:
+            if state["busy"] or state["closed"]:
+                return
+            raw = ref_edit.text()
+            if client is None:
+                W.QMessageBox.warning(dlg, "无法查询", "当前未连接节目源，无法查询场次。")
+                return
+            state["pending_add"] = pending_add
+            if not pending_add:
+                state["ref"] = None
+                state["result"] = None
+            info_lbl.setText("正在查询场次…")
+            set_busy(True)
+
+            def work() -> None:
+                try:
+                    res = lookup_episode(client, raw)
+                except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError) as exc:
+                    lookup_queue.put(("error", f"{exc}"))
+                except Exception as exc:
+                    lookup_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+                else:
+                    lookup_queue.put(("ok", (raw, res)))
+
+            try:
+                threading.Thread(target=work, name="desktop-episode-lookup", daemon=True).start()
+            except Exception as exc:
+                set_busy(False)
+                state["pending_add"] = False
+                info_lbl.setText("查询失败")
+                W.QMessageBox.warning(
+                    dlg,
+                    "查询失败",
+                    f"无法启动后台查询线程：{type(exc).__name__}: {exc}",
+                )
+                return
+
+        def poll_lookup() -> None:
+            if state["closed"]:
+                timer.stop()
+                return
+            try:
+                kind, payload = lookup_queue.get_nowait()
+            except queue.Empty:
+                return
+            set_busy(False)
+            pending_add = state["pending_add"]
+            state["pending_add"] = False
+            if kind != "ok":
+                info_lbl.setText("查询失败")
+                W.QMessageBox.warning(dlg, "查询失败", f"无法查询该场次：{payload}")
+                return
+            raw, result = payload
+            state["ref"] = raw
+            apply_result(result)
+            if pending_add:
+                perform_add(result)
+
+        timer.timeout.connect(poll_lookup)
+
+        def on_add() -> None:
+            if state["busy"]:
+                return
+            raw = ref_edit.text()
+            if state["result"] is not None and state["ref"] == raw:
+                perform_add(state["result"])
+            else:
+                start_lookup(True)
+
+        add_btn.clicked.connect(on_add)
+        btns = W.QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(button("关闭", dlg.reject))
+        btns.addWidget(add_btn)
+        lay.addLayout(btns)
+        dlg.exec()
 
     def _task_run_ids(self, t) -> list[str]:
         ids: list[str] = []
@@ -1470,30 +1802,61 @@ class Window(W.QMainWindow):
                 True,
             )
         )
+        cfg_sup = None
+        if not self.offline and (
+            self.p.download_threads is None or self.p.max_concurrent is None
+        ):
+            try:
+                cfg = self._load_p1_config()
+                sup = cfg.get("supervisor") if isinstance(cfg, dict) else None
+                if isinstance(sup, dict):
+                    cfg_sup = sup
+            except Exception:
+                cfg_sup = None
         threads_row = W.QHBoxLayout()
         threads_row.addWidget(label("单任务分片并发下载线程数", "teal"))
         threads_row.addStretch()
         threads_spin = W.QSpinBox()
+        threads_spin.setObjectName("download_threads_spin")
         threads_spin.setRange(1, 10)
         threads_spin.setSuffix(" 线程")
         default_threads = 1
         if self.p.download_threads is not None:
             default_threads = self.p.download_threads
-        elif not self.offline:
-            try:
-                cfg = self._load_p1_config()
-                sup = cfg.get("supervisor") if isinstance(cfg, dict) else None
-                raw = sup.get("streamlink_segment_threads", 1) if isinstance(sup, dict) else 1
-                if type(raw) is int and 1 <= raw <= 10:
-                    default_threads = raw
-            except Exception:
-                default_threads = 1
+        elif cfg_sup is not None:
+            raw = cfg_sup.get("streamlink_segment_threads", 1)
+            if type(raw) is int and 1 <= raw <= 10:
+                default_threads = raw
         threads_spin.setValue(max(1, min(10, default_threads)))
         threads_row.addWidget(threads_spin)
         lay.addLayout(threads_row)
         lay.addWidget(
             label(
                 "保存在本地桌面设置（plan.json），同时应用于直播分片与回放下载（1–10，默认 1，对新开始的录制生效；过高可能触发平台限流或 HTTP 403）。",
+                "muted",
+                True,
+            )
+        )
+        conc_row = W.QHBoxLayout()
+        conc_row.addWidget(label("最大同时录制路数", "teal"))
+        conc_row.addStretch()
+        conc_spin = W.QSpinBox()
+        conc_spin.setObjectName("max_concurrent_spin")
+        conc_spin.setRange(1, 8)
+        conc_spin.setSuffix(" 路")
+        default_conc = 2
+        if self.p.max_concurrent is not None:
+            default_conc = self.p.max_concurrent
+        elif cfg_sup is not None:
+            raw = cfg_sup.get("max_concurrent", 2)
+            if type(raw) is int and 1 <= raw <= 8:
+                default_conc = raw
+        conc_spin.setValue(max(1, min(8, default_conc)))
+        conc_row.addWidget(conc_spin)
+        lay.addLayout(conc_row)
+        lay.addWidget(
+            label(
+                "保存在本地桌面设置（plan.json），默认 2 路；同场双机位占 2 路，总连接数 ≈ 同时录制路数 × 单任务分片线程数，过高可能触发限流或 HTTP 403。",
                 "muted",
                 True,
             )
@@ -1530,6 +1893,7 @@ class Window(W.QMainWindow):
                     stay.isChecked(),
                     [names.item(i).text() for i in range(names.count())],
                     download_threads=threads_spin.value(),
+                    max_concurrent=conc_spin.value(),
                 )
             except (OSError, ValueError):
                 W.QMessageBox.warning(
@@ -1552,39 +1916,76 @@ class Window(W.QMainWindow):
                 "当前为离线预览模式，不访问或清理真实媒体目录；请正式启动后再使用此功能。",
             )
             return
-        cfg = self._load_p1_config()
-        media_root = cli._media_root(cfg)
-        info = inspect_storage(media_root)
+        try:
+            cfg = self._load_p1_config()
+            media_root = cli._media_root(cfg)
+            info = inspect_storage(media_root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            W.QMessageBox.warning(
+                parent or self,
+                "无法打开存储与清理",
+                f"无法读取配置或媒体目录（{type(exc).__name__}），请先检查 recorder/config.toml。",
+            )
+            return
         dlg = W.QDialog(parent or self)
         dlg.setWindowTitle("存储占用与安全回收")
         dlg.setMinimumWidth(560)
+        dlg_alive = [True]
+        dlg.finished.connect(lambda *_a: dlg_alive.__setitem__(0, False))
+        dlg.destroyed.connect(lambda *_a: dlg_alive.__setitem__(0, False))
         lay = W.QVBoxLayout(dlg)
         lay.setSpacing(10)
         mb = cli._fmt_bytes
-        free_txt = (
-            f"{info['free_bytes'] / (1024**3):.1f} GB"
-            if info.get("free_bytes") is not None
-            else "未知"
-        )
-        lay.addWidget(
-            label(
-                f"媒体目录：{info['media_root']}（账本：{info['ledger_status']}）\n"
-                f"已核验成片：{mb(info['verified_bytes'])}   ·   活跃任务：{mb(info['active_bytes'])}   ·   "
-                f"可安全回收：{mb(info['reclaimable_bytes'])}   ·   剩余空间：{free_txt}",
-                "teal" if info["ledger_status"] != "unreadable" else "alert",
-                True,
-            )
-        )
-        lay.addWidget(label(info["retention_note"], "muted", True))
+        summary_lbl = label("", "teal", True)
+        retention_lbl = label(info["retention_note"], "muted", True)
+        lay.addWidget(summary_lbl)
+        lay.addWidget(retention_lbl)
         lst = W.QListWidget()
         lst.setSelectionMode(W.QAbstractItemView.MultiSelection)
-        for c in info["candidates"]:
-            item = W.QListWidgetItem(
-                f"{c['run_id'][:12]} [{c['state']}] {mb(c['bytes'])} · {c['reason']}"
-            )
-            item.setData(C.Qt.UserRole, c["run_id"])
-            lst.addItem(item)
         lay.addWidget(lst, 1)
+        reclaim_btn = W.QPushButton("回收所选原片/临时素材")
+        reclaim_btn.setCursor(C.Qt.PointingHandCursor)
+
+        def render_storage() -> None:
+            if not dlg_alive[0]:
+                return
+            free_txt = (
+                f"{info['free_bytes'] / (1024**3):.1f} GB"
+                if info.get("free_bytes") is not None
+                else "未知"
+            )
+            summary_lbl.setObjectName("teal" if info["ledger_status"] != "unreadable" else "alert")
+            summary_lbl.style().unpolish(summary_lbl)
+            summary_lbl.style().polish(summary_lbl)
+            summary_lbl.setText(
+                f"媒体目录：{info['media_root']}（账本：{info['ledger_status']}）\n"
+                f"已核验成片：{mb(info['verified_bytes'])}   ·   活跃任务：{mb(info['active_bytes'])}   ·   "
+                f"可安全回收：{mb(info['reclaimable_bytes'])}   ·   剩余空间：{free_txt}"
+            )
+            retention_lbl.setText(info["retention_note"])
+            lst.clear()
+            for c in info["candidates"]:
+                item = W.QListWidgetItem(
+                    f"{c['run_id'][:12]} [{c['state']}] {mb(c['bytes'])} · {c['reason']}"
+                )
+                item.setData(C.Qt.UserRole, c["run_id"])
+                lst.addItem(item)
+            reclaim_btn.setEnabled(bool(info["candidates"]))
+
+        def refresh_storage() -> None:
+            if not dlg_alive[0]:
+                return
+            latest = inspect_storage(media_root)
+            info.clear()
+            info.update(latest)
+            render_storage()
+
+        def open_media_root() -> None:
+            if self.offline and self.runtime is None:
+                return
+            G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(media_root)))
+
+        render_storage()
 
         def do_reclaim() -> None:
             rids = [item.data(C.Qt.UserRole) for item in lst.selectedItems()]
@@ -1637,10 +2038,12 @@ class Window(W.QMainWindow):
                     f"未能回收所选项目（{res.get('error') or '已跳过'}），所选原片目录均未被移走。",
                 )
 
+        reclaim_btn.clicked.connect(do_reclaim)
         btns = W.QHBoxLayout()
-        reclaim_btn = button("回收所选原片/临时素材", do_reclaim)
-        reclaim_btn.setEnabled(bool(info["candidates"]))
         btns.addWidget(reclaim_btn)
+        btns.addWidget(button("账本对账与恢复", lambda: self.reconcile_ledger(dlg, on_done=refresh_storage)))
+        btns.addWidget(button("刷新列表", refresh_storage))
+        btns.addWidget(button("打开媒体根目录", open_media_root))
         btns.addStretch()
         btns.addWidget(button("关闭", dlg.accept, "primary"))
         lay.addLayout(btns)
@@ -1838,8 +2241,16 @@ class Window(W.QMainWindow):
                 "当前为离线预览模式，不探测真实运行环境或写入探测文件；请正式启动后再使用此功能。",
             )
             return
-        cfg = self._load_p1_config()
-        report = run_doctor(cfg, deep=True, check_desktop=True)
+        try:
+            cfg = self._load_p1_config()
+            report = run_doctor(cfg, deep=True, check_desktop=True)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            W.QMessageBox.warning(
+                self,
+                "环境自检失败",
+                f"无法读取配置或运行自检（{type(exc).__name__}），请检查 recorder/config.toml。",
+            )
+            return
         summary_map = {
             "ready": "可录（全部必选与可选检查通过）",
             "limited": "受限（必选检查通过，但存在非阻断警告）",
@@ -1871,6 +2282,7 @@ class Window(W.QMainWindow):
         lay.addWidget(box, 1)
         btns = W.QHBoxLayout()
         btns.addWidget(button("打开账号接入…", lambda: (dlg.accept(), self.auth_setup())))
+        btns.addWidget(button("账本对账与恢复", lambda: self.reconcile_ledger(dlg)))
         btns.addStretch()
         btns.addWidget(button("关闭", dlg.accept, "primary"))
         lay.addLayout(btns)
@@ -2007,6 +2419,16 @@ class Window(W.QMainWindow):
 
     def closeEvent(self, event: G.QCloseEvent) -> None:
         if self.offline or self.quitting:
+            self._closed = True
+            if self._reconcile_timer is not None:
+                self._reconcile_timer.stop()
+                self._reconcile_timer = None
+            if self._reconciling:
+                try:
+                    W.QApplication.restoreOverrideCursor()
+                except Exception:
+                    pass
+                self._reconciling = False
             self._stop_watch_server()
             event.accept()
             return

@@ -11,6 +11,7 @@ import re
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,6 +22,18 @@ _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 SECONDARY_CAMERA = "secondary"
+_MIN_VALID_EPOCH = 86_400
+_MAX_VALID_EPOCH = 4_102_444_800
+
+
+def _valid_epoch(value: object) -> bool:
+    if type(value) is not int or not (_MIN_VALID_EPOCH <= value <= _MAX_VALID_EPOCH):
+        return False
+    try:
+        datetime.fromtimestamp(value, UTC).astimezone()
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
 
 
 def normalize_camera(camera: str | None) -> str:
@@ -207,6 +220,7 @@ class Planner:
         self.stay = False
         self.tip = False
         self.download_threads: int | None = None
+        self.max_concurrent: int | None = None
         self.fresh = 0
         self.air: set[str] = set()
         self.upcoming: set[str] = set()
@@ -272,6 +286,11 @@ class Planner:
                     if type(raw_threads) is not int or not (1 <= raw_threads <= 10):
                         raise ValueError("download_threads must be int in 1..10 or null")
                 download_threads = raw_threads
+                raw_mc = data.get("max_concurrent")
+                if raw_mc is not None:
+                    if type(raw_mc) is not int or not (1 <= raw_mc <= 8):
+                        raise ValueError("max_concurrent must be int in 1..8 or null")
+                max_concurrent = raw_mc
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 self.recovery_needed = True
                 self.plan_error = f"{type(exc).__name__}: {exc}"[:200]
@@ -284,6 +303,7 @@ class Planner:
             self.stay = stay
             self.tip = tip
             self.download_threads = download_threads
+            self.max_concurrent = max_concurrent
         changed = False
         for t in self.tasks.values():
             if t.phase in ACTIVE:
@@ -344,6 +364,7 @@ class Planner:
                 "stay": self.stay,
                 "tip": self.tip,
                 "download_threads": self.download_threads,
+                "max_concurrent": self.max_concurrent,
             },
             default=asdict,
             ensure_ascii=False,
@@ -382,6 +403,7 @@ class Planner:
             "stay": self.stay,
             "tip": self.tip,
             "download_threads": self.download_threads,
+            "max_concurrent": self.max_concurrent,
             "fresh": self.fresh,
             "air": set(self.air),
             "upcoming": set(self.upcoming),
@@ -410,6 +432,7 @@ class Planner:
         self.stay = state["stay"]
         self.tip = state["tip"]
         self.download_threads = state["download_threads"]
+        self.max_concurrent = state["max_concurrent"]
         self.fresh = state["fresh"]
         self.air.clear()
         self.air.update(state["air"])
@@ -451,13 +474,27 @@ class Planner:
         follows: list[str],
         *,
         download_threads: int | None = None,
+        max_concurrent: int | None = None,
     ) -> None:
+        if type(stay) is not bool:
+            raise ValueError("stay 必须是布尔值")
+        if not isinstance(follows, (list, tuple)) or not all(
+            isinstance(x, str) for x in follows
+        ):
+            raise ValueError("follows 必须是字符串列表")
+        follows_copy = list(follows)
         if download_threads is not None:
             if type(download_threads) is not int or not (1 <= download_threads <= 10):
                 raise ValueError("并发下载线程数必须在 1 到 10 之间")
+        if max_concurrent is not None:
+            if type(max_concurrent) is not int or not (1 <= max_concurrent <= 8):
+                raise ValueError("最大同时录制路数必须在 1 到 8 之间")
+        if download_threads is not None:
             self.download_threads = download_threads
+        if max_concurrent is not None:
+            self.max_concurrent = max_concurrent
         self.stay = stay
-        self.follows = list(follows)
+        self.follows = follows_copy
         self.save()
 
     def episode_tasks(self, eid: str) -> list[tuple[str, Task]]:
@@ -919,6 +956,174 @@ class Planner:
                     t.detail = "已取消，不再自动补录"
                     t.version += 1
         self.save()
+
+    @_atomic
+    def add_manual_episode(
+        self,
+        ep: Episode,
+        *,
+        mode: str = "auto",
+        important: bool = False,
+        replay: str = "yes",
+        cameras: str = "main",
+        now: int | None = None,
+    ) -> list[str]:
+        if (
+            not isinstance(ep, Episode)
+            or not isinstance(ep.eid, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,14}", ep.eid)
+            or not isinstance(ep.title, str)
+            or not isinstance(ep.series, str)
+            or not isinstance(ep.cast, str)
+            or not isinstance(ep.description, str)
+            or not isinstance(ep.gid, str)
+            or not _valid_epoch(ep.start)
+            or not _valid_epoch(ep.end)
+            or type(ep.live) is not bool
+        ):
+            raise ValueError("场次信息无效")
+        if mode not in ("auto", "live", "vod"):
+            raise ValueError("录制模式无效")
+        if type(important) is not bool:
+            raise ValueError("重要标记必须是布尔值")
+        if replay not in ("yes", "no", "unknown"):
+            raise ValueError("回放标记无效")
+        if cameras == "main":
+            target_cameras = ["main"]
+        elif cameras == "both":
+            target_cameras = ["main", SECONDARY_CAMERA]
+        elif cameras == "secondary":
+            target_cameras = [SECONDARY_CAMERA]
+        else:
+            raise ValueError("机位选择无效")
+        if now is None:
+            now_ts = int(time.time())
+        elif type(now) is int:
+            now_ts = now
+        else:
+            raise ValueError("当前时间无效")
+
+        eid = ep.eid
+        eligible_cameras: list[str] = []
+        for cam in target_cameras:
+            tk = task_key(eid, cam)
+            existing = self.tasks.get(tk)
+            if existing is not None and (
+                existing.phase in ("live", "vod", "done") or existing.pending_check_run
+            ):
+                continue
+            eligible_cameras.append(cam)
+        if not eligible_cameras:
+            return []
+
+        has_active_live = any(t.phase == "live" for _, t in self.episode_tasks(eid))
+        old = self.episodes.get(eid)
+        if old is not None:
+            ep = replace(
+                ep,
+                series=ep.series or old.series,
+                cast=ep.cast or old.cast,
+                description=ep.description or old.description,
+                gid=ep.gid or old.gid,
+                live=old.live if has_active_live else ep.live,
+            )
+        self.episodes[eid] = ep
+        self._notice(ep)
+
+        if mode == "auto":
+            effective_mode = (
+                "live" if (ep.live or (ep.start > now_ts and ep.end > now_ts)) else "vod"
+            )
+        else:
+            effective_mode = mode
+        touched: list[str] = []
+        if effective_mode == "live":
+            if not has_active_live:
+                if ep.live:
+                    self.upcoming.discard(eid)
+                    self.air.add(eid)
+                else:
+                    self.air.discard(eid)
+                    self.upcoming.add(eid)
+            for cam in eligible_cameras:
+                tk = task_key(eid, cam)
+                existing = self.tasks.get(tk)
+                if existing is None:
+                    self.tasks[tk] = Task(
+                        important=important,
+                        replay=replay,
+                        phase="wait",
+                        camera=cam,
+                        version=1,
+                    )
+                    touched.append(tk)
+                    continue
+                if existing.phase == "wait":
+                    existing.important = important
+                    existing.replay = replay
+                    existing.camera = cam
+                    existing.version += 1
+                    touched.append(tk)
+                    continue
+                self.recovering.discard(tk)
+                existing.phase = "wait"
+                existing.important = important
+                existing.replay = replay
+                existing.camera = cam
+                existing.detail = ""
+                existing.after = 0
+                existing.retries = 0
+                existing.camera_retries = 0
+                existing.manual_replay = False
+                existing.broken = False
+                existing.stopping = ""
+                existing.active_run = ""
+                existing.pending_check_run = ""
+                existing.pending_check_mode = ""
+                if cam == SECONDARY_CAMERA:
+                    existing.resolved_camera = ""
+                existing.version += 1
+                touched.append(tk)
+        else:
+            if not ep.live and not has_active_live:
+                self.air.discard(eid)
+                self.upcoming.discard(eid)
+            for cam in eligible_cameras:
+                tk = task_key(eid, cam)
+                existing = self.tasks.get(tk)
+                if existing is None:
+                    self.tasks[tk] = Task(
+                        important=important,
+                        replay="yes",
+                        phase="backup",
+                        detail="已手动添加历史回放补录",
+                        manual_replay=True,
+                        camera=cam,
+                        version=1,
+                    )
+                    touched.append(tk)
+                    continue
+                self.recovering.discard(tk)
+                existing.phase = "backup"
+                existing.after = 0
+                existing.retries = 0
+                existing.camera_retries = 0
+                existing.manual_replay = True
+                existing.replay = "yes"
+                existing.important = important
+                existing.camera = cam
+                existing.detail = "已手动添加历史回放补录"
+                existing.broken = False
+                existing.stopping = ""
+                existing.active_run = ""
+                existing.pending_check_run = ""
+                existing.pending_check_mode = ""
+                if cam == SECONDARY_CAMERA:
+                    existing.resolved_camera = ""
+                existing.version += 1
+                touched.append(tk)
+        self.save()
+        return touched
 
     @_atomic
     def cancel(
