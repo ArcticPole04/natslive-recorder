@@ -16,8 +16,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
-from .naming import _FileLock
 from .util import (
+    FileLock,
     StorageError,
     build_logger,
     inspect_path_acl_broad_access,
@@ -230,7 +230,7 @@ class TokenManager:
                     restrict_path_acl(lock.parent, is_dir=True)
                 except OSError as exc:
                     self.log.warning("auth_state dir acl hardening failed kind=%s", type(exc).__name__)
-            with _FileLock(lock, timeout=30):
+            with FileLock(lock, timeout=30):
                 if lock.exists():
                     try:
                         restrict_path_acl(lock, is_dir=False)
@@ -523,7 +523,7 @@ def setup_auth_state(
     clock: Callable[[], float] = time.time,
     lock_timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Validate, optionally verify once via securetoken, and atomically save auth_state.json under _FileLock."""
+    """Validate, optionally verify once via securetoken, and atomically save auth_state.json under FileLock."""
     rt, ak = validate_auth_pair(refresh_token, api_key)
     p = Path(save_path)
     if not verify:
@@ -571,7 +571,7 @@ def setup_auth_state(
         p.parent.mkdir(parents=True, exist_ok=True)
         if is_dedicated_private_dir(p.parent, created_now=not parent_existed):
             restrict_path_acl(p.parent, is_dir=True)
-        with _FileLock(lock_path, timeout=lock_timeout):
+        with FileLock(lock_path, timeout=lock_timeout):
             if lock_path.exists():
                 restrict_path_acl(lock_path, is_dir=False)
             # Authoritative locked re-check prevents offline overwrite race (R4).

@@ -10,8 +10,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .naming import _FileLock, ensure_within
-from .util import sha256_file, utc_stamp, write_json_atomic
+from .naming import ensure_within
+from .util import FileLock, clean_transient, sha256_file, utc_stamp, write_json_atomic
 
 
 class Busy(RuntimeError):
@@ -117,7 +117,7 @@ class Ledger:
         return work, final
 
     def _lock(self, key):
-        return _FileLock(self.base / (key + ".lock"), timeout=0)
+        return FileLock(self.base / (key + ".lock"), timeout=0)
 
     @contextmanager
     def lease(self, request, limit, *, automatic=False):
@@ -359,7 +359,6 @@ class Ledger:
                     self._interrupt(db, rid)
                 state = "INTERRUPTED"
             if state == "INTERRUPTED":
-                from .backend import clean_transient
                 with self.connection() as db:
                     ordinals = [r[0] for r in db.execute("SELECT ordinal FROM attempts WHERE run_id=?", (rid,))]
                 for ordinal in ordinals:

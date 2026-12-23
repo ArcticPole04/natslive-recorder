@@ -6,84 +6,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import threading
-import time
 import unicodedata
 from pathlib import Path
 
-from .util import utc_stamp, write_json_atomic
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
+from .util import FileLock, utc_stamp, write_json_atomic
 
 ILLEGAL = '<>:"/\\|?*'
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _KIND_DIR = {"live": "直播", "vod": "回放"}
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
-_THREAD_LOCKS_GUARD = threading.Lock()
-
-
-class _FileLock:
-    """Cross-process lock (msvcrt on Windows, flock elsewhere)."""
-
-    def __init__(self, path: Path, timeout: float = 15.0):
-        self.path = path
-        self.timeout = timeout
-        self._fd = None
-        self._tlock = None
-
-    def __enter__(self):
-        key = str(self.path.resolve())
-        with _THREAD_LOCKS_GUARD:
-            self._tlock = _THREAD_LOCKS.setdefault(key, threading.Lock())
-        if not self._tlock.acquire(timeout=self.timeout):
-            raise TimeoutError(f"lock timeout: {self.path}")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._fd = open(self.path, "a+b")
-            if self.path.stat().st_size == 0:
-                self._fd.write(b"0")
-                self._fd.flush()
-            deadline = time.monotonic() + self.timeout
-            while True:
-                try:
-                    self._fd.seek(0)
-                    if os.name == "nt":
-                        msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"lock timeout: {self.path}") from exc
-                    time.sleep(0.05)
-        except BaseException:
-            if self._fd is not None:
-                self._fd.close()
-            self._tlock.release()
-            raise
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            self._fd.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(self._fd.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
-        except Exception:
-            pass
-        finally:
-            try:
-                self._fd.close()
-            except Exception:
-                pass
-            self._tlock.release()
-        return False
+_FileLock = FileLock
 
 
 def ensure_within(root: str | Path, path: str | Path) -> Path:
@@ -151,7 +84,7 @@ class TitleMap:
                  _locked: bool = False) -> dict:
         if _locked:
             return self._register_locked(episode_id, kind, raw_title, dir_name)
-        with _FileLock(self.lock_path):
+        with FileLock(self.lock_path):
             return self._register_locked(episode_id, kind, raw_title, dir_name)
 
     def _register_locked(self, episode_id: str, kind: str, raw_title: str, dir_name: str) -> dict:
@@ -187,7 +120,7 @@ def build_media_dir(media_root: str | Path, raw_title: str, kind: str,
     kind_dir = root / _KIND_DIR[kind]
     tm = TitleMap(root)
 
-    with _FileLock(tm.lock_path):
+    with FileLock(tm.lock_path):
         mapped = tm.find(episode_id, kind)
         if mapped:
             target = ensure_within(root, kind_dir / mapped)

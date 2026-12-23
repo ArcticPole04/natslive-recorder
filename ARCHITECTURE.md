@@ -33,8 +33,8 @@
 | `cli.py` | 统一 CLI 与内核总入口：`record`、`list`、`monitor-once`、`reconcile`、`doctor`、`storage`、`reclaim`、`auth-status/setup` |
 | `credential.py` | Firebase `refresh_token → ID token` 单飞刷新、跨进程文件锁 + CAS 落盘、凭据校验与导入解析 |
 | `source.py` | GraphQL / REST 源取址（`SourceClient`）：在播列表、主/副机位解析、权威边界 `live_bounds()`（REST+GraphQL 合并） |
-| `retry.py` | 小型 JSON 控制面请求的有界指数退避重试策略（`RetryPolicy`、`request_json`） |
-| `supervisor.py` | 有界重试录制循环（`Supervisor`）、三层超时对齐（`effective_streamlink_timeouts`）、参数严格校验 |
+| `retry.py` / `policy.py` | 控制面有界退避重试（`RetryPolicy`、`request_json`）；纯配置、参数严格校验与三层超时对齐契约（`SupervisorConfig`、`effective_streamlink_timeouts`） |
+| `supervisor.py` | 有界重试录制循环（`Supervisor`）与状态收口（重导出 `policy.py` 配置契约） |
 | `backend.py` | 外部录制引擎子进程适配：直播托管 `engine_worker.py`、回放先固化计划再调 `N_m3u8DL-RE` |
 | `engine_worker.py` | 独立进程运行的 Streamlink 8.6.3 适配层：分段观测、SHA-256 回执与 `events.jsonl` 实时记账 |
 | `child_job.py` | Windows Job Object 绑定，确保宿主异常退出时自动回收子进程树 |
@@ -43,7 +43,7 @@
 | `ledger.py` | 权威 SQLite 账本（`Ledger`、`LedgerReader`）：单次运行锁、幂等防重复、对账恢复（`reconcile`）与 JSON 投影 |
 | `storage.py` | 只读磁盘与运行分布巡检（`inspect_storage`）及用户确认的受控空间回收（`reclaim_runs`） |
 | `doctor.py` | 分级环境自检（`run_doctor`：只读基础模式 / `--deep` 深度写盘与硬链接探测 / ACL 审计） |
-| `naming.py` / `util.py` | Windows 安全路径规范化、标题映射；原子写盘、SHA-256、URL/凭据脱敏日志与 ACL 收紧工具 |
+| `naming.py` / `util.py` | Windows 安全路径规范化、标题映射；原子写盘、`FileLock`、ISO 时间校验、临时清理、脱敏日志与 ACL 收紧 |
 
 ### 3.2 `desktop/` —— Windows 桌面端与实时观看
 

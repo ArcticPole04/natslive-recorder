@@ -11,7 +11,6 @@ import sqlite3
 import uuid
 
 from .evidence import technical
-from .naming import _FileLock
 import os
 import re
 import subprocess
@@ -19,7 +18,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .util import StorageError, read_json, sha256_file, utc_stamp, write_json_atomic
+from .util import FileLock, StorageError, read_json, sha256_file, utc_stamp, write_json_atomic
 
 EXIT_COMPLETE = 0
 EXIT_FATAL = 1
@@ -170,7 +169,7 @@ def commit_result(report, manifest_path, index_path):
     manifest, index = Path(manifest_path), Path(index_path)
     key = f"{report['task_id']}:{report.get('product_sha256', 'none')}"
     record = dict(report, artifact_key=key, committed_at=utc_stamp())
-    with _FileLock(manifest.with_suffix(".lock")):
+    with FileLock(manifest.with_suffix(".lock")):
         manifest.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(manifest.parent / "inspections.sqlite")
         try:

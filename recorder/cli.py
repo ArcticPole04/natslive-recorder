@@ -30,9 +30,9 @@ from .credential import (
     parse_auth_input,
     setup_auth_state,
 )
-from .source import SourceClient, SourceConfig, _clean_iso_timestamp
+from .source import SourceClient, SourceConfig
 from .supervisor import Supervisor, SupervisorConfig, validate_segment_timeout, validate_thread_count
-from .util import StorageError, error_record
+from .util import StorageError, clean_iso_timestamp, error_record
 from .ledger import Busy, Ledger, Monitored
 from .evidence import verdict
 from .supervisor import bounded_resolve
@@ -356,8 +356,8 @@ def record(cfg, mode, episode, preferred="main", *, quality="best", playlist=Non
                         fetched = bounded_resolve(lambda: source.live_bounds(int(episode)), 15)
                         if not (isinstance(fetched, (tuple, list)) and len(fetched) == 2):
                             raise ValueError("INVALID_BOUNDS_RESULT")
-                        f_start = _clean_iso_timestamp(fetched[0])
-                        f_end = _clean_iso_timestamp(fetched[1])
+                        f_start = clean_iso_timestamp(fetched[0])
+                        f_end = clean_iso_timestamp(fetched[1])
                     except Exception as exc:
                         exc_calls += 1
                         bounds_error = error_record(exc)

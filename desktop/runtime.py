@@ -35,12 +35,13 @@ from .windows import Power
 
 # TRANSIENT is intentionally excluded: transient network errors use normal 30s retry, not auth_error latch.
 _AUTH_ERROR_KINDS = ("NEEDS_REAUTH", "INVALID_STATE", "PERMISSION_DENIED", "CLOCK_SKEW")
-_AUTH_ERROR_MESSAGES = {
+AUTH_ERROR_MESSAGES = {
     "NEEDS_REAUTH": "登录凭据已失效或被吊销，请点击「账号接入」重新授权；正在进行的录制不受影响直至切流",
     "INVALID_STATE": "尚未配置有效登录状态，请点击「账号接入」完成本地凭据配置",
     "PERMISSION_DENIED": "API 权限被拒绝（403），请点击「账号接入」核对 API Key 或网络环境",
     "CLOCK_SKEW": "本机系统时间偏差过大，请校准 Windows 系统时间后重试",
 }
+_AUTH_ERROR_MESSAGES = AUTH_ERROR_MESSAGES
 
 
 def background(events: queue.Queue, topic: str, key: str, fn: Callable, *args) -> None:
@@ -264,7 +265,7 @@ class Runtime:
                 else:
                     self.auth_error = kind
                     self.next_fetch = now + 600
-                    self.sync = _AUTH_ERROR_MESSAGES[kind]
+                    self.sync = AUTH_ERROR_MESSAGES[kind]
             elif kind == "TRANSIENT":
                 self.next_fetch = now + 30
                 self.sync = "凭据刷新遇到临时网络错误，稍后自动重试"
@@ -317,7 +318,7 @@ class Runtime:
                     ref_ts = self.task_started.get(k, self.request_at)
                     if not self._auth_updated_after(ref_ts):
                         self.auth_error = kind
-                    value = Result("FATAL", _AUTH_ERROR_MESSAGES[kind])
+                    value = Result("FATAL", AUTH_ERROR_MESSAGES[kind])
                 else:
                     value = Result("FATAL", f"无法录制（{value}），请检查配置和磁盘")
             folder = self.folders.get(k)

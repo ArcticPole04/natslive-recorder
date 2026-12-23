@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 
-from .util import sha256_file, utc_stamp, write_json_atomic
+from .util import clean_iso_timestamp, sha256_file, utc_stamp, write_json_atomic
 
 
 def technical(path, timeout=1800):
@@ -71,23 +71,11 @@ def _digest_range(file, n):
     return h.hexdigest()
 
 
-_ISO_TIMESTAMP_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
-)
-
-
-def _clean_bound(value):
-    if not isinstance(value, str) or not _ISO_TIMESTAMP_RE.fullmatch(value):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
-    except ValueError:
-        return None
-    return value if parsed.tzinfo is not None else None
+_clean_bound = clean_iso_timestamp
 
 
 def _seconds(iso):
-    cleaned = _clean_bound(iso)
+    cleaned = clean_iso_timestamp(iso)
     if cleaned is None:
         return None
     return datetime.fromisoformat(cleaned.replace("Z", "+00:00").replace("z", "+00:00")).timestamp()

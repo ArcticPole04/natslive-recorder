@@ -55,7 +55,7 @@ from .live_watch import (
     launch_external_player,
     stream_slug,
 )
-from .runtime import _AUTH_ERROR_MESSAGES, production
+from .runtime import AUTH_ERROR_MESSAGES, production
 from .source import lookup_episode
 from .widgets import (
     Divider,
@@ -3029,7 +3029,7 @@ class Window(W.QMainWindow):
                 if any(k in raw_msg for k in ("save failed", "acl failed", "lock busy", "disk_full")):
                     msg = describe_credential_error(exc)
                 else:
-                    msg = _AUTH_ERROR_MESSAGES.get(
+                    msg = AUTH_ERROR_MESSAGES.get(
                         exc.kind.value, describe_credential_error(exc)
                     )
                 hint_lbl.setText(msg)
@@ -3157,7 +3157,7 @@ class Window(W.QMainWindow):
             except CredentialError as exc:
                 self._update_auth_button(True)
                 self.status.setText(
-                    _AUTH_ERROR_MESSAGES.get(
+                    AUTH_ERROR_MESSAGES.get(
                         exc.kind.value,
                         f"账号状态异常（{exc.kind.value}）· 请点击「账号接入」配置本地凭据",
                     )

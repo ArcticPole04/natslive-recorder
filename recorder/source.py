@@ -7,17 +7,15 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Callable
 from urllib.parse import urlsplit
 
 from .credential import CredentialError, CredentialErrorKind, TokenManager
 from .retry import RetryError, RetryPolicy, request_json
-from .util import build_logger
+from .util import build_logger, clean_iso_timestamp
 
 JsonTransport = Callable[[str, dict[str, str], bytes], tuple[int, dict]]
 
@@ -112,19 +110,7 @@ def find_streams(payload: dict | list) -> list[dict]:
     return out
 
 
-_ISO_TIMESTAMP_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
-)
-
-
-def _clean_iso_timestamp(value: object) -> str | None:
-    if not isinstance(value, str) or not _ISO_TIMESTAMP_RE.fullmatch(value):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
-    except ValueError:
-        return None
-    return value if parsed.tzinfo is not None else None
+_clean_iso_timestamp = clean_iso_timestamp
 
 
 def _normalize_camera(value: object) -> str:

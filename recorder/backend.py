@@ -14,7 +14,9 @@ from pathlib import Path
 
 from .child_job import ChildJob
 from .evidence import vod_evidence
-from .util import redact_error, write_json_atomic, sha256_file
+from .policy import effective_streamlink_timeouts
+from .util import clean_transient as clean_transient
+from .util import redact_error, sha256_file, write_json_atomic
 
 WORKER = str(Path(__file__).with_name("engine_worker.py").resolve())
 WIN_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -71,14 +73,6 @@ def build_nm3u8dl_cmd(cfg, url, save_dir, save_name, tmp_dir):
     if threads is not None:
         cmd.extend(["--thread-count", str(int(threads))])
     return cmd
-
-
-def clean_transient(folder):
-    """Only this adapter's exact, ephemeral link-bearing files. Never delete media."""
-    temp = folder / "tmp" / "capture"
-    for file in (folder / "frozen.m3u8", temp / "raw.m3u8", temp / "meta.json", temp / "meta_selected.json"):
-        if file.is_file() and file.resolve() == file.absolute():
-            file.unlink()
 
 
 def save_receipts(folder, plan):
@@ -185,7 +179,6 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
     request = None
     item["output"] = str(file)
     if mode == "live":
-        from .supervisor import effective_streamlink_timeouts
         seg_timeout, stream_timeout = effective_streamlink_timeouts(cfg)
         cmd = [sys.executable, "-B", WORKER]
         request = serialize(dict(mode=mode, url=desc.url, quality=owner.quality, options={

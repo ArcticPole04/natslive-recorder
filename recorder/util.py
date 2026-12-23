@@ -9,11 +9,24 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 import traceback
 import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+)
 
 _SECRET_PATTERNS = [
     re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),  # JWT
@@ -387,3 +400,80 @@ def token_fingerprint(token: str | None) -> str:
     if not token:
         return "none"
     return f"len={len(token)},sha8={hashlib.sha256(token.encode()).hexdigest()[:8]}"
+
+
+class FileLock:
+    """Cross-process + intra-process lock (msvcrt on Windows, flock elsewhere)."""
+
+    def __init__(self, path: Path, timeout: float = 15.0):
+        self.path = path
+        self.timeout = timeout
+        self._fd = None
+        self._tlock = None
+
+    def __enter__(self):
+        key = str(self.path.resolve())
+        with _THREAD_LOCKS_GUARD:
+            self._tlock = _THREAD_LOCKS.setdefault(key, threading.Lock())
+        if not self._tlock.acquire(timeout=self.timeout):
+            raise TimeoutError(f"lock timeout: {self.path}")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = open(self.path, "a+b")
+            if self.path.stat().st_size == 0:
+                self._fd.write(b"0")
+                self._fd.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    self._fd.seek(0)
+                    if os.name == "nt":
+                        msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"lock timeout: {self.path}") from exc
+                    time.sleep(0.05)
+        except BaseException:
+            if self._fd is not None:
+                self._fd.close()
+            self._tlock.release()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._fd.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(self._fd.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        finally:
+            try:
+                self._fd.close()
+            except Exception:
+                pass
+            self._tlock.release()
+        return False
+
+
+def clean_iso_timestamp(value: object) -> str | None:
+    """Strictly validate an ISO-8601 timestamp with explicit timezone offset or Z."""
+    if not isinstance(value, str) or not _ISO_TIMESTAMP_RE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    return value if parsed.tzinfo is not None else None
+
+
+def clean_transient(folder: Path) -> None:
+    """Delete only exact ephemeral link-bearing attempt files. Never delete media."""
+    temp = folder / "tmp" / "capture"
+    for file in (folder / "frozen.m3u8", temp / "raw.m3u8", temp / "meta.json", temp / "meta_selected.json"):
+        if file.is_file() and file.resolve() == file.absolute():
+            file.unlink()
