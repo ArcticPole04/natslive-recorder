@@ -1551,7 +1551,11 @@ class Planner:
             self._backup(k, now, ended=schedule_state == "ended")
             self.save()
             return
-        elif t.replay == "yes" and t.retries < 5 and r.state not in ("UNKNOWN", "PARTIAL"):
+        elif (
+            (t.replay == "yes" or (t.manual_replay and r.state == "ARCHIVE_NOT_READY"))
+            and t.retries < 5
+            and r.state not in ("UNKNOWN", "PARTIAL")
+        ):
             t.phase = "backup"
             t.after = now + (300, 900, 3600, 10800, 21600)[t.retries]
             t.retries += 1

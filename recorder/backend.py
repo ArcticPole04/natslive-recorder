@@ -185,12 +185,15 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
     request = None
     item["output"] = str(file)
     if mode == "live":
+        from .supervisor import effective_streamlink_timeouts
+        seg_timeout, stream_timeout = effective_streamlink_timeouts(cfg)
         cmd = [sys.executable, "-B", WORKER]
         request = serialize(dict(mode=mode, url=desc.url, quality=owner.quality, options={
             "stream-segment-attempts": cfg.streamlink_segment_attempts,
             "stream-segment-threads": cfg.streamlink_segment_threads,
             "hls-playlist-reload-attempts": cfg.streamlink_playlist_reload_attempts,
-            "stream-timeout": min(cfg.stall_timeout_s, 30),
+            "stream-segment-timeout": seg_timeout,
+            "stream-timeout": stream_timeout,
         }))
     else:
         manifest = folder / "frozen.m3u8"
@@ -222,6 +225,7 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
     last = time.monotonic()
     size = 0
     job = None
+    returncode = None
     try:
         job = ChildJob()
         job.attach(proc)
@@ -265,8 +269,9 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
             if now >= deadline:
                 item["reason"] = "RUNTIME_LIMIT"
                 break
-            if proc.poll() is not None:
-                item["reason"] = "END" if proc.returncode == 0 else "BACKEND_EXIT"
+            returncode = proc.poll()
+            if returncode is not None:
+                item["reason"] = "END" if returncode == 0 else "BACKEND_EXIT"
                 size = max(size, _progress(folder, mode))
                 break
             actual = _progress(folder, mode)
@@ -286,7 +291,9 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
             _stop(proc)
         finally:
             if job:
-                job.close()
+                close = getattr(job, "close", None)
+                if callable(close):
+                    close()
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
             if not readers:
@@ -294,10 +301,11 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
                 proc.stderr.close()
         for thread in readers:
             thread.join(timeout=3)
+        returncode = proc.returncode
         with alert_lock:
             if any(t.is_alive() for t in readers):
                 alerts.append("LOG_NOT_DRAINED")
-            item.update(exit_code=proc.returncode, alerts=sorted(set(alerts)), progress_bytes=size,
+            item.update(exit_code=returncode, alerts=sorted(set(alerts)), progress_bytes=size,
                         alert_details=_alert_details(alert_events))
             if worker_errors:
                 worker = worker_errors[-1]
@@ -313,9 +321,9 @@ def capture(owner, folder, desc, item, deadline, plan=None, *, open_until=None):
             write_json_atomic(folder / 'receipts.json', item['evidence'])
     elif item["reason"] == "END":
         item["reason"] = "NO_PRODUCT"
-    if mode == "live" and proc.returncode == 4:
+    if mode == "live" and returncode == 4:
         item["reason"] = "UNSUPPORTED_SOURCE"
-    elif mode == "live" and proc.returncode == 5:
+    elif mode == "live" and returncode == 5:
         item["reason"] = "WORKER_EXCEPTION"
     if "DISK_FULL" in alerts or "WRITE_DENIED" in alerts:
         item["reason"] = "STORAGE_FAILURE"

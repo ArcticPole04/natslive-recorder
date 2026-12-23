@@ -5,17 +5,26 @@ is made here. Tests inject a fake transport.
 """
 from __future__ import annotations
 
+import base64
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable
+from urllib.parse import urlsplit
 
 from .credential import CredentialError, CredentialErrorKind, TokenManager
 from .retry import RetryError, RetryPolicy, request_json
 from .util import build_logger
 
 JsonTransport = Callable[[str, dict[str, str], bytes], tuple[int, dict]]
+
+
+class _CredentialAbort(BaseException):
+    def __init__(self, error):
+        self.error = error
 
 
 @dataclass
@@ -103,6 +112,21 @@ def find_streams(payload: dict | list) -> list[dict]:
     return out
 
 
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+)
+
+
+def _clean_iso_timestamp(value: object) -> str | None:
+    if not isinstance(value, str) or not _ISO_TIMESTAMP_RE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    return value if parsed.tzinfo is not None else None
+
+
 def _normalize_camera(value: object) -> str:
     return str(value or "unknown").casefold().replace("_", "-")
 
@@ -144,6 +168,10 @@ class SourceClient:
         "... on Episode { id title liveStreamings { id streamingType streamingUrl } "
         "archiveStreamings { id streamingType streamingUrl } } } }"
     )
+    EPISODE_BOUNDS = (
+        "query EpisodeBounds($episodeId: ID!) { node(id: $episodeId) { "
+        "... on Episode { id startedAt endedAt } } }"
+    )
 
     def __init__(self, cfg: SourceConfig, tokens: TokenManager | None = None,
                  transport: JsonTransport | None = None,
@@ -160,10 +188,20 @@ class SourceClient:
         self.log = logger or build_logger("recorder.source")
 
     def _request(self, send, url: str, headers: dict, body: bytes = b"") -> tuple[int, dict]:
+        def guarded(u, h, b):
+            try:
+                return send(u, h, b)
+            except CredentialError as exc:
+                raise _CredentialAbort(exc) from None
+
         try:
-            result, _, _ = request_json(send, url, headers, body, policy=self.retry_policy, logger=self.log)
+            result, _, _ = request_json(guarded, url, headers, body, policy=self.retry_policy, logger=self.log)
             return result.status, result.payload
+        except _CredentialAbort as abort:
+            raise abort.error from None
         except RetryError as e:
+            if isinstance(e.__cause__, CredentialError):
+                raise e.__cause__ from None
             if e.kind == "AUTH_EXPIRED" or e.last_status == 401:
                 return 401, {}
             raise
@@ -262,7 +300,11 @@ class SourceClient:
         if payload.get("errors") or str(node.get("id")) != episode_gid:
             raise RuntimeError("UNBOUND_EPISODE")
         field = {"live": "liveStreamings", "vod": "archiveStreamings"}[mode]
-        stream = _pick_stream(find_streams(node.get(field, [])), preferred)
+        raw_streams = node.get(field)
+        if mode == "vod" and (raw_streams is None or (isinstance(raw_streams, list) and len(raw_streams) == 0)):
+            raise RuntimeError("ARCHIVE_NOT_READY")
+        streams = find_streams(raw_streams if raw_streams is not None else [])
+        stream = _pick_stream(streams, preferred)
         if not stream:
             raise RuntimeError("STREAM_TARGET_NOT_FOUND")
         return StreamDescriptor(url=stream["url"], mode=mode, title=node.get("title", ""),
@@ -275,7 +317,13 @@ class SourceClient:
         node = (payload.get("data") or {}).get("node") or {}
         if payload.get("errors") or str(node.get("id")) != episode_gid:
             raise RuntimeError("UNBOUND_EPISODE")
-        return _extract_camera_names(find_streams(node.get("archiveStreamings", [])))
+        raw_streams = node.get("archiveStreamings")
+        if raw_streams is None or (isinstance(raw_streams, list) and len(raw_streams) == 0):
+            return []
+        streams = find_streams(raw_streams)
+        if not streams:
+            raise RuntimeError("STREAM_TARGET_NOT_FOUND")
+        return _extract_camera_names(streams)
 
     def resolve_archive(self, episode_gid: str, preferred: str = "main") -> StreamDescriptor:
         return self._resolve_graphql(self.ARCHIVE_DETAIL, episode_gid, "vod", preferred)
@@ -315,18 +363,67 @@ class SourceClient:
                                 started_at=started, ended_at=ended)
 
     @staticmethod
-    def _bounds(payload, episode_id):
+    def _bounds_strict(payload, episode_id):
         # Only actual platform timestamps for the requested episode. A scheduled
         # start or the first segment in a sliding window is not a programme start.
         owners = [node for node in _walk(payload, set())
                   if str(node.get("id")) == str(episode_id)
                   and ("live_streamings" in node or "liveStreamings" in node)]
+        if len(owners) > 1:
+            return None, None, True
         if len(owners) != 1:
-            return None, None
+            return None, None, False
         node = owners[0]
-        return (node.get("started_at") or node.get("startedAt"),
-                node.get("ended_at") or node.get("endedAt"))
+        return (_clean_iso_timestamp(node.get("started_at") or node.get("startedAt")),
+                _clean_iso_timestamp(node.get("ended_at") or node.get("endedAt")), False)
+
+    @classmethod
+    def _bounds(cls, payload, episode_id):
+        started, ended, _ = cls._bounds_strict(payload, episode_id)
+        return started, ended
+
+    def _has_valid_graphql_endpoint(self) -> bool:
+        try:
+            parsed = urlsplit(str(self.cfg.graphql_url))
+        except ValueError:
+            return False
+        return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+    def _graphql_bounds(self, episode_id: int):
+        if not self._has_valid_graphql_endpoint():
+            return None, None
+        gid = base64.b64encode(f"Episode-{int(episode_id)}".encode("ascii")).decode("ascii")
+        status, payload = self._graphql(self.EPISODE_BOUNDS, {"episodeId": gid})
+        if status != 200 or not isinstance(payload, dict) or payload.get("errors"):
+            raise RuntimeError("BOUNDS_QUERY_FAILED")
+        data = payload.get("data")
+        node = data.get("node") if isinstance(data, dict) else None
+        if not isinstance(node, dict):
+            return None, None
+        node_id = node.get("id")
+        if not isinstance(node_id, str) or node_id not in (gid, gid.rstrip("=")):
+            return None, None
+        return (_clean_iso_timestamp(node.get("startedAt") or node.get("started_at")),
+                _clean_iso_timestamp(node.get("endedAt") or node.get("ended_at")))
 
     def live_bounds(self, episode_id):
-        status, payload = self._rest_get(f"/live_episodes/{episode_id}?fields={self.LIVE_FIELDS}")
-        return self._bounds(payload, episode_id) if status == 200 else (None, None)
+        started = ended = None
+        ambiguous = False
+        rest_error = None
+        try:
+            status, payload = self._rest_get(f"/live_episodes/{episode_id}?fields={self.LIVE_FIELDS}")
+        except CredentialError:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            status, payload, rest_error = None, {}, exc
+        if status == 200:
+            started, ended, ambiguous = self._bounds_strict(payload, episode_id)
+        if ambiguous:
+            return None, None
+        if not (started and ended):
+            g_start, g_end = self._graphql_bounds(episode_id)
+            started = started or g_start
+            ended = ended or g_end
+        if rest_error is not None and not (started and ended):
+            raise rest_error
+        return started, ended

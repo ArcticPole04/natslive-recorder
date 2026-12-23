@@ -30,14 +30,15 @@ from .credential import (
     parse_auth_input,
     setup_auth_state,
 )
-from .source import SourceClient, SourceConfig
-from .supervisor import Supervisor, SupervisorConfig, validate_thread_count
+from .source import SourceClient, SourceConfig, _clean_iso_timestamp
+from .supervisor import Supervisor, SupervisorConfig, validate_segment_timeout, validate_thread_count
 from .util import StorageError, error_record
 from .ledger import Busy, Ledger, Monitored
 from .evidence import verdict
 from .supervisor import bounded_resolve
 
 ROOT = Path(__file__).resolve().parents[1]
+_BOUNDS_RETRY_DELAYS = (3.0, 5.0)
 
 
 def load_config(path: str | Path) -> dict:
@@ -111,6 +112,7 @@ def make_supervisor_cfg(cfg: dict) -> SupervisorConfig:
         max_runtime_s=float(s.get("max_runtime_s", 14400)),
         startup_timeout_s=float(s.get("startup_timeout_s", 90)),
         stall_timeout_s=float(s.get("stall_timeout_s", 90)),
+        streamlink_segment_timeout=validate_segment_timeout(s.get("streamlink_segment_timeout", 6.0)),
     )
 
 
@@ -343,14 +345,47 @@ def record(cfg, mode, episode, preferred="main", *, quality="best", playlist=Non
             bounds_error = None
             if (mode == "live" and result["reason"] == "END" and not result["restarts"]
                     and not all(bounds) and hasattr(source, "live_bounds")):
-                # At most one short retry; failure stays visible but never becomes an inferred end.
-                for _ in range(2):
+                b_start, b_end = bounds
+                max_total_calls = 1 + len(_BOUNDS_RETRY_DELAYS)
+                total_calls = 0
+                exc_calls = 0
+                retry_index = 0
+                while True:
+                    total_calls += 1
                     try:
-                        bounds = bounded_resolve(lambda: source.live_bounds(int(episode)), 15)
-                        bounds_error = None
-                        break
+                        fetched = bounded_resolve(lambda: source.live_bounds(int(episode)), 15)
+                        if not (isinstance(fetched, (tuple, list)) and len(fetched) == 2):
+                            raise ValueError("INVALID_BOUNDS_RESULT")
+                        f_start = _clean_iso_timestamp(fetched[0])
+                        f_end = _clean_iso_timestamp(fetched[1])
                     except Exception as exc:
+                        exc_calls += 1
                         bounds_error = error_record(exc)
+                        if exc_calls >= 2 or total_calls >= max_total_calls:
+                            break
+                        if not _BOUNDS_RETRY_DELAYS:
+                            break
+                        retry_index = min(exc_calls - 1, len(_BOUNDS_RETRY_DELAYS) - 1)
+                        if sup.stop_event.wait(_BOUNDS_RETRY_DELAYS[retry_index]):
+                            break
+                        continue
+                    new_start = b_start or f_start
+                    new_end = b_end or f_end
+                    added = new_start != b_start or new_end != b_end
+                    b_start, b_end = new_start, new_end
+                    bounds = (b_start, b_end)
+                    if all(bounds) or added:
+                        bounds_error = None
+                    if all(bounds):
+                        break
+                    if total_calls >= max_total_calls:
+                        break
+                    if retry_index >= len(_BOUNDS_RETRY_DELAYS):
+                        break
+                    delay = _BOUNDS_RETRY_DELAYS[retry_index]
+                    retry_index += 1
+                    if sup.stop_event.wait(delay):
+                        break
                 if bounds_error is not None and result.get("attempts"):
                     result["attempts"][-1]["bounds_error"] = bounds_error
             report = verdict(rid, request, result, work, bounds, bounds_error=bounds_error)

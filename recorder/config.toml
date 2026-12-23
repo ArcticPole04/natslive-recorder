@@ -41,6 +41,7 @@ max_concurrent = 2
 max_runtime_s = 14400
 startup_timeout_s = 90
 stall_timeout_s = 90
+streamlink_segment_timeout = 6.0
 restart_base_s = 2.0
 restart_cap_s = 30.0
 

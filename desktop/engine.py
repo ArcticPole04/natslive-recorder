@@ -31,12 +31,19 @@ def _resolve_secondary_camera(
     else:
         if not hasattr(source, "list_archive_cameras"):
             return None, Result("FATAL", "当前来源不支持副机位探测")
-        cameras = source.list_archive_cameras(target)
+        try:
+            cameras = source.list_archive_cameras(target)
+        except RuntimeError as exc:
+            if str(exc) == "STREAM_TARGET_NOT_FOUND":
+                return None, Result("FATAL", "未找到可识别机位 · STREAM_TARGET_NOT_FOUND")
+            raise
     recognized = [
         c
         for c in (cameras or ())
         if isinstance(c, str) and c != "unknown" and _CAMERA_RE.fullmatch(c)
     ]
+    if kind == "vod" and not cameras:
+        return None, Result("ARCHIVE_NOT_READY", "回放暂未上架，稍后将自动重试")
     if not recognized:
         return None, Result("FATAL", "未找到可识别机位 · STREAM_TARGET_NOT_FOUND")
     others = [c for c in recognized if c != "main"]
@@ -49,11 +56,40 @@ def _resolve_secondary_camera(
     return others[0], None
 
 
-def translate(report: dict, cancelled: bool) -> Result:
+def translate(report: dict, cancelled: bool, *, camera: str | None = None) -> Result:
     state = report["status"]
     codes = set(report.get("reasons", []))
     if state not in ("VERIFIED", "ALREADY_COMPLETE") and cancelled:
         state = "INTERRUPTED"
+    if state == "FATAL" and not cancelled and report.get("mode") == "vod":
+        if "ARCHIVE_NOT_READY" in codes and codes <= {
+            "ARCHIVE_NOT_READY",
+            "NO_PRODUCT",
+        }:
+            return Result(
+                "ARCHIVE_NOT_READY",
+                "回放暂未上架或暂不可用，稍后将自动重试",
+                "",
+                report.get("run_id", ""),
+            )
+        resolved_camera = (
+            camera
+            if camera is not None
+            else (report.get("request") or {}).get("camera")
+        )
+        if (
+            "STREAM_TARGET_NOT_FOUND" in codes
+            and codes <= {"STREAM_TARGET_NOT_FOUND", "NO_PRODUCT"}
+            and isinstance(resolved_camera, str)
+            and resolved_camera
+            and resolved_camera != "main"
+        ):
+            return Result(
+                "NO_CAMERA",
+                "本场未提供副机位",
+                "",
+                report.get("run_id", ""),
+            )
     msg = {
         "UNKNOWN": "证据不足，无法确认录全",
         "INTERRUPTED": "任务中断",
@@ -144,4 +180,4 @@ def record(
         )
     except Busy:
         return Result("BUSY", "正在使用录制资源")
-    return translate(response["verify"], cancel.is_set())
+    return translate(response["verify"], cancel.is_set(), camera=preferred)

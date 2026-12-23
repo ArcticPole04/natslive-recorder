@@ -18,6 +18,9 @@ from .util import build_logger, error_record, utc_stamp, write_json_atomic
 
 LOG = build_logger("recorder.supervisor")
 _ALLOWED_ALERT_CODES = frozenset(name for name, _ in ALERTS)
+_KNOWN_SOURCE_REASONS = frozenset(
+    {"ARCHIVE_NOT_READY", "STREAM_TARGET_NOT_FOUND", "UNBOUND_EPISODE", "AMBIGUOUS_STREAM_TARGET"}
+)
 
 
 def validate_thread_count(value, *, allow_none: bool = False) -> int | None:
@@ -26,6 +29,18 @@ def validate_thread_count(value, *, allow_none: bool = False) -> int | None:
     if type(value) is not int or not (1 <= value <= 10):
         raise ValueError("INVALID_RETRY_BUDGET")
     return value
+
+
+def validate_segment_timeout(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("INVALID_TIMEOUT")
+    try:
+        seconds = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError("INVALID_TIMEOUT") from None
+    if not math.isfinite(seconds) or not (1.0 <= seconds <= 60.0):
+        raise ValueError("INVALID_TIMEOUT")
+    return seconds
 
 
 @dataclass
@@ -48,12 +63,15 @@ class SupervisorConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     startup_timeout_s: float = 90
     stall_timeout_s: float = 90
+    streamlink_segment_timeout: float = 6.0
     max_runtime_s: float = 14400
 
     def validate(self):
         for value in (self.startup_timeout_s, self.stall_timeout_s, self.max_runtime_s, self.poll_interval_s):
-            if not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
                 raise ValueError("INVALID_TIMEOUT")
+        validate_segment_timeout(self.streamlink_segment_timeout)
         validate_thread_count(self.streamlink_segment_threads)
         validate_thread_count(self.n_m3u8dl_thread_count, allow_none=True)
         if not (0 <= self.restart_max <= 50
@@ -62,8 +80,15 @@ class SupervisorConfig:
             raise ValueError("INVALID_RETRY_BUDGET")
 
 
+def effective_streamlink_timeouts(cfg: SupervisorConfig) -> tuple[float, float]:
+    stream_t = min(float(cfg.stall_timeout_s), 75.0)
+    seg_t = min(float(cfg.streamlink_segment_timeout), stream_t * 0.5)
+    return seg_t, stream_t
+
+
 # Kept for legacy, isolated research scripts. Production uses the instrumented worker.
 def build_streamlink_cmd(cfg: SupervisorConfig, url: str, out_path: Path) -> list[str]:
+    seg_t, stream_t = effective_streamlink_timeouts(cfg)
     forbidden = {"authorization", "x-authorization", "cookie"}
     cmd = [
         sys.executable, "-m", "streamlink",
@@ -72,7 +97,8 @@ def build_streamlink_cmd(cfg: SupervisorConfig, url: str, out_path: Path) -> lis
         "--stream-segment-attempts", str(cfg.streamlink_segment_attempts),
         "--hls-playlist-reload-attempts", str(cfg.streamlink_playlist_reload_attempts),
         "--stream-segment-threads", str(cfg.streamlink_segment_threads),
-        "--stream-timeout", "30",
+        "--stream-segment-timeout", str(seg_t),
+        "--stream-timeout", str(stream_t),
         "--skip",
     ]
     for k, v in cfg.extra_headers.items():
@@ -191,7 +217,11 @@ class Supervisor:
                 LOG.error("attempt %d failed at %s: %s: %s (%s)", n, item.get("stage"),
                           item["error"]["type"], item["error"]["message"], item["error"]["location"])
             except (OSError, ValueError, RuntimeError) as exc:
-                item["reason"] = "FAILED_" + type(exc).__name__
+                if (item.get("stage") == "resolve" and type(exc) is RuntimeError
+                        and str(exc) in _KNOWN_SOURCE_REASONS):
+                    item["reason"] = str(exc)
+                else:
+                    item["reason"] = "FAILED_" + type(exc).__name__
                 item["error"] = error_record(exc)
                 LOG.error("attempt %d failed at %s: %s: %s (%s)", n, item.get("stage"),
                           item["error"]["type"], item["error"]["message"], item["error"]["location"])

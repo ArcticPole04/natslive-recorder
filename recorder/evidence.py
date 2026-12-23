@@ -71,16 +71,37 @@ def _digest_range(file, n):
     return h.hexdigest()
 
 
-def _seconds(iso):
-    if not iso:
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+)
+
+
+def _clean_bound(value):
+    if not isinstance(value, str) or not _ISO_TIMESTAMP_RE.fullmatch(value):
         return None
-    t = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-    return t.timestamp() if t.tzinfo else None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    return value if parsed.tzinfo is not None else None
+
+
+def _seconds(iso):
+    cleaned = _clean_bound(iso)
+    if cleaned is None:
+        return None
+    return datetime.fromisoformat(cleaned.replace("Z", "+00:00").replace("z", "+00:00")).timestamp()
 
 
 def live_evidence(directory, bounds):
     path = directory / "events.jsonl"
-    data = {"gaps": [], "issues": [], "committed": 0, "expected": 0, "boundary": False}
+    if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+        raw_start, raw_end = bounds
+    else:
+        raw_start = raw_end = None
+    bounds = (_clean_bound(raw_start), _clean_bound(raw_end))
+    data = {"gaps": [], "issues": [], "committed": 0, "expected": 0, "boundary": False,
+            "bounds": {"started_at": bounds[0], "ended_at": bounds[1]}}
     if not path.is_file():
         return data
     observed, buffered, end = {}, [], None
@@ -188,12 +209,37 @@ def live_evidence(directory, bounds):
             data["gaps"].append({"kind": "NOT_WRITTEN", **intervals[-1]})
         previous = n
     data.update(first_utc_s=anchor, end_utc_s=clock)
+    target = data.get("target_duration_s")
+    max_extinf = data["max_extinf_s"]
+    reasonable_target = (isinstance(target, (int, float)) and not isinstance(target, bool)
+                         and math.isfinite(target) and target > 0
+                         and target <= max(15.0, 3.0 * max_extinf) and target <= 30.0)
+    if reasonable_target:
+        boundary_tol = min(1.25, max(0.25, max_extinf - 0.05))
+    else:
+        boundary_tol = 0.25
+    data["boundary_tolerance_s"] = boundary_tol
     start, finish = map(_seconds, bounds)
     if start is not None and finish is not None and start < finish and anchor is not None and clock is not None:
-        data["boundary"] = data["endlist"] and anchor <= start + 0.25 and clock >= finish - 0.25
-        if anchor > start + 0.25:
+        start_deficit = max(0.0, anchor - start)
+        end_deficit = max(0.0, finish - clock)
+        total_deficit = start_deficit + end_deficit
+        data["boundary"] = (
+            data["endlist"]
+            and start_deficit < boundary_tol
+            and end_deficit < boundary_tol
+            and total_deficit < boundary_tol
+        )
+        late = start_deficit >= boundary_tol
+        early = end_deficit >= boundary_tol
+        if not late and not early and total_deficit >= boundary_tol:
+            if end_deficit >= start_deficit:
+                early = True
+            else:
+                late = True
+        if late:
             data["gaps"].append({"kind": "LATE_START", "from_utc_s": start, "to_utc_s": anchor})
-        if clock < finish - 0.25:
+        if early:
             data["gaps"].append({"kind": "EARLY_END", "from_utc_s": clock, "to_utc_s": finish})
     write_json_atomic(directory / "coverage.json", {"intervals": intervals, "gaps": data["gaps"]})
     return data
@@ -272,8 +318,10 @@ REASON_TEXT = {
     "BACKEND_ALERT": "后端日志命中告警（见 alert_details）",
     "DURATION_MISMATCH": "媒体时长与预期差超出容差",
     "NO_PRODUCT": "没有可用产物",
+    "ARCHIVE_NOT_READY": "回放暂未上架或暂不可用",
     "STREAM_TARGET_NOT_FOUND": "取址成功但没有匹配机位的流",
     "UNBOUND_EPISODE": "返回的节目与请求 ID 不一致",
+    "AMBIGUOUS_STREAM_TARGET": "同一机位存在多个候选流，无法唯一确定",
     "SOURCE_TARGET_MISMATCH": "解析出的目标与请求的节目或机位不一致",
     "HTTP_403": "分片请求返回 HTTP 403",
     "GAP": "后端报告分片序号缺口",
