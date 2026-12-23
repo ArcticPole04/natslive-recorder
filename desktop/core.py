@@ -25,6 +25,7 @@ _CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _QUALITY_RE = re.compile(r"^(?:best|[1-9][0-9]{1,3}p)$")
 SECONDARY_CAMERA = "secondary"
 QUALITY_CHOICES = ("best", "1080p", "720p", "480p", "360p")
+UI_THEME_CHOICES = ("system", "light", "dark")
 MIN_MAX_RUNTIME_S = 60
 MAX_MAX_RUNTIME_S = 86400
 DEFAULT_MAX_RUNTIME_S = 14400
@@ -275,6 +276,7 @@ class Planner:
         self.max_concurrent: int | None = None
         self.quality: str | None = None
         self.max_runtime_s: int | None = None
+        self.ui_theme: str = "system"
         self.fresh = 0
         self.air: set[str] = set()
         self.upcoming: set[str] = set()
@@ -372,6 +374,10 @@ class Planner:
                 if raw_runtime is not None:
                     validate_max_runtime_s(raw_runtime)
                 max_runtime_s = raw_runtime
+                raw_theme = data.get("ui_theme", "system")
+                if not isinstance(raw_theme, str) or raw_theme not in UI_THEME_CHOICES:
+                    raise ValueError("ui_theme must be system, light, or dark")
+                ui_theme = raw_theme
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 self.recovery_needed = True
                 self.plan_error = f"{type(exc).__name__}: {exc}"[:200]
@@ -387,6 +393,7 @@ class Planner:
             self.max_concurrent = max_concurrent
             self.quality = quality
             self.max_runtime_s = max_runtime_s
+            self.ui_theme = ui_theme
         changed = False
         for t in self.tasks.values():
             if t.phase in ACTIVE:
@@ -450,6 +457,7 @@ class Planner:
                 "max_concurrent": self.max_concurrent,
                 "quality": self.quality,
                 "max_runtime_s": self.max_runtime_s,
+                "ui_theme": self.ui_theme,
             },
             default=asdict,
             ensure_ascii=False,
@@ -491,6 +499,7 @@ class Planner:
             "max_concurrent": self.max_concurrent,
             "quality": self.quality,
             "max_runtime_s": self.max_runtime_s,
+            "ui_theme": self.ui_theme,
             "fresh": self.fresh,
             "air": set(self.air),
             "upcoming": set(self.upcoming),
@@ -522,6 +531,7 @@ class Planner:
         self.max_concurrent = state["max_concurrent"]
         self.quality = state["quality"]
         self.max_runtime_s = state["max_runtime_s"]
+        self.ui_theme = state["ui_theme"]
         self.fresh = state["fresh"]
         self.air.clear()
         self.air.update(state["air"])
@@ -566,6 +576,7 @@ class Planner:
         max_concurrent: int | None = None,
         quality: object = _UNSET,
         max_runtime_s: object = _UNSET,
+        ui_theme: object = _UNSET,
     ) -> None:
         if type(stay) is not bool:
             raise ValueError("stay 必须是布尔值")
@@ -592,12 +603,19 @@ class Planner:
             new_max_runtime_s = None
         else:
             new_max_runtime_s = validate_max_runtime_s(max_runtime_s)
+        if ui_theme is _UNSET:
+            new_ui_theme = self.ui_theme
+        else:
+            if not isinstance(ui_theme, str) or ui_theme not in UI_THEME_CHOICES:
+                raise ValueError(f"主题模式无效: {ui_theme!r}")
+            new_ui_theme = ui_theme
         if download_threads is not None:
             self.download_threads = download_threads
         if max_concurrent is not None:
             self.max_concurrent = max_concurrent
         self.quality = new_quality
         self.max_runtime_s = new_max_runtime_s
+        self.ui_theme = new_ui_theme
         self.stay = stay
         self.follows = follows_copy
         self.save()

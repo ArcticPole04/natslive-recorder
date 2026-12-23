@@ -1,0 +1,790 @@
+"""Fluent 3 light/dark design token system and QSS builder."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6 import QtCore as C
+from PySide6 import QtGui as G
+from PySide6 import QtWidgets as W
+
+THEME_PREFERENCES = ("system", "light", "dark")
+
+FONT_SANS = (
+    '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", '
+    '"Yu Gothic UI", sans-serif'
+)
+FONT_MONO = '"Cascadia Mono", "Consolas", monospace'
+
+RADIUS = {
+    "control": 6,
+    "card": 8,
+    "dialog": 12,
+    "pill": 999,
+}
+
+SPACE = {
+    1: 4,
+    2: 8,
+    3: 12,
+    4: 16,
+    5: 20,
+    6: 24,
+}
+
+TOKENS: dict[str, dict[str, str]] = {
+    "light": {
+        # Surfaces & strokes
+        "bg-canvas": "#F3F5F7",
+        "bg-layer": "#FFFFFF",
+        "bg-layer-alt": "#FAFBFC",
+        "bg-control": "#FFFFFF",
+        "bg-control-hover": "#F5F7F9",
+        "bg-control-pressed": "#E9EDF0",
+        "bg-selected": "#E6F2F0",
+        "stroke-subtle": "#EDF0F2",
+        "stroke-default": "#E0E5E9",
+        "stroke-strong": "#C6CFD6",
+        # Text
+        "text-primary": "#111B22",
+        "text-secondary": "#4A5B67",
+        "text-tertiary": "#5C6B76",
+        "text-disabled": "#A3B0B9",
+        "text-on-brand": "#FFFFFF",
+        # Brand
+        "brand": "#0F6B63",
+        "brand-hover": "#0B544E",
+        "brand-pressed": "#08443F",
+        "brand-tint": "#E6F2F0",
+        # Status
+        "st-live": "#0F6B63",
+        "st-live-tint": "#E6F2F0",
+        "st-live-dot": "#C4314B",
+        "st-success": "#0E7A48",
+        "st-success-tint": "#E4F4EB",
+        "st-warning": "#9A5B00",
+        "st-warning-tint": "#FDF1DC",
+        "st-danger": "#C22B2B",
+        "st-danger-tint": "#FCE8E8",
+        "st-info": "#3D5A6C",
+        "st-info-tint": "#EDF1F4",
+        "st-neutral": "#5C6B76",
+        "st-neutral-tint": "#F1F3F5",
+    },
+    "dark": {
+        # Surfaces & strokes
+        "bg-canvas": "#14181C",
+        "bg-layer": "#1B2126",
+        "bg-layer-alt": "#212930",
+        "bg-control": "#262F37",
+        "bg-control-hover": "#2E3841",
+        "bg-control-pressed": "#36414B",
+        "bg-selected": "#12312F",
+        "stroke-subtle": "#252E36",
+        "stroke-default": "#2F3A43",
+        "stroke-strong": "#43505B",
+        # Text
+        "text-primary": "#E9EFF3",
+        "text-secondary": "#A6B6C1",
+        "text-tertiary": "#8A99A3",
+        "text-disabled": "#55626C",
+        "text-on-brand": "#04211F",
+        # Brand
+        "brand": "#3CC9BC",
+        "brand-hover": "#55D6CA",
+        "brand-pressed": "#2FB3A7",
+        "brand-tint": "#12312F",
+        # Status
+        "st-live": "#3CC9BC",
+        "st-live-tint": "#12312F",
+        "st-live-dot": "#FF6B7D",
+        "st-success": "#5BD69A",
+        "st-success-tint": "#12301F",
+        "st-warning": "#F0B44C",
+        "st-warning-tint": "#33270F",
+        "st-danger": "#FF7A85",
+        "st-danger-tint": "#3A181C",
+        "st-info": "#8FB3C9",
+        "st-info-tint": "#1B2B34",
+        "st-neutral": "#8A99A3",
+        "st-neutral-tint": "#232B32",
+    },
+}
+
+_ACTIVE_MODE: str = "light"
+_SYSTEM_CALLBACKS: list[Callable[[str], None]] = []
+_SYSTEM_HOOKED: bool = False
+
+
+def normalize_theme_pref(value: object) -> str:
+    if isinstance(value, str) and value in THEME_PREFERENCES:
+        return value
+    return "system"
+
+
+def system_mode() -> str:
+    app = G.QGuiApplication.instance()
+    if app is not None:
+        hints = app.styleHints()
+        if hints is not None and hasattr(hints, "colorScheme"):
+            scheme = hints.colorScheme()
+            if scheme == C.Qt.ColorScheme.Dark:
+                return "dark"
+            if scheme == C.Qt.ColorScheme.Light:
+                return "light"
+    return "light"
+
+
+def resolve_mode(mode: str) -> str:
+    if mode == "dark":
+        return "dark"
+    if mode == "light":
+        return "light"
+    return system_mode()
+
+
+def current_mode() -> str:
+    return _ACTIVE_MODE
+
+
+def token(mode: str, name: str) -> str:
+    resolved = resolve_mode(mode)
+    return TOKENS[resolved][name]
+
+
+def _on_qt_scheme_changed(*_args) -> None:
+    mode = system_mode()
+    for cb in list(_SYSTEM_CALLBACKS):
+        try:
+            cb(mode)
+        except Exception:
+            pass
+
+
+def on_system_change(cb: Callable[[str], None]) -> None:
+    global _SYSTEM_HOOKED
+    if cb not in _SYSTEM_CALLBACKS:
+        _SYSTEM_CALLBACKS.append(cb)
+    if not _SYSTEM_HOOKED:
+        app = G.QGuiApplication.instance()
+        if app is not None:
+            hints = app.styleHints()
+            if hints is not None and hasattr(hints, "colorSchemeChanged"):
+                hints.colorSchemeChanged.connect(_on_qt_scheme_changed)
+                _SYSTEM_HOOKED = True
+
+
+def off_system_change(cb: Callable[[str], None]) -> None:
+    try:
+        _SYSTEM_CALLBACKS.remove(cb)
+    except ValueError:
+        pass
+
+
+def _chevron_url(mode: str) -> str:
+    path = Path(__file__).resolve().parent / "assets" / "icons" / f"chevron_down_{mode}.svg"
+    if path.is_file():
+        return path.as_posix()
+    return ""
+
+
+def build_qss(mode: str) -> str:
+    resolved = resolve_mode(mode)
+    t = TOKENS[resolved]
+    r_ctrl = RADIUS["control"]
+    r_card = RADIUS["card"]
+    r_dlg = RADIUS["dialog"]
+    chevron = _chevron_url(resolved)
+    down_arrow_rule = (
+        f'QComboBox::down-arrow {{ image: url("{chevron}"); width: 14px; height: 14px; }}'
+        if chevron
+        else f'QComboBox::down-arrow {{ width: 10px; height: 10px; }}'
+    )
+
+    return f"""
+QWidget {{
+    font-family: {FONT_SANS};
+    font-size: 13px;
+    color: {t["text-primary"]};
+}}
+QMainWindow, QWidget#root {{
+    background: {t["bg-canvas"]};
+}}
+QDialog {{
+    background: {t["bg-layer"]};
+    border-radius: {r_dlg}px;
+}}
+QFrame#appbar, QFrame#monitor_bar, QFrame#toolbar, QFrame#statusbar {{
+    background: {t["bg-canvas"]};
+    border: none;
+}}
+QFrame#divider {{
+    background: {t["stroke-subtle"]};
+    border: none;
+    max-height: 1px;
+    min-height: 1px;
+}}
+QFrame#sheet, QWidget#side, QScrollArea {{
+    background: {t["bg-layer"]};
+    border: none;
+}}
+QFrame#sheet {{
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_card}px;
+}}
+QFrame#nav_capsule {{
+    background: {t["bg-layer-alt"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: 18px;
+}}
+QFrame#card, QFrame#metric_card, QFrame#task_card {{
+    background: {t["bg-layer"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_card}px;
+}}
+QFrame#metric_card:hover {{
+    border-color: {t["stroke-strong"]};
+    background: {t["bg-layer-alt"]};
+}}
+QFrame#metric_card[danger="true"] {{
+    border: 1px solid {t["st-danger"]};
+    background: {t["st-danger-tint"]};
+}}
+QFrame#info_banner {{
+    background: {t["st-info-tint"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_ctrl}px;
+}}
+QFrame#info_banner[accent="brand"] {{
+    background: {t["brand-tint"]};
+    border: 1px solid {t["stroke-default"]};
+}}
+QFrame#advanced_panel {{
+    background: {t["bg-layer-alt"]};
+    border: 1px solid {t["stroke-subtle"]};
+    border-radius: {r_ctrl}px;
+}}
+QFrame#inspector_actions {{
+    background: {t["bg-layer"]};
+    border-top: 1px solid {t["stroke-subtle"]};
+}}
+QFrame#dialog_header {{
+    background: {t["bg-layer"]};
+    border-bottom: 1px solid {t["stroke-subtle"]};
+}}
+QFrame#dialog_footer {{
+    background: {t["bg-layer-alt"]};
+    border-top: 1px solid {t["stroke-subtle"]};
+}}
+QFrame#dialog_nav {{
+    background: {t["bg-layer-alt"]};
+    border-right: 1px solid {t["stroke-subtle"]};
+}}
+QLabel {{
+    background: transparent;
+    color: {t["text-primary"]};
+}}
+QLabel#logo {{
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: {t["text-primary"]};
+}}
+QLabel#headline {{
+    font-size: 18px;
+    font-weight: 600;
+    color: {t["text-primary"]};
+}}
+QLabel#subtitle {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {t["text-primary"]};
+}}
+QLabel#section_title {{
+    font-size: 12px;
+    font-weight: 600;
+    color: {t["text-tertiary"]};
+}}
+QLabel#muted {{
+    color: {t["text-secondary"]};
+    font-size: 12px;
+}}
+QLabel#tertiary {{
+    color: {t["text-tertiary"]};
+    font-size: 12px;
+}}
+QLabel#mono {{
+    font-family: {FONT_MONO};
+    font-size: 12px;
+    color: {t["text-secondary"]};
+}}
+QLabel#metric_label {{
+    font-size: 12px;
+    font-weight: 400;
+    color: {t["text-secondary"]};
+}}
+QLabel#metric_value {{
+    font-family: {FONT_MONO};
+    font-size: 24px;
+    font-weight: 600;
+    color: {t["text-primary"]};
+}}
+QLabel#metric_value[danger="true"] {{
+    color: {t["st-danger"]};
+}}
+QLabel#teal {{
+    color: {t["brand"]};
+    font-weight: 600;
+}}
+QLabel#alert {{
+    color: {t["st-danger"]};
+    font-weight: 600;
+}}
+QLabel#tz_tag {{
+    background: {t["bg-layer-alt"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: {t["text-tertiary"]};
+}}
+QLabel#empty_title {{
+    font-size: 15px;
+    font-weight: 600;
+    color: {t["text-primary"]};
+}}
+QLabel#empty_desc {{
+    font-size: 13px;
+    color: {t["text-secondary"]};
+}}
+
+/* Buttons */
+QPushButton {{
+    border: 1px solid {t["stroke-default"]};
+    background: {t["bg-control"]};
+    color: {t["text-primary"]};
+    border-radius: {r_ctrl}px;
+    min-height: 20px;
+    padding: 5px 12px;
+    font-weight: 500;
+}}
+QPushButton:hover {{
+    background: {t["bg-control-hover"]};
+    border-color: {t["stroke-strong"]};
+}}
+QPushButton:pressed {{
+    background: {t["bg-control-pressed"]};
+}}
+QPushButton:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+QPushButton:focus {{
+    border: 2px solid {t["brand"]};
+}}
+
+QPushButton#primary {{
+    background: {t["brand"]};
+    color: {t["text-on-brand"]};
+    border: 1px solid {t["brand"]};
+    font-weight: 600;
+    padding: 6px 16px;
+}}
+QPushButton#primary:hover {{
+    background: {t["brand-hover"]};
+    border-color: {t["brand-hover"]};
+}}
+QPushButton#primary:pressed {{
+    background: {t["brand-pressed"]};
+    border-color: {t["brand-pressed"]};
+}}
+QPushButton#primary:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+
+QPushButton#subtle {{
+    background: transparent;
+    border: 1px solid transparent;
+    color: {t["text-secondary"]};
+    padding: 5px 10px;
+}}
+QPushButton#subtle:hover {{
+    background: {t["bg-control-hover"]};
+    color: {t["text-primary"]};
+}}
+QPushButton#subtle:pressed {{
+    background: {t["bg-control-pressed"]};
+}}
+QPushButton#subtle:disabled {{
+    color: {t["text-disabled"]};
+    background: transparent;
+}}
+
+QPushButton#danger {{
+    background: {t["bg-control"]};
+    border: 1px solid {t["st-danger"]};
+    color: {t["st-danger"]};
+    font-weight: 600;
+}}
+QPushButton#danger:hover {{
+    background: {t["st-danger-tint"]};
+}}
+QPushButton#danger:pressed {{
+    background: {t["st-danger"]};
+    color: {t["text-on-brand"]};
+}}
+QPushButton#danger:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+
+QPushButton#tab {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 14px;
+    padding: 4px 12px;
+    min-height: 20px;
+    color: {t["text-secondary"]};
+    font-weight: 500;
+}}
+QPushButton#tab:hover {{
+    color: {t["text-primary"]};
+    background: {t["bg-control-hover"]};
+}}
+QPushButton#tab:checked {{
+    background: {t["bg-layer"]};
+    border: 1px solid {t["stroke-default"]};
+    color: {t["text-primary"]};
+    font-weight: 600;
+}}
+
+QPushButton#auth_pill {{
+    background: {t["bg-layer"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: 15px;
+    padding: 4px 12px;
+    color: {t["text-primary"]};
+    font-weight: 500;
+}}
+QPushButton#auth_pill:hover {{
+    background: {t["bg-control-hover"]};
+    border-color: {t["stroke-strong"]};
+}}
+QPushButton#auth_pill:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+
+QPushButton#advanced_toggle {{
+    background: transparent;
+    border: 1px solid transparent;
+    color: {t["text-secondary"]};
+    text-align: left;
+    padding: 4px 8px;
+    font-size: 12px;
+}}
+QPushButton#advanced_toggle:hover {{
+    background: {t["bg-control-hover"]};
+    color: {t["text-primary"]};
+}}
+
+QPushButton#nav_item {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_ctrl}px;
+    text-align: left;
+    padding: 7px 12px;
+    color: {t["text-secondary"]};
+}}
+QPushButton#nav_item:hover {{
+    background: {t["bg-control-hover"]};
+    color: {t["text-primary"]};
+}}
+QPushButton#nav_item:checked {{
+    background: {t["brand-tint"]};
+    color: {t["brand"]};
+    font-weight: 600;
+}}
+
+QPushButton#icon_btn {{
+    background: transparent;
+    border: none;
+    border-radius: {r_ctrl}px;
+    padding: 4px;
+    min-height: 20px;
+    min-width: 20px;
+}}
+QPushButton#icon_btn:hover {{
+    background: {t["bg-control-hover"]};
+}}
+
+/* Inputs, Combos, SpinBoxes */
+QLineEdit, QComboBox, QSpinBox {{
+    border: 1px solid {t["stroke-default"]};
+    background: {t["bg-control"]};
+    color: {t["text-primary"]};
+    border-radius: {r_ctrl}px;
+    min-height: 20px;
+    padding: 5px 10px;
+    selection-background-color: {t["brand"]};
+    selection-color: {t["text-on-brand"]};
+}}
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{
+    border-color: {t["stroke-strong"]};
+    background: {t["bg-control-hover"]};
+}}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
+    border: 2px solid {t["brand"]};
+    background: {t["bg-control"]};
+}}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 26px;
+    border: none;
+}}
+{down_arrow_rule}
+QComboBox QAbstractItemView {{
+    background: {t["bg-layer"]};
+    color: {t["text-primary"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_ctrl}px;
+    selection-background-color: {t["bg-selected"]};
+    selection-color: {t["text-primary"]};
+    outline: 0;
+    padding: 4px;
+}}
+
+/* Filter chip checkbox */
+QCheckBox {{
+    spacing: 8px;
+    min-height: 28px;
+    color: {t["text-primary"]};
+}}
+QCheckBox:disabled {{
+    color: {t["text-disabled"]};
+}}
+QCheckBox#filter_chip {{
+    border: 1px solid {t["stroke-default"]};
+    background: {t["bg-control"]};
+    color: {t["text-secondary"]};
+    border-radius: 15px;
+    padding: 4px 12px;
+    min-height: 22px;
+    font-weight: 500;
+}}
+QCheckBox#filter_chip:hover {{
+    border-color: {t["stroke-strong"]};
+    background: {t["bg-control-hover"]};
+    color: {t["text-primary"]};
+}}
+QCheckBox#filter_chip:checked {{
+    background: {t["brand-tint"]};
+    border-color: {t["brand"]};
+    color: {t["brand"]};
+    font-weight: 600;
+}}
+QCheckBox#filter_chip::indicator {{
+    width: 0px;
+    height: 0px;
+}}
+
+/* Table & List */
+QTableWidget, QListWidget {{
+    border: none;
+    background: {t["bg-layer"]};
+    color: {t["text-primary"]};
+    selection-background-color: {t["bg-selected"]};
+    selection-color: {t["text-primary"]};
+    outline: 0;
+}}
+QTableWidget::item {{
+    padding: 6px 10px;
+    border-bottom: 1px solid {t["stroke-subtle"]};
+}}
+QTableWidget::item:hover:!selected {{
+    background: {t["bg-layer-alt"]};
+}}
+QTableWidget::item:selected {{
+    background: {t["bg-selected"]};
+    color: {t["text-primary"]};
+}}
+QListWidget::item {{
+    padding: 7px 10px;
+    border-bottom: 1px solid {t["stroke-subtle"]};
+    border-radius: 4px;
+}}
+QListWidget::item:hover:!selected {{
+    background: {t["bg-layer-alt"]};
+}}
+QListWidget::item:selected {{
+    background: {t["bg-selected"]};
+    color: {t["text-primary"]};
+}}
+QHeaderView::section {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-secondary"]};
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border: none;
+    border-bottom: 1px solid {t["stroke-default"]};
+}}
+QSplitter::handle {{
+    background: transparent;
+}}
+QTextEdit {{
+    border: 1px solid {t["stroke-subtle"]};
+    border-radius: {r_ctrl}px;
+    background: {t["bg-layer-alt"]};
+    color: {t["text-primary"]};
+    padding: 8px 10px;
+    selection-background-color: {t["brand"]};
+    selection-color: {t["text-on-brand"]};
+}}
+
+/* Menus */
+QMenu {{
+    background: {t["bg-layer"]};
+    color: {t["text-primary"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_card}px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 7px 16px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background: {t["bg-selected"]};
+    color: {t["text-primary"]};
+}}
+QMenu::item:disabled {{
+    color: {t["text-disabled"]};
+}}
+QMenu::separator {{
+    height: 1px;
+    background: {t["stroke-subtle"]};
+    margin: 4px 8px;
+}}
+
+/* QMessageBox unified theme */
+QMessageBox {{
+    background: {t["bg-layer"]};
+    color: {t["text-primary"]};
+}}
+QMessageBox QLabel {{
+    color: {t["text-primary"]};
+    font-size: 13px;
+}}
+QMessageBox QPushButton {{
+    min-width: 76px;
+    min-height: 22px;
+    padding: 5px 14px;
+}}
+
+/* Scrollbars */
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 2px 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {t["stroke-strong"]};
+    border-radius: 4px;
+    min-height: 28px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {t["text-tertiary"]};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+    height: 0px;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 0 2px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {t["stroke-strong"]};
+    border-radius: 4px;
+    min-width: 28px;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
+    width: 0px;
+}}
+
+/* ToolTip */
+QToolTip {{
+    background: {t["bg-layer"]};
+    color: {t["text-primary"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_ctrl}px;
+    padding: 5px 8px;
+    font-size: 12px;
+}}
+"""
+
+
+def _build_palette(mode: str) -> G.QPalette:
+    t = TOKENS[resolve_mode(mode)]
+    pal = G.QPalette()
+    pal.setColor(G.QPalette.Window, G.QColor(t["bg-canvas"]))
+    pal.setColor(G.QPalette.WindowText, G.QColor(t["text-primary"]))
+    pal.setColor(G.QPalette.Base, G.QColor(t["bg-layer"]))
+    pal.setColor(G.QPalette.AlternateBase, G.QColor(t["bg-layer-alt"]))
+    pal.setColor(G.QPalette.Text, G.QColor(t["text-primary"]))
+    pal.setColor(G.QPalette.Button, G.QColor(t["bg-control"]))
+    pal.setColor(G.QPalette.ButtonText, G.QColor(t["text-primary"]))
+    pal.setColor(G.QPalette.Highlight, G.QColor(t["brand"]))
+    pal.setColor(G.QPalette.HighlightedText, G.QColor(t["text-on-brand"]))
+    pal.setColor(G.QPalette.PlaceholderText, G.QColor(t["text-tertiary"]))
+    pal.setColor(G.QPalette.ToolTipBase, G.QColor(t["bg-layer"]))
+    pal.setColor(G.QPalette.ToolTipText, G.QColor(t["text-primary"]))
+    pal.setColor(G.QPalette.Disabled, G.QPalette.Text, G.QColor(t["text-disabled"]))
+    pal.setColor(G.QPalette.Disabled, G.QPalette.ButtonText, G.QColor(t["text-disabled"]))
+    pal.setColor(G.QPalette.Disabled, G.QPalette.WindowText, G.QColor(t["text-disabled"]))
+    return pal
+
+
+def apply_theme(app: W.QApplication | None, mode: str) -> str:
+    global _ACTIVE_MODE
+    resolved = resolve_mode(mode)
+    _ACTIVE_MODE = resolved
+    if app is not None:
+        app.setPalette(_build_palette(resolved))
+        app.setStyleSheet(build_qss(resolved))
+    return resolved
+
+
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+    def lin(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1 = _relative_luminance(fg_hex)
+    l2 = _relative_luminance(bg_hex)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
