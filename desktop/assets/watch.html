@@ -6,41 +6,78 @@
 <title>NATSLIVE 本地实时观看</title>
 <style>
   :root {
-    --bg: #0b1014;
-    --panel: #131c23;
-    --panel-2: #19252e;
-    --border: #263845;
-    --text: #e6f0f5;
-    --muted: #8ea5b4;
-    --accent: #10a396;
-    --accent-hi: #19c3b4;
-    --danger: #e2554c;
+    --bg-canvas: #14181C;
+    --bg-layer: #1B2126;
+    --bg-layer-alt: #212930;
+    --bg-control: #262F37;
+    --bg-control-hover: #2E3841;
+    --stroke-subtle: #252E36;
+    --stroke-default: #2F3A43;
+    --stroke-strong: #43505B;
+    --text-primary: #E9EFF3;
+    --text-secondary: #A6B6C1;
+    --text-tertiary: #8A99A3;
+    --text-on-brand: #04211F;
+    --brand: #3CC9BC;
+    --brand-hover: #55D6CA;
+    --brand-tint: #12312F;
+    --st-live-dot: #FF6B7D;
+    --st-danger: #FF7A85;
+    --st-danger-tint: #3A181C;
+    --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", monospace;
+    --radius-control: 6px;
+    --radius-card: 8px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg-canvas: #F3F5F7;
+      --bg-layer: #FFFFFF;
+      --bg-layer-alt: #FAFBFC;
+      --bg-control: #FFFFFF;
+      --bg-control-hover: #F5F7F9;
+      --stroke-subtle: #EDF0F2;
+      --stroke-default: #E0E5E9;
+      --stroke-strong: #C6CFD6;
+      --text-primary: #111B22;
+      --text-secondary: #4A5B67;
+      --text-tertiary: #5C6B76;
+      --text-on-brand: #FFFFFF;
+      --brand: #0F6B63;
+      --brand-hover: #0B544E;
+      --brand-tint: #E6F2F0;
+      --st-live-dot: #C4314B;
+      --st-danger: #C22B2B;
+      --st-danger-tint: #FCE8E8;
+    }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
-    background: var(--bg); color: var(--text);
-    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg-canvas); color: var(--text-primary);
+    font-family: var(--font-sans);
     overflow: hidden;
   }
   .app { display: flex; flex-direction: column; width: 100%; height: 100%; }
   .topbar {
     display: flex; align-items: center; gap: 10px; padding: 8px 14px;
-    background: var(--panel); border-bottom: 1px solid var(--border);
-    min-height: 46px; flex-wrap: wrap;
+    background: var(--bg-layer); border-bottom: 1px solid var(--stroke-default);
+    min-height: 48px; flex-wrap: wrap;
   }
-  .brand { font-weight: 700; letter-spacing: .5px; color: var(--accent-hi); font-size: 14px; display: flex; align-items: center; gap: 6px; }
-  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 8px var(--danger); }
-  .ep-title { font-size: 13px; color: var(--text); max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand { font-weight: 700; letter-spacing: .5px; color: var(--brand); font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--st-live-dot); box-shadow: 0 0 8px var(--st-live-dot); }
+  .ep-title { font-size: 13px; color: var(--text-primary); max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .spacer { flex: 1; }
   .group { display: flex; align-items: center; gap: 6px; }
   select, button {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    background: var(--bg-control); color: var(--text-primary); border: 1px solid var(--stroke-default);
+    border-radius: var(--radius-control); padding: 5px 10px; font-size: 12px; cursor: pointer;
+    font-family: var(--font-sans);
   }
-  button:hover, select:hover { border-color: var(--accent); background: #1e2e39; }
-  button.active { background: var(--accent); border-color: var(--accent-hi); color: #041b19; font-weight: 700; }
-  button.warn { border-color: #a8483f; color: #ffaea8; }
+  button:hover, select:hover { border-color: var(--stroke-strong); background: var(--bg-control-hover); }
+  button.active { background: var(--brand); border-color: var(--brand); color: var(--text-on-brand); font-weight: 600; }
+  button.active:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
+  button.warn { border-color: var(--st-danger); color: var(--st-danger); background: var(--st-danger-tint); }
   .stage {
     flex: 1; min-height: 0; position: relative;
     display: flex; align-items: center; justify-content: center;
@@ -54,16 +91,16 @@
   .stage.layout-pip .slot-a { width: 100%; height: 100%; }
   .stage.layout-pip .slot-b {
     position: absolute; right: 20px; bottom: 20px; width: min(26vw, 280px); height: min(44vh, 420px);
-    z-index: 20; box-shadow: 0 12px 32px rgba(0,0,0,.7); border: 2px solid var(--accent);
+    z-index: 20; box-shadow: 0 12px 32px rgba(0,0,0,.7); border: 2px solid var(--brand);
   }
   .stage.layout-pip.pip-tl .slot-b { left: 20px; top: 20px; right: auto; bottom: auto; }
   .stage.layout-pip.pip-tr .slot-b { right: 20px; top: 20px; left: auto; bottom: auto; }
   .stage.layout-pip.pip-bl .slot-b { left: 20px; bottom: 20px; right: auto; top: auto; }
   .slot {
-    position: relative; background: #05080b; border: 1px solid var(--border);
-    border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    position: relative; background: #05080b; border: 1px solid var(--stroke-default);
+    border-radius: var(--radius-card); overflow: hidden; display: flex; align-items: center; justify-content: center;
   }
-  .slot.audio-focus { border-color: var(--accent); }
+  .slot.audio-focus { border-color: var(--brand); }
   .slot video {
     width: 100%; height: 100%; object-fit: contain; background: #000;
   }
@@ -72,41 +109,43 @@
     display: flex; align-items: center; gap: 6px; pointer-events: none; z-index: 5;
   }
   .badge {
-    background: rgba(11,16,20,.78); border: 1px solid rgba(255,255,255,.12);
-    padding: 3px 8px; border-radius: 999px; font-size: 11px; color: var(--text);
+    background: rgba(20,24,28,.82); border: 1px solid rgba(255,255,255,.14);
+    padding: 3px 8px; border-radius: 999px; font-size: 11px; color: #E9EFF3;
     backdrop-filter: blur(4px); pointer-events: auto;
   }
-  .badge.live { border-color: rgba(226,85,76,.7); color: #ffbbb6; }
+  .badge.live { border-color: var(--st-live-dot); color: #FF7A85; }
   .slot-hud-bottom {
     position: absolute; bottom: 8px; left: 8px; right: 8px;
     display: flex; align-items: center; gap: 6px; z-index: 5;
     opacity: .92;
   }
   .slot-btn {
-    background: rgba(11,16,20,.82); border: 1px solid rgba(255,255,255,.18);
-    color: var(--text); padding: 4px 8px; border-radius: 6px; font-size: 11px;
+    background: rgba(20,24,28,.84); border: 1px solid rgba(255,255,255,.18);
+    color: #E9EFF3; padding: 4px 8px; border-radius: var(--radius-control); font-size: 11px;
   }
-  .slot-btn.sound-on { border-color: var(--accent-hi); color: var(--accent-hi); }
+  .slot-btn.sound-on { border-color: var(--brand); color: var(--brand); }
+  .vol-slider { width: 72px; accent-color: var(--brand); }
   .slot-status {
     position: absolute; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 8px;
-    background: rgba(5,8,11,.76); color: var(--muted); font-size: 13px; text-align: center;
+    background: rgba(5,8,11,.78); color: #A6B6C1; font-size: 13px; text-align: center;
     padding: 16px; z-index: 4;
   }
   .slot-status.hidden { display: none; }
   .controls {
     display: flex; align-items: center; gap: 10px; padding: 8px 14px;
-    background: var(--panel); border-top: 1px solid var(--border);
+    background: var(--bg-layer); border-top: 1px solid var(--stroke-default);
   }
-  .scrubber { flex: 1; accent-color: var(--accent-hi); cursor: pointer; }
-  .time-readout { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 126px; text-align: right; }
+  .scrubber { flex: 1; accent-color: var(--brand); cursor: pointer; }
+  .time-readout { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; min-width: 126px; text-align: right; }
   .empty-banner {
     position: absolute; inset: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 10px; color: var(--muted);
-    background: var(--bg); z-index: 30;
+    align-items: center; justify-content: center; gap: 10px; color: var(--text-secondary);
+    background: var(--bg-canvas); z-index: 30;
   }
+  .empty-banner-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
   .empty-banner.hidden { display: none; }
-  .hint { font-size: 11px; color: var(--muted); }
+  .hint { font-size: 11px; color: var(--text-secondary); }
 </style>
 </head>
 <body>
@@ -136,7 +175,7 @@
 
   <main class="stage layout-single" id="stage">
     <div class="empty-banner" id="emptyBanner">
-      <div style="font-size:15px;color:#e6f0f5;">当前没有正在进行的直播录制</div>
+      <div class="empty-banner-title">当前没有正在进行的直播录制</div>
       <div class="hint">仅直播录制（phase=live）支持实时观看；回放补录请在下载完成后通过「查看录制素材」播放。</div>
     </div>
 
@@ -149,7 +188,7 @@
       <div class="slot-status" id="statusA">等待首个分片写入…</div>
       <div class="slot-hud-bottom">
         <button class="slot-btn sound-on" id="audioA">声音: 开</button>
-        <input id="volA" type="range" min="0" max="1" step="0.05" value="1" style="width:72px;accent-color:#19c3b4;">
+        <input id="volA" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1">
         <div class="spacer"></div>
         <button class="slot-btn" id="pipWinA" title="浏览器画中画悬浮窗">悬浮小窗</button>
       </div>
@@ -164,7 +203,7 @@
       <div class="slot-status" id="statusB">未选择第二镜头</div>
       <div class="slot-hud-bottom">
         <button class="slot-btn" id="audioB">声音: 静音</button>
-        <input id="volB" type="range" min="0" max="1" step="0.05" value="1" style="width:72px;accent-color:#19c3b4;">
+        <input id="volB" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1">
         <div class="spacer"></div>
         <button class="slot-btn" id="pipCornerBtn" title="切换画中画角落" style="display:none;">切角</button>
         <button class="slot-btn" id="swapQuickB" title="点此切为主画面">切为主画面</button>

@@ -13,6 +13,7 @@ from PySide6 import QtNetwork as N
 from PySide6 import QtWidgets as W
 
 from .core import Episode, Planner
+from .theme import apply_theme
 from .window import Window
 
 
@@ -133,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         planner = Planner(directory / "plan.json")
         if args.preview:
             preview(planner, int(time.time()))
+        apply_theme(app, planner.ui_theme)
         window = Window(planner, offline=args.preview)
         guard.activated.connect(window.restore)
         app.aboutToQuit.connect(window.shutdown_runtime)
