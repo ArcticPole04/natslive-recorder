@@ -21,7 +21,7 @@ ON_AIR_LIMIT = 30
 SCHEDULED_LIMIT = 50
 
 QUERY = (
-    f"{{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {ON_AIR_LIMIT}) {{ edges {{ node {{ id title startedAt startsAt }} }} }}\n"
+    f"{{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {ON_AIR_LIMIT}) {{ edges {{ node {{ id title startedAt startsAt liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
     f" scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {SCHEDULED_LIMIT}) {{ edges {{ node {{ id title startsAt }} }} }} }}"
 )
 
@@ -43,6 +43,7 @@ LIVE_ESTIMATE_SECONDS = 3600
 
 _EID_RE = re.compile(r"[1-9][0-9]{0,14}")
 _EPISODE_PATH_RE = re.compile(r"/episodes/([1-9][0-9]{0,14})/?")
+_CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _OFFICIAL_HOSTS = ("natslive.jp", "www.natslive.jp")
 
 
@@ -106,9 +107,15 @@ def _normalized_cameras(items: object) -> list[str]:
         url = item.get("streamingUrl") or item.get("streaming_url")
         if not isinstance(url, str) or not url.strip():
             continue
-        cam = str(item.get("streamingType") or item.get("streaming_type") or "unknown")
-        cam = cam.casefold().replace("_", "-")
-        if cam and cam not in cameras:
+        raw_type = item.get("streamingType")
+        if raw_type is None:
+            raw_type = item.get("streaming_type")
+        if not isinstance(raw_type, str) or not raw_type.strip():
+            continue
+        cam = raw_type.strip().casefold().replace("_", "-")
+        if not _CAMERA_RE.fullmatch(cam) or cam == "unknown":
+            continue
+        if cam not in cameras:
             cameras.append(cam)
     return cameras
 
@@ -163,6 +170,7 @@ def lookup_episode(client: object, raw_ref: str) -> dict:
     is_ended = ended is not None and ended <= now_ts
     has_live = bool(live_cameras) and not is_ended
     has_archive = bool(archive_cameras)
+    episode_cameras = tuple(live_cameras if has_live else archive_cameras)
     started = _node_timestamp(node.get("startedAt"))
     if started is None:
         started = _node_timestamp(node.get("startsAt"))
@@ -186,7 +194,9 @@ def lookup_episode(client: object, raw_ref: str) -> dict:
         end = start + LIVE_ESTIMATE_SECONDS
     title = str(node.get("title") or "标题待公布")[:250]
     return {
-        "episode": Episode(eid, title, "", "", "", start, end, gid, live=has_live),
+        "episode": Episode(
+            eid, title, "", "", "", start, end, gid, live=has_live, cameras=episode_cameras
+        ),
         "has_live": has_live,
         "has_archive": has_archive,
         "live_cameras": live_cameras,
@@ -219,6 +229,7 @@ def parse_with_meta(data: dict) -> tuple[list[Episode], dict]:
             if not re.fullmatch(r"[1-9][0-9]{0,14}", eid):
                 raise ValueError("无效场次")
             start = stamp(node.get("startedAt") or node["startsAt"])
+            node_cameras = tuple(_normalized_cameras(node.get("liveStreamings")))
             by_id[eid] = Episode(
                 eid,
                 str(node.get("title") or "标题待公布")[:250],
@@ -229,6 +240,7 @@ def parse_with_meta(data: dict) -> tuple[list[Episode], dict]:
                 start + LIVE_ESTIMATE_SECONDS,
                 gid,
                 live,
+                node_cameras,
             )
     meta = {
         "on_air_count": counts["onAirEpisodes"],

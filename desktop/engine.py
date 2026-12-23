@@ -10,7 +10,13 @@ from pathlib import Path
 from recorder import cli
 from recorder.ledger import Busy
 
-from .core import SECONDARY_CAMERA, Episode, Result
+from .core import (
+    SECONDARY_CAMERA,
+    Episode,
+    Result,
+    validate_max_runtime_s,
+    validate_quality,
+)
 
 _CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 
@@ -77,7 +83,11 @@ def record(
     *,
     camera: str = "main",
     on_camera=None,
+    quality: str = "best",
+    max_runtime_s: int | float | None = None,
 ) -> Result:
+    quality = validate_quality(quality)
+    max_runtime_s = validate_max_runtime_s(max_runtime_s, allow_none=True)
     if cancel.is_set():
         return Result("INTERRUPTED", "已停止")
     cfg_limit = int(cfg.get("supervisor", {}).get("max_concurrent", 2))
@@ -128,7 +138,8 @@ def record(
             client=source,
             on_start=started,
             on_event=on_event,
-            quality="best",
+            quality=quality,
+            max_runtime_s=max_runtime_s,
             preferred=preferred,
         )
     except Busy:

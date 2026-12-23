@@ -1633,7 +1633,9 @@ class P03WindowSettingsTests(unittest.TestCase):
 
         # Plan override takes precedence over cfg without calling _load_p1_config.
         p2 = Planner(self.root / "plan_prod2.json")
-        p2.update_settings(False, [], max_concurrent=6, download_threads=3)
+        p2.update_settings(
+            False, [], max_concurrent=6, download_threads=3, max_runtime_s=7200
+        )
         win2 = self._prod_window(p2)
         called = []
         seen = []

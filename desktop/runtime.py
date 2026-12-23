@@ -20,7 +20,15 @@ from recorder import cli
 from recorder.credential import CredentialError, inspect_auth_file
 from recorder.doctor import nearest_existing_dir
 
-from .core import Planner, Result, capacity, power_plan, task_camera, task_episode_id
+from .core import (
+    Planner,
+    Result,
+    capacity,
+    normalize_cfg_max_runtime_s,
+    power_plan,
+    task_camera,
+    task_episode_id,
+)
 from .engine import record
 from .source import details, fetch_with_meta, probe_episode_state
 from .windows import Power
@@ -396,6 +404,8 @@ class Runtime:
             stop = threading.Event()
             self.running[k] = stop
             self.task_started[k] = now
+            eff_quality = p.effective_quality(p.tasks[k])
+            eff_max_runtime_s = p.effective_max_runtime_s(p.tasks[k])
 
             def notify(path: Path, key: str = k) -> None:
                 self.events.put(("folder", key, path))
@@ -406,7 +416,7 @@ class Runtime:
             def on_camera(resolved: str, key: str = k) -> None:
                 self.events.put(("camera", key, resolved))
 
-            def _effective_cfg() -> dict:
+            def _effective_cfg(max_runtime_s=eff_max_runtime_s) -> dict:
                 base = dict(self.cfg) if isinstance(self.cfg, dict) else {}
                 raw_sup = base.get("supervisor")
                 sup = dict(raw_sup) if isinstance(raw_sup, dict) else {}
@@ -417,6 +427,12 @@ class Runtime:
                 eff_mc = self._configured_max_concurrent()
                 if eff_mc is not None:
                     sup["max_concurrent"] = eff_mc
+                if max_runtime_s is not None:
+                    sup["max_runtime_s"] = max_runtime_s
+                elif "max_runtime_s" in sup:
+                    sup["max_runtime_s"] = normalize_cfg_max_runtime_s(
+                        sup["max_runtime_s"]
+                    )
                 base["supervisor"] = sup
                 return base
 
@@ -435,6 +451,8 @@ class Runtime:
                 ev=on_rec_event,
                 cm=cam,
                 oc=on_camera,
+                q=eff_quality,
+                mr=eff_max_runtime_s,
             ):
                 target_fn = (
                     record.side_effect
@@ -455,6 +473,10 @@ class Runtime:
                     kwargs["camera"] = cm
                 if "on_camera" in params or has_varkw:
                     kwargs["on_camera"] = oc
+                if "quality" in params or has_varkw:
+                    kwargs["quality"] = q
+                if mr is not None and ("max_runtime_s" in params or has_varkw):
+                    kwargs["max_runtime_s"] = mr
                 return record(ep, rk, sl, st, cf, cl, nt, **kwargs)
 
             background(self.events, "finish", k, _run_record)

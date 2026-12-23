@@ -6,6 +6,7 @@ import copy
 import ctypes
 import functools
 import json
+import math
 import os
 import re
 import time
@@ -21,7 +22,49 @@ from recorder.util import sha256_file
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CAMERA_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_QUALITY_RE = re.compile(r"^(?:best|[1-9][0-9]{1,3}p)$")
 SECONDARY_CAMERA = "secondary"
+QUALITY_CHOICES = ("best", "1080p", "720p", "480p", "360p")
+MIN_MAX_RUNTIME_S = 60
+MAX_MAX_RUNTIME_S = 86400
+DEFAULT_MAX_RUNTIME_S = 14400
+_UNSET = object()
+
+
+def validate_quality(value: object, *, allow_none: bool = False) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("画质无效")
+    if not isinstance(value, str) or not _QUALITY_RE.fullmatch(value):
+        raise ValueError(f"画质无效: {value!r}")
+    return value
+
+
+def validate_max_runtime_s(value: object, *, allow_none: bool = False) -> int | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("录制时长上限无效")
+    if type(value) is not int or not (MIN_MAX_RUNTIME_S <= value <= MAX_MAX_RUNTIME_S):
+        raise ValueError(f"录制时长上限无效: {value!r}")
+    return value
+
+
+def normalize_cfg_max_runtime_s(
+    raw: object, default: int = DEFAULT_MAX_RUNTIME_S
+) -> int:
+    if type(raw) is int and MIN_MAX_RUNTIME_S <= raw <= MAX_MAX_RUNTIME_S:
+        return raw
+    if (
+        type(raw) is float
+        and math.isfinite(raw)
+        and raw.is_integer()
+        and MIN_MAX_RUNTIME_S <= int(raw) <= MAX_MAX_RUNTIME_S
+    ):
+        return int(raw)
+    return default
+
 _MIN_VALID_EPOCH = 86_400
 _MAX_VALID_EPOCH = 4_102_444_800
 
@@ -109,6 +152,7 @@ class Episode:
     end: int
     gid: str = ""
     live: bool = False
+    cameras: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +184,14 @@ class Task:
     pending_check_mode: str = ""
     camera: str = "main"
     resolved_camera: str = ""
+    quality: str | None = None
+    max_runtime_s: int | None = None
+
+
+def is_protected_task(task: Task | None) -> bool:
+    if task is None:
+        return False
+    return task.phase in ("live", "vod", "done") or bool(task.pending_check_run)
 
 
 STATUS = {
@@ -221,6 +273,8 @@ class Planner:
         self.tip = False
         self.download_threads: int | None = None
         self.max_concurrent: int | None = None
+        self.quality: str | None = None
+        self.max_runtime_s: int | None = None
         self.fresh = 0
         self.air: set[str] = set()
         self.upcoming: set[str] = set()
@@ -240,6 +294,21 @@ class Planner:
                 if not isinstance(data, dict):
                     raise ValueError("plan root must be a JSON object")
                 episodes = {k: Episode(**v) for k, v in data.get("episodes", {}).items()}
+                for ep_k, ep in episodes.items():
+                    raw_cams = ep.cameras
+                    if not isinstance(raw_cams, (list, tuple)):
+                        raise ValueError("episode cameras must be a list")
+                    cams: list[str] = []
+                    for raw_cam in raw_cams:
+                        if (
+                            not isinstance(raw_cam, str)
+                            or not _CAMERA_RE.fullmatch(raw_cam)
+                            or raw_cam == "unknown"
+                        ):
+                            raise ValueError("episode camera invalid")
+                        if raw_cam not in cams:
+                            cams.append(raw_cam)
+                    episodes[ep_k] = replace(ep, cameras=tuple(cams))
                 tasks = {k: Task(**v) for k, v in data.get("tasks", {}).items()}
                 follows = data.get("follows", [])
                 notices = data.get("notices", [])
@@ -277,6 +346,10 @@ class Planner:
                             raise ValueError("explicit camera task resolved_camera mismatch")
                     if type(task.camera_retries) is not int or task.camera_retries < 0:
                         raise ValueError("task camera_retries must be non-negative int")
+                    if task.quality is not None:
+                        validate_quality(task.quality)
+                    if task.max_runtime_s is not None:
+                        validate_max_runtime_s(task.max_runtime_s)
                     if k != task_key(task_episode_id(k), task.camera):
                         raise ValueError("task key does not match camera")
                 stay = data.get("stay", False)
@@ -291,6 +364,14 @@ class Planner:
                     if type(raw_mc) is not int or not (1 <= raw_mc <= 8):
                         raise ValueError("max_concurrent must be int in 1..8 or null")
                 max_concurrent = raw_mc
+                raw_quality = data.get("quality")
+                if raw_quality is not None:
+                    validate_quality(raw_quality)
+                quality = raw_quality
+                raw_runtime = data.get("max_runtime_s")
+                if raw_runtime is not None:
+                    validate_max_runtime_s(raw_runtime)
+                max_runtime_s = raw_runtime
             except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 self.recovery_needed = True
                 self.plan_error = f"{type(exc).__name__}: {exc}"[:200]
@@ -304,6 +385,8 @@ class Planner:
             self.tip = tip
             self.download_threads = download_threads
             self.max_concurrent = max_concurrent
+            self.quality = quality
+            self.max_runtime_s = max_runtime_s
         changed = False
         for t in self.tasks.values():
             if t.phase in ACTIVE:
@@ -365,6 +448,8 @@ class Planner:
                 "tip": self.tip,
                 "download_threads": self.download_threads,
                 "max_concurrent": self.max_concurrent,
+                "quality": self.quality,
+                "max_runtime_s": self.max_runtime_s,
             },
             default=asdict,
             ensure_ascii=False,
@@ -404,6 +489,8 @@ class Planner:
             "tip": self.tip,
             "download_threads": self.download_threads,
             "max_concurrent": self.max_concurrent,
+            "quality": self.quality,
+            "max_runtime_s": self.max_runtime_s,
             "fresh": self.fresh,
             "air": set(self.air),
             "upcoming": set(self.upcoming),
@@ -433,6 +520,8 @@ class Planner:
         self.tip = state["tip"]
         self.download_threads = state["download_threads"]
         self.max_concurrent = state["max_concurrent"]
+        self.quality = state["quality"]
+        self.max_runtime_s = state["max_runtime_s"]
         self.fresh = state["fresh"]
         self.air.clear()
         self.air.update(state["air"])
@@ -475,6 +564,8 @@ class Planner:
         *,
         download_threads: int | None = None,
         max_concurrent: int | None = None,
+        quality: object = _UNSET,
+        max_runtime_s: object = _UNSET,
     ) -> None:
         if type(stay) is not bool:
             raise ValueError("stay 必须是布尔值")
@@ -489,13 +580,39 @@ class Planner:
         if max_concurrent is not None:
             if type(max_concurrent) is not int or not (1 <= max_concurrent <= 8):
                 raise ValueError("最大同时录制路数必须在 1 到 8 之间")
+        if quality is _UNSET:
+            new_quality = self.quality
+        elif quality is None:
+            new_quality = None
+        else:
+            new_quality = validate_quality(quality)
+        if max_runtime_s is _UNSET:
+            new_max_runtime_s = self.max_runtime_s
+        elif max_runtime_s is None:
+            new_max_runtime_s = None
+        else:
+            new_max_runtime_s = validate_max_runtime_s(max_runtime_s)
         if download_threads is not None:
             self.download_threads = download_threads
         if max_concurrent is not None:
             self.max_concurrent = max_concurrent
+        self.quality = new_quality
+        self.max_runtime_s = new_max_runtime_s
         self.stay = stay
         self.follows = follows_copy
         self.save()
+
+    def effective_quality(self, task: Task | None = None) -> str:
+        if task is not None and task.quality is not None:
+            return task.quality
+        if self.quality is not None:
+            return self.quality
+        return "best"
+
+    def effective_max_runtime_s(self, task: Task | None = None) -> int | None:
+        if task is not None and task.max_runtime_s is not None:
+            return task.max_runtime_s
+        return self.max_runtime_s
 
     def episode_tasks(self, eid: str) -> list[tuple[str, Task]]:
         items = [
@@ -818,7 +935,7 @@ class Planner:
         active_eids = {task_episode_id(tk) for tk in self.tasks}
         for k, old in list(self.episodes.items()):
             if old.live and k not in self.air:
-                self.episodes[k] = replace(old, live=False)
+                self.episodes[k] = replace(old, live=False, cameras=())
             if k not in active_eids and old.end < now - 86400 and k not in self.air:
                 self.episodes.pop(k)
         for e in episodes:
@@ -858,14 +975,35 @@ class Planner:
         replay: str = "unknown",
         *,
         cameras: str | list[str] | tuple[str, ...] | None = None,
+        quality: object = _UNSET,
+        max_runtime_s: object = _UNSET,
     ) -> None:
+        if type(important) is not bool:
+            raise ValueError("重要标记必须是布尔值")
         eid = task_episode_id(k)
         if eid not in self.episodes or replay not in ("yes", "no", "unknown"):
             raise ValueError("预约信息无效")
+        if quality is not _UNSET and quality is not None:
+            validate_quality(quality)
+        if max_runtime_s is not _UNSET and max_runtime_s is not None:
+            validate_max_runtime_s(max_runtime_s)
+
+        def apply_overrides(task: Task) -> None:
+            if quality is not _UNSET:
+                task.quality = quality if isinstance(quality, str) else None
+            if max_runtime_s is not _UNSET:
+                task.max_runtime_s = max_runtime_s if type(max_runtime_s) is int else None
+
         if cameras is None:
             cam = task_camera(k)
             tk = task_key(eid, cam)
-            t = self.tasks.setdefault(tk, Task(camera=cam))
+            t = self.tasks.get(tk)
+            if is_protected_task(t):
+                return
+            created = t is None
+            if t is None:
+                t = Task(camera=cam)
+                self.tasks[tk] = t
             if t.phase == "cancelled":
                 self.recovering.discard(tk)
                 t.manual_replay = False
@@ -880,6 +1018,9 @@ class Planner:
                 t.pending_check_mode = ""
                 if cam == SECONDARY_CAMERA:
                     t.resolved_camera = ""
+                apply_overrides(t)
+            elif t.phase == "wait" or created:
+                apply_overrides(t)
             t.important = important
             t.replay = replay
             t.version += 1
@@ -912,13 +1053,17 @@ class Planner:
         for cam in desired:
             tk = task_key(eid, cam)
             existing = self.tasks.get(tk)
+            if is_protected_task(existing):
+                continue
             if existing is None:
-                self.tasks[tk] = Task(
+                created_task = Task(
                     important=important,
                     replay=replay,
                     camera=cam,
                     version=1,
                 )
+                apply_overrides(created_task)
+                self.tasks[tk] = created_task
             elif existing.phase == "cancelled":
                 self.recovering.discard(tk)
                 existing.manual_replay = False
@@ -936,13 +1081,17 @@ class Planner:
                 existing.important = important
                 existing.replay = replay
                 existing.version += 1
+                apply_overrides(existing)
             elif existing.phase == "wait":
                 existing.important = important
                 existing.replay = replay
                 existing.version += 1
+                apply_overrides(existing)
 
         for tk, t in list(self.episode_tasks(eid)):
             if task_camera(tk, t) in desired:
+                continue
+            if is_protected_task(t):
                 continue
             if t.phase == "wait":
                 if not t.runs and not t.files and not t.pending_check_run:
@@ -967,6 +1116,8 @@ class Planner:
         replay: str = "yes",
         cameras: str = "main",
         now: int | None = None,
+        quality: str | None = _UNSET,
+        max_runtime_s: int | None = _UNSET,
     ) -> list[str]:
         if (
             not isinstance(ep, Episode)
@@ -980,6 +1131,13 @@ class Planner:
             or not _valid_epoch(ep.start)
             or not _valid_epoch(ep.end)
             or type(ep.live) is not bool
+            or not isinstance(ep.cameras, tuple)
+            or not all(
+                isinstance(cam, str)
+                and _CAMERA_RE.fullmatch(cam)
+                and cam != "unknown"
+                for cam in ep.cameras
+            )
         ):
             raise ValueError("场次信息无效")
         if mode not in ("auto", "live", "vod"):
@@ -988,6 +1146,12 @@ class Planner:
             raise ValueError("重要标记必须是布尔值")
         if replay not in ("yes", "no", "unknown"):
             raise ValueError("回放标记无效")
+        if quality is not _UNSET:
+            validate_quality(quality, allow_none=True)
+        if max_runtime_s is not _UNSET:
+            validate_max_runtime_s(max_runtime_s, allow_none=True)
+        quality_override = None if quality is _UNSET else quality
+        max_runtime_override = None if max_runtime_s is _UNSET else max_runtime_s
         if cameras == "main":
             target_cameras = ["main"]
         elif cameras == "both":
@@ -1008,9 +1172,7 @@ class Planner:
         for cam in target_cameras:
             tk = task_key(eid, cam)
             existing = self.tasks.get(tk)
-            if existing is not None and (
-                existing.phase in ("live", "vod", "done") or existing.pending_check_run
-            ):
+            if is_protected_task(existing):
                 continue
             eligible_cameras.append(cam)
         if not eligible_cameras:
@@ -1026,6 +1188,7 @@ class Planner:
                 description=ep.description or old.description,
                 gid=ep.gid or old.gid,
                 live=old.live if has_active_live else ep.live,
+                cameras=ep.cameras or (old.cameras if has_active_live else ()),
             )
         self.episodes[eid] = ep
         self._notice(ep)
@@ -1055,6 +1218,8 @@ class Planner:
                         phase="wait",
                         camera=cam,
                         version=1,
+                        quality=quality_override,
+                        max_runtime_s=max_runtime_override,
                     )
                     touched.append(tk)
                     continue
@@ -1062,6 +1227,10 @@ class Planner:
                     existing.important = important
                     existing.replay = replay
                     existing.camera = cam
+                    if quality is not _UNSET:
+                        existing.quality = quality_override
+                    if max_runtime_s is not _UNSET:
+                        existing.max_runtime_s = max_runtime_override
                     existing.version += 1
                     touched.append(tk)
                     continue
@@ -1080,6 +1249,10 @@ class Planner:
                 existing.active_run = ""
                 existing.pending_check_run = ""
                 existing.pending_check_mode = ""
+                if quality is not _UNSET:
+                    existing.quality = quality_override
+                if max_runtime_s is not _UNSET:
+                    existing.max_runtime_s = max_runtime_override
                 if cam == SECONDARY_CAMERA:
                     existing.resolved_camera = ""
                 existing.version += 1
@@ -1100,6 +1273,8 @@ class Planner:
                         manual_replay=True,
                         camera=cam,
                         version=1,
+                        quality=quality_override,
+                        max_runtime_s=max_runtime_override,
                     )
                     touched.append(tk)
                     continue
@@ -1118,6 +1293,10 @@ class Planner:
                 existing.active_run = ""
                 existing.pending_check_run = ""
                 existing.pending_check_mode = ""
+                if quality is not _UNSET:
+                    existing.quality = quality_override
+                if max_runtime_s is not _UNSET:
+                    existing.max_runtime_s = max_runtime_override
                 if cam == SECONDARY_CAMERA:
                     existing.resolved_camera = ""
                 existing.version += 1
@@ -1456,7 +1635,12 @@ class Planner:
                 t.phase = "live" if t.phase == "wait" else "vod"
                 t.started = now
                 t.active_run = ""
-                t.detail = f"{camera_label(k, t)} · 最高画质"
+                eff_q = self.effective_quality(t)
+                t.detail = (
+                    f"{camera_label(k, t)} · 最高画质"
+                    if eff_q == "best"
+                    else f"{camera_label(k, t)} · {eff_q}"
+                )
                 touched.add(k)
                 actions.append((t.phase, k))
                 active.append(k)

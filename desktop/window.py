@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import re
 import sqlite3
@@ -31,14 +32,20 @@ from recorder.util import StorageError
 
 from .core import (
     ACTIVE,
+    DEFAULT_MAX_RUNTIME_S,
+    MAX_MAX_RUNTIME_S,
+    MIN_MAX_RUNTIME_S,
     PENDING,
+    QUALITY_CHOICES,
     STATUS,
     Planner,
     camera_label,
     match,
+    normalize_cfg_max_runtime_s,
     normalized,
     task_camera,
     task_episode_id,
+    validate_quality,
 )
 from .live_watch import (
     LiveWatchServer,
@@ -103,6 +110,98 @@ def button(text: str, fn, role: str = "") -> W.QPushButton:
     return b
 
 
+QUALITY_PRESETS = tuple(
+    (q, "最高画质（best）" if q == "best" else q) for q in QUALITY_CHOICES
+)
+RUNTIME_PRESETS = (
+    (86400, "24 小时（最长）"),
+    (43200, "12 小时"),
+    (28800, "8 小时"),
+    (21600, "6 小时"),
+    (14400, "4 小时（默认）"),
+    (10800, "3 小时"),
+    (7200, "2 小时"),
+    (3600, "1 小时"),
+    (1800, "30 分钟"),
+)
+
+
+def _valid_runtime_s(raw: object) -> int | None:
+    if type(raw) is int and MIN_MAX_RUNTIME_S <= raw <= MAX_MAX_RUNTIME_S:
+        return raw
+    if (
+        isinstance(raw, float)
+        and math.isfinite(raw)
+        and raw.is_integer()
+        and MIN_MAX_RUNTIME_S <= raw <= MAX_MAX_RUNTIME_S
+    ):
+        return int(raw)
+    return None
+
+
+def _populate_quality_combo(
+    combo: W.QComboBox,
+    current_quality: object,
+    *,
+    include_global: bool,
+    extra_qualities: tuple[object, ...] = (),
+) -> None:
+    items = list(QUALITY_PRESETS)
+    seen_vals = {value for value, _text in items}
+    customs: list[str] = []
+    for candidate in (current_quality, *extra_qualities):
+        if (
+            isinstance(candidate, str)
+            and candidate
+            and candidate not in seen_vals
+        ):
+            try:
+                valid = validate_quality(candidate)
+            except ValueError:
+                valid = None
+            if valid is not None and valid not in seen_vals:
+                seen_vals.add(valid)
+                customs.append(valid)
+    for custom_q in sorted(customs, key=lambda q: int(q[:-1]), reverse=True):
+        height = int(custom_q[:-1])
+        insert_at = len(items)
+        for idx, (value, _text) in enumerate(items):
+            if value != "best" and int(value[:-1]) < height:
+                insert_at = idx
+                break
+        items.insert(insert_at, (custom_q, f"自定义（{custom_q}）"))
+    combo.clear()
+    if include_global:
+        combo.addItem("跟随全局设置", None)
+    for value, text in items:
+        combo.addItem(text, value)
+    if isinstance(current_quality, str) and current_quality:
+        _select_combo_data(combo, current_quality)
+
+
+def _fill_runtime_combo(
+    combo: W.QComboBox,
+    *,
+    custom: int | None = None,
+    extras: tuple[int | None, ...] = (),
+    include_none: bool = False,
+) -> None:
+    combo.clear()
+    if include_none:
+        combo.addItem("跟随全局设置", None)
+    items = dict(RUNTIME_PRESETS)
+    for val in (custom, *extras):
+        if val is not None and val not in items:
+            items[val] = f"自定义（{val} 秒）"
+    for seconds in sorted(items, reverse=True):
+        combo.addItem(items[seconds], seconds)
+
+
+def _select_combo_data(combo: W.QComboBox, value: object) -> None:
+    idx = combo.findData(value)
+    combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+
 def mark() -> G.QIcon:
     image = G.QPixmap(64, 64)
     image.fill(C.Qt.transparent)
@@ -137,6 +236,9 @@ class Window(W.QMainWindow):
         self._watch_recent_cap = 16
         self.key = ""
         self._synced_camera_mode = ""
+        self._synced_ref_key: str = ""
+        self._inspector_drafts: dict[str, dict[str, object]] = {}
+        self._syncing_controls: bool = False
         self.mode = 0
         self.rows = []
         self._ledger_snapshot = {
@@ -278,6 +380,10 @@ class Window(W.QMainWindow):
         self.when = label("", "muted", True)
         for w in (self.state, self.title, self.cast, self.when):
             panel.addWidget(w)
+        self.cameras_hint = label("", "teal", True)
+        self.cameras_hint.setObjectName("cameras_hint")
+        self.cameras_hint.setVisible(False)
+        panel.addWidget(self.cameras_hint)
         self.body = W.QTextEdit()
         self.body.setReadOnly(True)
         self.body.setAccessibleName("节目原文与提醒")
@@ -307,6 +413,51 @@ class Window(W.QMainWindow):
             "同场双机位将占用 2 路并发槽位；建议将单任务分片线程数控制在 1–3 以降低限流风险"
         )
         panel.addWidget(self.camera_box)
+        self.advanced_toggle = W.QPushButton("高级选项（画质 / 时长） ▸")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setChecked(False)
+        self.advanced_toggle.setObjectName("advanced_toggle")
+        self.advanced_toggle.setCursor(C.Qt.PointingHandCursor)
+        self.advanced_toggle.toggled.connect(self._on_advanced_toggled)
+        panel.addWidget(self.advanced_toggle)
+        self.advanced_panel = W.QWidget()
+        self.advanced_panel.setObjectName("advanced_panel")
+        adv_lay = W.QFormLayout(self.advanced_panel)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(6)
+        self.quality_box = W.QComboBox()
+        self.quality_box.setObjectName("task_quality_box")
+        self.quality_box.setAccessibleName("单场画质覆盖")
+        _populate_quality_combo(self.quality_box, None, include_global=True)
+        self.runtime_box = W.QComboBox()
+        self.runtime_box.setObjectName("task_max_runtime_box")
+        self.runtime_box.setAccessibleName("单场最长录制时长")
+        _fill_runtime_combo(self.runtime_box, include_none=True)
+        self.important.toggled.connect(
+            lambda checked: self._record_draft("important", bool(checked))
+        )
+        self.replay.currentIndexChanged.connect(
+            lambda idx: self._record_draft(
+                "replay", ["unknown", "yes", "no"][idx]
+            )
+            if 0 <= idx < 3
+            else None
+        )
+        self.camera_box.currentIndexChanged.connect(
+            lambda idx: self._record_draft("camera", ("main", "both", "secondary")[idx])
+            if 0 <= idx < 3
+            else None
+        )
+        self.quality_box.currentIndexChanged.connect(
+            self._on_quality_box_changed
+        )
+        self.runtime_box.currentIndexChanged.connect(
+            self._on_runtime_box_changed
+        )
+        adv_lay.addRow(label("单场画质", "muted"), self.quality_box)
+        adv_lay.addRow(label("单场最长录制", "muted"), self.runtime_box)
+        self.advanced_panel.setVisible(False)
+        panel.addWidget(self.advanced_panel)
         self.book_btn = button("预约录制", self.book, "primary")
         actions = W.QHBoxLayout()
         actions.addWidget(self.book_btn, 1)
@@ -954,10 +1105,43 @@ class Window(W.QMainWindow):
                 return "lost"
         return "pending"
 
+    @staticmethod
+    def _multi_camera(cams: tuple[str, ...]) -> bool:
+        return len(set(cams)) >= 2
+
+    def _record_draft(self, field: str, value: object) -> None:
+        if not self._syncing_controls and self.key:
+            self._inspector_drafts.setdefault(self.key, {})[field] = value
+
+    def _on_quality_box_changed(self, _idx: int) -> None:
+        self._record_draft("quality", self.quality_box.currentData())
+        self._refresh_advanced_toggle_text()
+
+    def _on_runtime_box_changed(self, _idx: int) -> None:
+        self._record_draft("runtime", self.runtime_box.currentData())
+        self._refresh_advanced_toggle_text()
+
+    def _on_advanced_toggled(self, checked: bool) -> None:
+        self.advanced_panel.setVisible(checked)
+        self._refresh_advanced_toggle_text()
+
+    def _refresh_advanced_toggle_text(self) -> None:
+        custom = (
+            self.quality_box.currentData() is not None
+            or self.runtime_box.currentData() is not None
+        )
+        scope = "已自定义" if custom else "画质 / 时长"
+        arrow = "▾" if self.advanced_toggle.isChecked() else "▸"
+        self.advanced_toggle.setText(f"高级选项（{scope}） {arrow}")
+
     def _episode_display_state(self, eid: str, suspect: bool) -> str:
         tasks = self.p.episode_tasks(eid)
         if not tasks:
-            return "直播中" if eid in self.p.air else ("疑似出演" if suspect else "待开播")
+            if eid in self.p.air:
+                ep = self.p.episodes.get(eid)
+                cams = tuple(getattr(ep, "cameras", ()) or ()) if ep else ()
+                return "直播中·双机位" if self._multi_camera(cams) else "直播中"
+            return "疑似出演" if suspect else "待开播"
         active_tasks = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
         pool = active_tasks or tasks
         if len(pool) == 1:
@@ -1158,30 +1342,71 @@ class Window(W.QMainWindow):
         )
         self.notify()
 
-    def _sync_inspector_controls(self, k: str) -> None:
+    def _sync_inspector_controls(self, k: str, *, preserve_draft: bool = True) -> None:
         tasks = self.p.episode_tasks(k)
         non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
         ref_pool = non_cancelled or tasks
-        ref_task = next(
-            (t for tk, t in ref_pool if task_camera(tk, t) == "main"),
-            ref_pool[0][1] if ref_pool else None,
+        ref_tk, ref_task = next(
+            ((tk, t) for tk, t in ref_pool if task_camera(tk, t) == "main"),
+            ref_pool[0] if ref_pool else ("", None),
         )
+        draft = self._inspector_drafts.get(k, {}) if preserve_draft else {}
         cam_modes = ("main", "both", "secondary")
-        self.important.setChecked(bool(ref_task and ref_task.important))
-        self.replay.setCurrentIndex(
-            ["unknown", "yes", "no"].index(ref_task.replay) if ref_task else 0
+        important_val = (
+            draft["important"]
+            if "important" in draft
+            else bool(ref_task and ref_task.important)
         )
-        mode_val = self.p.episode_camera_mode(k)
-        self.camera_box.setCurrentIndex(
-            cam_modes.index(mode_val) if mode_val in cam_modes else 0
+        replay_val = draft.get(
+            "replay", ref_task.replay if ref_task else "unknown"
         )
-        self._synced_camera_mode = mode_val
+        mode_val = draft.get("camera", self.p.episode_camera_mode(k))
+        saved_q = getattr(ref_task, "quality", None) if ref_task else None
+        saved_rt = _valid_runtime_s(
+            getattr(ref_task, "max_runtime_s", None) if ref_task else None
+        )
+        q_val = draft["quality"] if "quality" in draft else saved_q
+        rt_val = draft["runtime"] if "runtime" in draft else saved_rt
+        self._syncing_controls = True
+        try:
+            self.important.setChecked(bool(important_val))
+            self.replay.setCurrentIndex(
+                ["unknown", "yes", "no"].index(replay_val)
+                if replay_val in ("unknown", "yes", "no")
+                else 0
+            )
+            self.camera_box.setCurrentIndex(
+                cam_modes.index(mode_val) if mode_val in cam_modes else 0
+            )
+            _populate_quality_combo(
+                self.quality_box,
+                q_val,
+                include_global=True,
+                extra_qualities=(saved_q,),
+            )
+            _select_combo_data(self.quality_box, q_val)
+            custom_rt = _valid_runtime_s(rt_val)
+            _fill_runtime_combo(
+                self.runtime_box,
+                custom=custom_rt,
+                extras=(saved_rt,),
+                include_none=True,
+            )
+            _select_combo_data(self.runtime_box, custom_rt)
+        finally:
+            self._syncing_controls = False
+        self._synced_camera_mode = self.p.episode_camera_mode(k)
+        self._synced_ref_key = ref_tk
+        self._refresh_advanced_toggle_text()
 
     def select(self, row: int, *_) -> None:
         if row < 0 or row >= len(self.rows):
             self.key = ""
             self._synced_camera_mode = ""
+            self._synced_ref_key = ""
+            self._inspector_drafts.clear()
             self.inspector.hide()
+            self.cameras_hint.setVisible(False)
             self.reacquire_btn.setVisible(False)
             self.watch_btn.setVisible(False)
             return
@@ -1194,21 +1419,29 @@ class Window(W.QMainWindow):
         tasks = self.p.episode_tasks(k)
         if not e:
             self._synced_camera_mode = ""
+            self._synced_ref_key = ""
             self.inspector.hide()
+            self.cameras_hint.setVisible(False)
             self.reacquire_btn.setVisible(False)
             self.watch_btn.setVisible(False)
             return
         non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
         ref_pool = non_cancelled or tasks
         current_mode = self.p.episode_camera_mode(k)
+        current_ref_key = next(
+            (tk for tk, t in ref_pool if task_camera(tk, t) == "main"),
+            ref_pool[0][0] if ref_pool else "",
+        )
         if changed:
-            self._sync_inspector_controls(k)
-        elif current_mode != self._synced_camera_mode:
-            cam_modes = ("main", "both", "secondary")
-            self.camera_box.setCurrentIndex(
-                cam_modes.index(current_mode) if current_mode in cam_modes else 0
-            )
-            self._synced_camera_mode = current_mode
+            self._sync_inspector_controls(k, preserve_draft=True)
+        else:
+            if current_mode != self._synced_camera_mode:
+                self._inspector_drafts.get(k, {}).pop("camera", None)
+            if (
+                current_mode != self._synced_camera_mode
+                or current_ref_key != self._synced_ref_key
+            ):
+                self._sync_inspector_controls(k, preserve_draft=True)
         display_state = values[2]
         if len(ref_pool) == 1:
             t0 = ref_pool[0][1]
@@ -1228,6 +1461,32 @@ class Window(W.QMainWindow):
         self.when.setText(
             "本地  " + local(e.start) + "    日本  " + jst.strftime("%m/%d %H:%M")
         )
+        cams = tuple(dict.fromkeys(getattr(e, "cameras", ()) or ()))
+        is_live_src = (k in self.p.air) or bool(e.live)
+        prefix = "当前直播" if is_live_src else "已查回放"
+        if self._multi_camera(cams):
+            parts = ["主机位" if c == "main" else f"副机位（{c}）" for c in cams]
+            self.cameras_hint.setObjectName("teal")
+            self.cameras_hint.style().unpolish(self.cameras_hint)
+            self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_hint.setText(
+                f"{prefix}可用机位：{' + '.join(parts)} · 支持双机位并发"
+            )
+            self.cameras_hint.setVisible(True)
+        elif cams == ("main",):
+            self.cameras_hint.setObjectName("muted")
+            self.cameras_hint.style().unpolish(self.cameras_hint)
+            self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_hint.setText(f"{prefix}已检测到机位：仅主机位")
+            self.cameras_hint.setVisible(True)
+        elif cams:
+            self.cameras_hint.setObjectName("muted")
+            self.cameras_hint.style().unpolish(self.cameras_hint)
+            self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_hint.setText(f"{prefix}已检测到机位：仅副机位（{cams[0]}）")
+            self.cameras_hint.setVisible(True)
+        else:
+            self.cameras_hint.setVisible(False)
         body = note["body"] if note else e.description or "暂无节目简介"
         if self.body.toPlainText() != body:
             self.body.setPlainText(body)
@@ -1240,7 +1499,10 @@ class Window(W.QMainWindow):
         msg = "\n".join(report_lines)
         self.report.setText(msg)
         self.report.setVisible(bool(msg))
-        all_editable = not tasks or all(t.phase in ("wait", "cancelled") for _, t in tasks)
+        all_editable = not tasks or all(
+            t.phase in ("wait", "cancelled") and not t.pending_check_run
+            for _, t in tasks
+        )
         can_add_camera = (
             not all_editable
             and any(t.phase in ACTIVE for _, t in tasks)
@@ -1257,6 +1519,9 @@ class Window(W.QMainWindow):
         self.important.setVisible(all_editable)
         self.replay.setVisible(all_editable)
         self.camera_box.setVisible(all_editable or can_add_camera)
+        adv_visible = all_editable or can_add_camera
+        self.advanced_toggle.setVisible(adv_visible)
+        self.advanced_panel.setVisible(adv_visible and self.advanced_toggle.isChecked())
         if all_editable:
             self.book_btn.setText(
                 "保存预约设置"
@@ -1303,7 +1568,10 @@ class Window(W.QMainWindow):
         if not self.key:
             return
         tasks = self.p.episode_tasks(self.key)
-        all_editable = not tasks or all(t.phase in ("wait", "cancelled") for _, t in tasks)
+        all_editable = not tasks or all(
+            t.phase in ("wait", "cancelled") and not t.pending_check_run
+            for _, t in tasks
+        )
         non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
         can_add_camera = (
             not all_editable
@@ -1323,6 +1591,8 @@ class Window(W.QMainWindow):
                     ref.important,
                     ref.replay,
                     cameras="both" if selected_cam != "both" else selected_cam,
+                    quality=self.quality_box.currentData(),
+                    max_runtime_s=self.runtime_box.currentData(),
                 )
                 self.camera_box.setCurrentIndex(1)
             else:
@@ -1331,13 +1601,18 @@ class Window(W.QMainWindow):
                     self.important.isChecked(),
                     ["unknown", "yes", "no"][self.replay.currentIndex()],
                     cameras=selected_cam,
+                    quality=self.quality_box.currentData(),
+                    max_runtime_s=self.runtime_box.currentData(),
                 )
         except OSError:
             self._save_failed()
             return
         if self.runtime:
             self.runtime.next_fetch = 0
+        self._inspector_drafts.pop(self.key, None)
         self.render()
+        if self.key:
+            self._sync_inspector_controls(self.key, preserve_draft=False)
 
     def reacquire(self) -> None:
         if self.offline and self.runtime is None:
@@ -1395,7 +1670,8 @@ class Window(W.QMainWindow):
             self._save_failed()
             return
         if applied and self.key:
-            self._sync_inspector_controls(self.key)
+            self._inspector_drafts.get(self.key, {}).pop("camera", None)
+            self._sync_inspector_controls(self.key, preserve_draft=True)
         self.render()
         if not applied:
             self.status.setText("任务状态已更新，未执行取消。")
@@ -1804,7 +2080,9 @@ class Window(W.QMainWindow):
         )
         cfg_sup = None
         if not self.offline and (
-            self.p.download_threads is None or self.p.max_concurrent is None
+            self.p.download_threads is None
+            or self.p.max_concurrent is None
+            or self.p.max_runtime_s is None
         ):
             try:
                 cfg = self._load_p1_config()
@@ -1861,6 +2139,32 @@ class Window(W.QMainWindow):
                 True,
             )
         )
+        q_row = W.QHBoxLayout()
+        q_row.addWidget(label("默认录制画质", "teal"))
+        q_row.addStretch()
+        q_combo = W.QComboBox()
+        q_combo.setObjectName("quality_combo")
+        _populate_quality_combo(q_combo, self.p.quality or "best", include_global=False)
+        _select_combo_data(q_combo, self.p.quality or "best")
+        q_row.addWidget(q_combo)
+        lay.addLayout(q_row)
+        rt_row = W.QHBoxLayout()
+        rt_row.addWidget(label("单场最长录制时长", "teal"))
+        rt_row.addStretch()
+        rt_combo = W.QComboBox()
+        rt_combo.setObjectName("max_runtime_combo")
+        raw_rt = self.p.max_runtime_s
+        if raw_rt is None:
+            raw_rt = (
+                cfg_sup.get("max_runtime_s", DEFAULT_MAX_RUNTIME_S)
+                if cfg_sup is not None
+                else DEFAULT_MAX_RUNTIME_S
+            )
+        default_rt = normalize_cfg_max_runtime_s(raw_rt)
+        _fill_runtime_combo(rt_combo, custom=default_rt, include_none=False)
+        _select_combo_data(rt_combo, default_rt)
+        rt_row.addWidget(rt_combo)
+        lay.addLayout(rt_row)
         lay.addWidget(label("已关注的出演者", "teal"))
         names = W.QListWidget()
         names.addItems(self.p.follows)
@@ -1894,6 +2198,8 @@ class Window(W.QMainWindow):
                     [names.item(i).text() for i in range(names.count())],
                     download_threads=threads_spin.value(),
                     max_concurrent=conc_spin.value(),
+                    quality=q_combo.currentData(),
+                    max_runtime_s=rt_combo.currentData(),
                 )
             except (OSError, ValueError):
                 W.QMessageBox.warning(
