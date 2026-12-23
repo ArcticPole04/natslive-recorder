@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from desktop import icons, theme
 from desktop.app import preview
-from desktop.core import Episode, Planner
+from desktop.core import Planner
 from desktop.widgets import semantic_for_status
 
 ROOT = Path(__file__).resolve().parents[1]

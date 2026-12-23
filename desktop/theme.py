@@ -203,7 +203,7 @@ def build_qss(mode: str) -> str:
     down_arrow_rule = (
         f'QComboBox::down-arrow {{ image: url("{chevron}"); width: 14px; height: 14px; }}'
         if chevron
-        else f'QComboBox::down-arrow {{ width: 10px; height: 10px; }}'
+        else 'QComboBox::down-arrow { width: 10px; height: 10px; }'
     )
 
     return f"""
