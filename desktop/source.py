@@ -195,7 +195,7 @@ def lookup_episode(client: object, raw_ref: str) -> dict:
     title = str(node.get("title") or "标题待公布")[:250]
     return {
         "episode": Episode(
-            eid, title, "", "", "", start, end, gid, live=has_live, cameras=episode_cameras
+            eid, title, "", "", "", start, end, node_id, live=has_live, cameras=episode_cameras
         ),
         "has_live": has_live,
         "has_archive": has_archive,

@@ -205,6 +205,13 @@ def _sanitize_pdt(value: object) -> str | None:
     return cleaned
 
 
+_EVENTS_READ_CHUNK_BYTES = 1 * 1024 * 1024
+_EVENTS_MAX_READ_PER_UPDATE = 4 * 1024 * 1024
+_EVENTS_MAX_LINE_BYTES = 64 * 1024
+_MAX_CONCURRENT_REQUESTS = 32
+_MAX_CONCURRENT_SEGMENTS = 4
+
+
 class _AttemptParserState:
     def __init__(self, attempt_name: str):
         self.attempt_name = attempt_name
@@ -215,6 +222,7 @@ class _AttemptParserState:
         self.ts_offset = 0
         self.prev_seq: int | None = None
         self.prev_epoch: int | None = None
+        self._discarding_oversized_line = False
 
     def update(self, events_path: Path) -> None:
         try:
@@ -229,21 +237,44 @@ class _AttemptParserState:
             self.ts_offset = 0
             self.prev_seq = None
             self.prev_epoch = None
+            self._discarding_oversized_line = False
         if size == self.events_offset:
             return
+        read_budget = _EVENTS_MAX_READ_PER_UPDATE
+        raw_chunks: list[bytes] = []
         try:
             with events_path.open("rb") as fh:
                 fh.seek(self.events_offset)
-                raw = fh.read()
+                while read_budget > 0:
+                    chunk = fh.read(min(_EVENTS_READ_CHUNK_BYTES, read_budget))
+                    if not chunk:
+                        break
+                    raw_chunks.append(chunk)
+                    read_budget -= len(chunk)
         except OSError:
             return
+        raw = b"".join(raw_chunks)
+        if self._discarding_oversized_line:
+            first_nl = raw.find(b"\n")
+            if first_nl < 0:
+                self.events_offset += len(raw)
+                return
+            self.events_offset += first_nl + 1
+            raw = raw[first_nl + 1 :]
+            self._discarding_oversized_line = False
+            if not raw:
+                return
         last_nl = raw.rfind(b"\n")
         if last_nl < 0:
+            if len(raw) >= _EVENTS_MAX_LINE_BYTES:
+                # Discard this entire oversized physical line until its terminating newline.
+                self.events_offset += len(raw)
+                self._discarding_oversized_line = True
             return
         complete = raw[: last_nl + 1]
         self.events_offset += len(complete)
         for line in complete.splitlines():
-            if not line.strip():
+            if not line.strip() or len(line) > _EVENTS_MAX_LINE_BYTES:
                 continue
             try:
                 row = json.loads(line.decode("utf-8"))
@@ -481,7 +512,20 @@ class _WatchHTTPServer(ThreadingHTTPServer):
             daemon=self.daemon_threads,
         )
         with self._conn_lock:
-            if self._closing or self.owner.stop_event.is_set():
+            if (
+                self._closing
+                or self.owner.stop_event.is_set()
+                or len(self._active_sockets) >= _MAX_CONCURRENT_REQUESTS
+            ):
+                try:
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Length: 19\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"Service Unavailable"
+                    )
+                except OSError:
+                    pass
                 try:
                     request.close()
                 except OSError:
@@ -804,22 +848,42 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
             return
 
         # Open -> read exact slice -> close handle BEFORE writing a single byte over the socket!
+        # Bounded semaphore caps concurrent in-memory segment buffers across parallel clients.
+        owner: LiveWatchServer = self.server.owner  # type: ignore[attr-defined]
+        if not owner._segment_sem.acquire(timeout=10.0):
+            self._send_bytes(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                b"Too Many Segment Requests",
+                "text/plain; charset=utf-8",
+            )
+            return
         try:
-            with ts_path.open("rb") as fh:
-                fh.seek(start)
-                data = fh.read(size)
-        except OSError:
-            self._send_bytes(HTTPStatus.NOT_FOUND, b"Segment Read Failed", "text/plain; charset=utf-8")
-            return
-        if len(data) != size:
-            self._send_bytes(HTTPStatus.SERVICE_UNAVAILABLE, b"Segment Incomplete", "text/plain; charset=utf-8")
-            return
-        self._send_bytes(
-            HTTPStatus.OK,
-            data,
-            "video/mp2t",
-            cache_control="private, max-age=3600",
-        )
+            try:
+                with ts_path.open("rb") as fh:
+                    fh.seek(start)
+                    data = fh.read(size)
+            except OSError:
+                self._send_bytes(
+                    HTTPStatus.NOT_FOUND,
+                    b"Segment Read Failed",
+                    "text/plain; charset=utf-8",
+                )
+                return
+            if len(data) != size:
+                self._send_bytes(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    b"Segment Incomplete",
+                    "text/plain; charset=utf-8",
+                )
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                data,
+                "video/mp2t",
+                cache_control="private, max-age=3600",
+            )
+        finally:
+            owner._segment_sem.release()
 
     def _pick_initial_ts_cursor(
         self,
@@ -976,6 +1040,7 @@ class LiveWatchServer:
         self._httpd: _WatchHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._segment_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_SEGMENTS)
 
     @property
     def port(self) -> int:

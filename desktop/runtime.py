@@ -176,7 +176,10 @@ class Runtime:
         return 2 if mc is None else mc
 
     def _reconcile_recovered_tasks(self) -> None:
-        if not any(t.pending_check_run for t in self.p.tasks.values()):
+        if not any(
+            t.pending_check_run and t.phase != "review"
+            for t in self.p.tasks.values()
+        ):
             return
         media_root = getattr(self.meter, "root", None)
         if media_root is None and isinstance(self.cfg, dict):

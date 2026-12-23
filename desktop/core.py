@@ -701,7 +701,9 @@ class Planner:
         return vfile
 
     @_atomic
-    def reconcile_recovered(self, media_root: str | Path) -> list[str]:
+    def reconcile_recovered(
+        self, media_root: str | Path, *, include_review: bool = False
+    ) -> list[str]:
         """Before dispatching recovered tasks, verify interrupted run_id against authoritative ledger (R10)."""
         cleaned_terminal = False
         pending: list[tuple[str, Task]] = []
@@ -712,6 +714,8 @@ class Planner:
                 t.pending_check_run = ""
                 t.pending_check_mode = ""
                 cleaned_terminal = True
+                continue
+            if t.phase == "review" and not include_review:
                 continue
             pending.append((k, t))
         if not pending:
@@ -862,8 +866,6 @@ class Planner:
                 resolved.append(k)
             elif row_state == "PUBLISHING":
                 t.phase = "review"
-                t.pending_check_run = ""
-                t.pending_check_mode = ""
                 t.detail = "上次运行中断于归档发布阶段，已暂停自动派单，请先执行对账核对"
                 self.recovering.discard(k)
                 resolved.append(k)

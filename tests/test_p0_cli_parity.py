@@ -182,11 +182,13 @@ class P01ReconcileTests(unittest.TestCase):
         self.assertNotEqual(worker_ident[0], main_ident)
         self.assertEqual(called_full, [True])
         self.assertEqual(on_done.call_count, 1)
-        # PUBLISHING and LOST recovered to review; INTERRUPTED clears pending check.
+        # PUBLISHING stays review and preserves pending_check_run for subsequent full reconcile;
+        # LOST enters review and clears pending_check_run; INTERRUPTED clears pending check.
         self.assertEqual(p.tasks["100"].phase, "review")
+        self.assertEqual(p.tasks["100"].pending_check_run, "1" * 32)
         self.assertEqual(p.tasks["101"].phase, "review")
         self.assertEqual(p.tasks["102"].phase, "backup")
-        for key in ("100", "101", "102"):
+        for key in ("101", "102"):
             self.assertEqual(p.tasks[key].pending_check_run, "")
         self.assertEqual(len(infos), 1)
         self.assertEqual(infos[0][0], "账本对账完成")
@@ -258,6 +260,220 @@ class P01ReconcileTests(unittest.TestCase):
         self.assertEqual(p.tasks["200"].phase, "done")
         self.assertIn(str(product), p.tasks["200"].files)
         self.assertEqual(win._ledger_snapshot.get("status"), "ok")
+
+    def test_b2_startup_publishing_review_recovers_to_done_after_manual_reconcile(self):
+        from PySide6 import QtWidgets as W
+        from desktop.core import Task
+        from desktop.runtime import Meter
+
+        plan_path = self.root / "plan_b2.json"
+        p = Planner(plan_path)
+        rid = "b" * 32
+        p.episodes["210"] = _make_episode("210", live=True)
+        p.tasks["210"] = Task(phase="live", active_run=rid, camera="main", version=2)
+        p.save()
+
+        Ledger(self.media)
+        verified = self.media / "verified"
+        verified.mkdir(exist_ok=True)
+        payload = b"V" * 2048
+        product = verified / f"{rid}.ts"
+        product.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        db_path = self.media / ".natslive" / "recorder.sqlite"
+        con = sqlite3.connect(db_path)
+        try:
+            with con:
+                con.execute(
+                    "INSERT INTO runs(run_id,target,mode,request,started,state,report,changed,dirty) "
+                    "VALUES(?,?,?,?,?,?,?,?,0)",
+                    (
+                        rid,
+                        "live:210:main:best",
+                        "live",
+                        json.dumps({"episode": "210", "camera": "main"}),
+                        "2026-01-01T00:00:00Z",
+                        "PUBLISHING",
+                        json.dumps({"status": "PUBLISHING", "reasons": []}),
+                        "2026-01-01T00:00:00Z",
+                    ),
+                )
+        finally:
+            con.close()
+
+        # 1. Restart + Runtime.__init__ moves PUBLISHING task to review while preserving pending_check_run.
+        reopened = Planner(plan_path)
+        self.assertEqual(reopened.tasks["210"].pending_check_run, rid)
+        rt = Runtime(
+            reopened,
+            {"paths": {"media_root": str(self.media)}},
+            None,
+            Power(),
+            Meter(self.media, max_concurrent=2),
+        )
+        self.assertEqual(reopened.tasks["210"].phase, "review")
+        self.assertEqual(reopened.tasks["210"].pending_check_run, rid)
+        self.assertEqual(reopened.tasks["210"].pending_check_mode, "live")
+
+        # Subsequent Runtime.step() must NOT repeatedly hammer reconcile_recovered for review tasks.
+        with (
+            patch.object(reopened, "reconcile_recovered", side_effect=AssertionError("no repeat reconcile on step")),
+            patch("desktop.runtime.background"),
+        ):
+            rt.step(NOW)
+
+        # 2. User runs manual reconcile_ledger(); Ledger promotes PUBLISHING -> VERIFIED;
+        #    desktop callback runs R10 with include_review=True and promotes review -> done!
+        win = self._window(reopened)
+        win.runtime = rt
+
+        class PromotingLedger:
+            def __init__(self, root):
+                self.root = Path(root)
+
+            def reconcile(self, full=False):
+                c = sqlite3.connect(db_path)
+                try:
+                    with c:
+                        c.execute(
+                            "UPDATE runs SET state='VERIFIED', report=? WHERE run_id=?",
+                            (
+                                json.dumps({
+                                    "status": "VERIFIED",
+                                    "product": str(product),
+                                    "product_bytes": len(payload),
+                                    "product_sha256": sha,
+                                    "reasons": [],
+                                }),
+                                rid,
+                            ),
+                        )
+                finally:
+                    c.close()
+                return {"states": {"VERIFIED": 1}, "busy": [], "faults": []}
+
+        with (
+            patch("desktop.window.Ledger", PromotingLedger),
+            patch.object(W.QMessageBox, "information"),
+            patch.object(W.QMessageBox, "warning"),
+        ):
+            win.reconcile_ledger()
+            self.assertTrue(_drive(lambda: not win._reconciling))
+
+        self.assertEqual(reopened.tasks["210"].phase, "done")
+        self.assertEqual(reopened.tasks["210"].pending_check_run, "")
+        self.assertIn(str(product), reopened.tasks["210"].files)
+
+    def test_b3_recovery_needed_blocks_set_startup_and_external_side_effects(self):
+        from PySide6 import QtWidgets as W
+
+        corrupt_path = self.root / "corrupt_plan.json"
+        corrupt_path.write_text("{not valid json", encoding="utf-8")
+        p = Planner(corrupt_path)
+        self.assertTrue(p.recovery_needed)
+        win = self._window(p, offline=False)
+
+        # 1. Settings in recovery mode must NEVER call set_startup() or update_settings().
+        warnings = []
+
+        def drive_settings(dlg):
+            auto_cb = dlg.findChild(W.QCheckBox)
+            self.assertFalse(auto_cb.isEnabled())
+            save_btn = next(b for b in dlg.findChildren(W.QPushButton) if "保存设置" in b.text())
+            self.assertFalse(save_btn.isEnabled())
+            # Even if invoked programmatically, save must refuse without calling set_startup.
+            save_btn.setEnabled(True)
+            save_btn.click()
+            return 0
+
+        with (
+            patch("desktop.window.startup", side_effect=AssertionError("must not read startup in recovery")),
+            patch("desktop.window.set_startup", side_effect=AssertionError("must not write registry in recovery")),
+            patch.object(W.QDialog, "exec", drive_settings),
+            patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
+        ):
+            win.settings()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("无法保存设置", warnings[0][0])
+
+        # 2. Normal mode: if update_settings fails with OSError, set_startup must NOT be called!
+        p_ok = Planner(self.root / "plan_ok_order.json")
+        win_ok = self._window(p_ok, offline=False)
+
+        def drive_save_fail(dlg):
+            save_btn = next(b for b in dlg.findChildren(W.QPushButton) if "保存设置" in b.text())
+            save_btn.click()
+            return 0
+
+        with (
+            patch("desktop.window.startup", return_value=False),
+            patch("desktop.window.set_startup", side_effect=AssertionError("must not write startup before plan.save")),
+            patch.object(p_ok, "save", side_effect=OSError("disk full")),
+            patch.object(W.QDialog, "exec", drive_save_fail),
+            patch.object(W.QMessageBox, "warning"),
+        ):
+            win_ok.settings()
+
+        # 3. storage_dialog, reconcile_ledger, add_episode_dialog all blocked in recovery_needed.
+        warnings.clear()
+        with (
+            patch("desktop.window.Ledger", side_effect=AssertionError("must not reconcile in recovery")),
+            patch("desktop.window.inspect_storage", side_effect=AssertionError("must not inspect storage in recovery")),
+            patch.object(W.QMessageBox, "warning", side_effect=lambda _p, t, m: warnings.append((t, m))),
+        ):
+            win.reconcile_ledger()
+            win.storage_dialog()
+            win.add_episode_dialog()
+        self.assertEqual(len(warnings), 3)
+
+        # 4. doctor_dialog in recovery_needed MUST stay read-only (deep=False) and disable reconcile button,
+        #    while normal mode continues to pass deep=True and keep reconcile enabled.
+        fake_report = {
+            "summary": "ready",
+            "tools_root": str(self.root),
+            "tools_source": "test",
+            "ok": True,
+            "checks": [],
+        }
+        doctor_calls: list[tuple[str, dict, bool]] = []
+
+        def record_doctor(label_tag):
+            def _drive(dlg):
+                btn = next(
+                    b for b in dlg.findChildren(W.QPushButton) if b.text() == "账本对账与恢复"
+                )
+                doctor_calls[-1] = (label_tag, doctor_calls[-1][1], btn.isEnabled())
+                return 0
+
+            return _drive
+
+        with (
+            patch.object(win, "_load_p1_config", return_value={}),
+            patch(
+                "desktop.window.run_doctor",
+                side_effect=lambda _cfg, **kw: doctor_calls.append(("recovery", kw, True)) or fake_report,
+            ),
+            patch.object(W.QDialog, "exec", record_doctor("recovery")),
+        ):
+            win.doctor_dialog()
+
+        with (
+            patch.object(win_ok, "_load_p1_config", return_value={}),
+            patch(
+                "desktop.window.run_doctor",
+                side_effect=lambda _cfg, **kw: doctor_calls.append(("normal", kw, False)) or fake_report,
+            ),
+            patch.object(W.QDialog, "exec", record_doctor("normal")),
+        ):
+            win_ok.doctor_dialog()
+
+        self.assertEqual(
+            doctor_calls,
+            [
+                ("recovery", {"deep": False, "check_desktop": True}, False),
+                ("normal", {"deep": True, "check_desktop": True}, True),
+            ],
+        )
 
     def test_reconcile_r2_offline_blocked(self):
         p = Planner(self.root / "plan3.json")
@@ -581,8 +797,8 @@ class P02LookupTests(unittest.TestCase):
         self.assertEqual(ep.end, ep.start + LIVE_ESTIMATE_SECONDS)
 
         # 2. Ended episode with stale liveStreamings URLs AND unpadded server node.id:
-        #    must NOT be treated as live, must normalize Episode.gid to standard padded GID,
-        #    and auto mode must route to VOD backup (not live dispatch).
+        #    must NOT be treated as live, must preserve exact server node.id for backend ownership
+        #    matching (B1), and auto mode must route to VOD backup (not live dispatch).
         ended_node = {
             "id": self.GID.rstrip("="),
             "title": "已结束标题",
@@ -604,8 +820,44 @@ class P02LookupTests(unittest.TestCase):
         self.assertEqual(res_ended["archive_cameras"], ["main"])
         ep_ended = res_ended["episode"]
         self.assertFalse(ep_ended.live)
-        self.assertEqual(ep_ended.gid, self.GID)
+        self.assertEqual(ep_ended.gid, self.GID.rstrip("="))
         self.assertEqual(ep_ended.end, stamp("2026-01-01T11:30:00+09:00"))
+
+        # B1 end-to-end through REAL recorder.source.SourceClient:
+        # lookup_episode -> resolve_archive -> list_archive_cameras must all succeed for BOTH
+        # padded and unpadded server node.id, and reject mismatched node.id.
+        from recorder.source import SourceClient, SourceConfig
+
+        for server_id in (self.GID, self.GID.rstrip("=")):
+            with self.subTest(server_id=server_id):
+                def transport(_url, _headers, _body, sid=server_id):
+                    return 200, {
+                        "data": {
+                            "node": {
+                                "id": sid,
+                                "title": "回放验证",
+                                "startedAt": "2026-01-01T10:00:00+09:00",
+                                "endedAt": "2026-01-01T11:00:00+09:00",
+                                "liveStreamings": [],
+                                "archiveStreamings": [
+                                    {"id": "1", "streamingType": "main", "streamingUrl": "https://cdn/main.m3u8"},
+                                    {"id": "2", "streamingType": "sub", "streamingUrl": "https://cdn/sub.m3u8"},
+                                ],
+                            }
+                        }
+                    }, {}
+
+                real_client = SourceClient(
+                    SourceConfig(graphql_url="https://api.test/gql", rest_base="https://api.test"),
+                    transport=transport,
+                )
+                with patch("desktop.source.time.time", return_value=stamp("2026-01-01T12:00:00+09:00")):
+                    looked = lookup_episode(real_client, "18304")
+                ep_real = looked["episode"]
+                self.assertEqual(ep_real.gid, server_id)
+                desc = real_client.resolve_archive(ep_real.gid, "main")
+                self.assertEqual(desc.url, "https://cdn/main.m3u8")
+                self.assertEqual(real_client.list_archive_cameras(ep_real.gid), ["main", "sub"])
 
         with tempfile.TemporaryDirectory() as td:
             p = Planner(Path(td) / "plan.json")

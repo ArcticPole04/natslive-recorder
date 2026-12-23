@@ -606,6 +606,13 @@ class Window(W.QMainWindow):
     def reconcile_ledger(self, parent=None, on_done=None) -> None:
         if self.offline and self.runtime is None:
             return
+        if getattr(self.p, "recovery_needed", False):
+            W.QMessageBox.warning(
+                parent or self,
+                "需先恢复计划文件",
+                "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」完成备份与重建后再执行账本对账。",
+            )
+            return
         if self._reconciling:
             return
         media_root = self._ledger_root()
@@ -701,7 +708,7 @@ class Window(W.QMainWindow):
                 return
             try:
                 if any(t.pending_check_run for t in self.p.tasks.values()):
-                    self.p.reconcile_recovered(media_root)
+                    self.p.reconcile_recovered(media_root, include_review=True)
                 self._refresh_ledger(force=True)
                 self.render()
                 if on_done is not None and (parent is None or owner_alive[0]):
@@ -735,6 +742,13 @@ class Window(W.QMainWindow):
 
     def add_episode_dialog(self, parent=None) -> None:
         if self.offline and self.runtime is None:
+            return
+        if getattr(self.p, "recovery_needed", False):
+            W.QMessageBox.warning(
+                parent or self,
+                "需先恢复计划文件",
+                "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」完成备份与重建后再添加场次。",
+            )
             return
         client = getattr(self.runtime, "client", None) if self.runtime is not None else None
         dlg = W.QDialog(parent or self)
@@ -2060,9 +2074,18 @@ class Window(W.QMainWindow):
         dlg.setMinimumWidth(470)
         lay = W.QVBoxLayout(dlg)
         lay.setSpacing(12)
+        in_recovery = bool(getattr(self.p, "recovery_needed", False))
+        if in_recovery:
+            lay.addWidget(
+                label(
+                    "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」后再保存设置。",
+                    "alert",
+                    True,
+                )
+            )
         auto = W.QCheckBox("登录 Windows 后在托盘恢复预约")
-        auto.setEnabled(not self.offline)
-        if not self.offline:
+        auto.setEnabled(not self.offline and not in_recovery)
+        if not self.offline and not in_recovery:
             try:
                 auto.setChecked(startup())
             except OSError:
@@ -2176,20 +2199,19 @@ class Window(W.QMainWindow):
 
         lay.addWidget(button("移除选中的关注", remove))
         storage_btn = button("存储与清理…", lambda: self.storage_dialog(dlg))
-        storage_btn.setEnabled(not self.offline)
+        storage_btn.setEnabled(not self.offline and not in_recovery)
         if self.offline:
             storage_btn.setToolTip("离线预览模式不访问或清理真实媒体目录，请正式启动后使用")
+        elif in_recovery:
+            storage_btn.setToolTip("请先恢复损坏的预约计划文件后再访问存储与清理")
         lay.addWidget(storage_btn)
 
         def save() -> None:
-            try:
-                if auto.isEnabled():
-                    set_startup(auto.isChecked())
-            except (OSError, ValueError):
+            if getattr(self.p, "recovery_needed", False):
                 W.QMessageBox.warning(
                     dlg,
-                    "保存失败",
-                    "无法更新本机登录项，请检查 Python 路径和系统权限。",
+                    "无法保存设置",
+                    "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」后再保存设置。",
                 )
                 return
             try:
@@ -2208,10 +2230,23 @@ class Window(W.QMainWindow):
                     "无法写入预约计划，请检查磁盘空间和写入权限；设置未保存。",
                 )
                 return
+            try:
+                if auto.isEnabled():
+                    set_startup(auto.isChecked())
+            except (OSError, ValueError):
+                self.render()
+                W.QMessageBox.warning(
+                    dlg,
+                    "部分保存失败",
+                    "预约设置已保存，但无法更新本机登录启动项，请检查 Python 路径和系统权限。",
+                )
+                return
             dlg.accept()
             self.render()
 
-        lay.addWidget(button("保存设置", save, "primary"))
+        save_btn = button("保存设置", save, "primary")
+        save_btn.setEnabled(not in_recovery)
+        lay.addWidget(save_btn)
         dlg.exec()
 
     def storage_dialog(self, parent=None) -> None:
@@ -2220,6 +2255,13 @@ class Window(W.QMainWindow):
                 parent or self,
                 "离线预览模式",
                 "当前为离线预览模式，不访问或清理真实媒体目录；请正式启动后再使用此功能。",
+            )
+            return
+        if getattr(self.p, "recovery_needed", False):
+            W.QMessageBox.warning(
+                parent or self,
+                "需先恢复计划文件",
+                "预约计划文件处于损坏待恢复状态，请先点击主窗口「恢复计划文件…」完成备份与重建后再管理存储与回收。",
             )
             return
         try:
@@ -2547,9 +2589,10 @@ class Window(W.QMainWindow):
                 "当前为离线预览模式，不探测真实运行环境或写入探测文件；请正式启动后再使用此功能。",
             )
             return
+        in_recovery = bool(getattr(self.p, "recovery_needed", False))
         try:
             cfg = self._load_p1_config()
-            report = run_doctor(cfg, deep=True, check_desktop=True)
+            report = run_doctor(cfg, deep=not in_recovery, check_desktop=True)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             W.QMessageBox.warning(
                 self,
@@ -2588,7 +2631,11 @@ class Window(W.QMainWindow):
         lay.addWidget(box, 1)
         btns = W.QHBoxLayout()
         btns.addWidget(button("打开账号接入…", lambda: (dlg.accept(), self.auth_setup())))
-        btns.addWidget(button("账本对账与恢复", lambda: self.reconcile_ledger(dlg)))
+        reconcile_btn = button("账本对账与恢复", lambda: self.reconcile_ledger(dlg))
+        if getattr(self.p, "recovery_needed", False):
+            reconcile_btn.setEnabled(False)
+            reconcile_btn.setToolTip("请先恢复损坏的预约计划文件后再执行账本对账")
+        btns.addWidget(reconcile_btn)
         btns.addStretch()
         btns.addWidget(button("关闭", dlg.accept, "primary"))
         lay.addLayout(btns)

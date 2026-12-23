@@ -643,6 +643,23 @@ class LiveWatchBridgeTests(unittest.TestCase):
         self.assertFalse(srv_ref.running)
         self.assertIsNone(win_off._watch_server)
 
+    def test_n1_oversized_event_line_crossing_chunk_boundary_is_discarded_whole(self):
+        from desktop.live_watch import _AttemptParserState
+
+        ev_path = self.root / "oversized_events.jsonl"
+        tail_json = json.dumps({"event": "BUFFERED", "seq": 1, "size": 188})
+        valid_next = json.dumps({"event": "BUFFERED", "seq": 2, "size": 376})
+        # One physical line > 4 MiB whose tail is valid JSON, followed by a real valid next line.
+        ev_path.write_bytes((b" " * (4 * 1024 * 1024)) + tail_json.encode("utf-8") + b"\n" + valid_next.encode("utf-8") + b"\n")
+        st = _AttemptParserState("a001")
+        st.update(ev_path)
+        self.assertEqual(st.entries, [])
+        self.assertTrue(st._discarding_oversized_line)
+        st.update(ev_path)
+        self.assertFalse(st._discarding_oversized_line)
+        # Only seq=2 (the real second line) is parsed; seq=1 tail of oversized line is discarded.
+        self.assertEqual([e.seq for e in st.entries], [2])
+
 
 if __name__ == "__main__":
     unittest.main()
