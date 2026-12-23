@@ -228,9 +228,11 @@ class Window(W.QMainWindow):
         self._ledger_signature = None
         self._ledger_stat_key = None
         self._ledger_last_read = 0.0
+        self._disk_free_cache: tuple[float, Path | None, str] = (0.0, None, "—")
         self._reconciling = False
         self._reconcile_timer: C.QTimer | None = None
         self._closed = False
+        self._auth_needs_attention = False
         self.notice_ids = {n["id"] for n in p.notices}
         self.quitting = False
         self.tray = None
@@ -243,64 +245,120 @@ class Window(W.QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         outer = W.QVBoxLayout(root)
-        outer.setContentsMargins(22, 16, 22, 14)
-        outer.setSpacing(14)
-        top = W.QHBoxLayout()
-        outer.addLayout(top)
-        logo = label("")
-        logo.setPixmap(self.windowIcon().pixmap(32, 32))
-        top.addWidget(logo)
+        outer.setContentsMargins(20, 0, 20, 0)
+        outer.setSpacing(0)
+
+        # --- App Bar (48px) ---
+        appbar = W.QFrame()
+        appbar.setObjectName("appbar")
+        appbar.setFixedHeight(48)
+        top = W.QHBoxLayout(appbar)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(10)
+        self._logo_lbl = label("")
+        self._logo_lbl.setPixmap(self.windowIcon().pixmap(28, 28))
+        top.addWidget(self._logo_lbl)
         top.addWidget(label("NATSLIVE", "logo"))
-        top.addSpacing(22)
+        top.addSpacing(12)
+
+        nav_capsule = W.QFrame()
+        nav_capsule.setObjectName("nav_capsule")
+        nav_lay = W.QHBoxLayout(nav_capsule)
+        nav_lay.setContentsMargins(3, 3, 3, 3)
+        nav_lay.setSpacing(2)
         self.tabs = []
+        self._tab_titles = ["节目表", "我的预约", "录制记录", "提醒"]
+        self._tab_icons = [
+            ("calendar", "calendar_filled"),
+            ("record", "record"),
+            ("film", "film"),
+            ("bell", "bell_filled"),
+        ]
         group = W.QButtonGroup(self)
-        for i, title in enumerate(["节目表", "我的预约", "录制记录", "提醒"]):
+        for i, title in enumerate(self._tab_titles):
             b = button(title, lambda _, idx=i: self.switch(idx), "tab")
             b.setCheckable(True)
+            b.setIconSize(C.QSize(16, 16))
             group.addButton(b)
-            top.addWidget(b)
+            nav_lay.addWidget(b)
             self.tabs.append(b)
         self.tabs[0].setChecked(True)
+        top.addWidget(nav_capsule)
         top.addStretch()
-        self.auth_btn = button("账号接入", self.auth_setup)
+
+        self.auth_btn = button("账号接入" if offline else "已接入", self.auth_setup, "auth_pill")
         self.auth_btn.setEnabled(not offline)
         if offline:
             self.auth_btn.setToolTip("离线预览模式不读取或修改真实账号，请正式启动后使用")
         top.addWidget(self.auth_btn)
-        self.doctor_btn = button("环境自检", self.doctor_dialog)
+        self.doctor_btn = button("环境自检", self.doctor_dialog, "subtle")
         self.doctor_btn.setEnabled(not offline)
         if offline:
             self.doctor_btn.setToolTip("离线预览模式不探测真实运行环境，请正式启动后使用")
         top.addWidget(self.doctor_btn)
-        top.addWidget(button("设置", self.settings))
-        tools = W.QHBoxLayout()
-        outer.addLayout(tools)
+        self.settings_btn = button("设置", self.settings, "subtle")
+        top.addWidget(self.settings_btn)
+        self.theme_btn = button("", self._cycle_theme, "icon_btn")
+        self.theme_btn.setFixedSize(30, 30)
+        self.theme_btn.setToolTip("切换亮色 / 暗色主题")
+        top.addWidget(self.theme_btn)
+        outer.addWidget(appbar)
+        outer.addWidget(Divider())
+
+        # --- Monitor Bar (64px / 28px collapsed, hidden on Notices tab) ---
+        self.monitor_bar = MonitorBar()
+        self.monitor_bar.card_clicked.connect(self._on_monitor_card_clicked)
+        outer.addWidget(self.monitor_bar)
+        self._monitor_divider = Divider()
+        outer.addWidget(self._monitor_divider)
+
+        # --- Toolbar (48px) ---
+        toolbar = W.QFrame()
+        toolbar.setObjectName("toolbar")
+        toolbar.setFixedHeight(48)
+        tools = W.QHBoxLayout(toolbar)
+        tools.setContentsMargins(0, 8, 0, 8)
+        tools.setSpacing(8)
         self.search = W.QLineEdit()
         self.search.setClearButtonEnabled(True)
+        self.search.setMinimumHeight(32)
         self.search.setPlaceholderText("搜索出演者、节目名或简介    Ctrl+F")
         self.search.setAccessibleName("搜索节目")
         self.search.setMaxLength(80)
+        self._search_action = self.search.addAction(
+            icons.icon("search", 16, color="text-tertiary"),
+            W.QLineEdit.LeadingPosition,
+        )
         self.search.textChanged.connect(self.render)
         tools.addWidget(self.search, 1)
-        self.follow_btn = button("关注出演者", self.follow)
-        tools.addWidget(self.follow_btn)
         self.only = W.QCheckBox("只看关注")
+        self.only.setObjectName("filter_chip")
+        self.only.setCursor(C.Qt.PointingHandCursor)
         self.only.toggled.connect(self.render)
         tools.addWidget(self.only)
+        self.follow_btn = button("关注出演者", self.follow)
+        self.follow_btn.setMinimumHeight(32)
+        tools.addWidget(self.follow_btn)
         self.read = button("全部已读", self.mark_read)
+        self.read.setMinimumHeight(32)
         tools.addWidget(self.read)
-        self.refresh = button("刷新节目表", self.reload)
+        self.refresh = button("刷新节目表", self.reload, "subtle")
+        self.refresh.setMinimumHeight(32)
         self.refresh.setEnabled(not offline)
         tools.addWidget(self.refresh)
-        self.add_ep_btn = button("按场次号添加…", self.add_episode_dialog)
+        self.add_ep_btn = button("按场次号添加", self.add_episode_dialog)
+        self.add_ep_btn.setMinimumHeight(32)
         self.add_ep_btn.setEnabled(not offline)
         if offline:
             self.add_ep_btn.setToolTip("离线预览模式不查询真实场次，请正式启动后使用")
         tools.addWidget(self.add_ep_btn)
+        outer.addWidget(toolbar)
+
+        # --- Main Splitter (List + Inspector) ---
         splitter = W.QSplitter()
-        outer.addWidget(splitter, 1)
         splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(2)
+        splitter.setHandleWidth(12)
+        outer.addWidget(splitter, 1)
         left = W.QFrame()
         left.setObjectName("sheet")
         lay = W.QVBoxLayout(left)
@@ -309,7 +367,7 @@ class Window(W.QMainWindow):
         splitter.addWidget(left)
         self.table = W.QTableWidget(0, 3)
         t = self.table
-        lay.addWidget(t)
+        lay.addWidget(t, 1)
         t.setAccessibleName("节目与预约列表")
         t.setShowGrid(False)
         t.setWordWrap(False)
@@ -333,12 +391,17 @@ class Window(W.QMainWindow):
         self.empty = EmptyStateWidget()
         self.empty.action_triggered.connect(self._on_empty_action)
         lay.addWidget(self.empty, 1)
-        self.summary = label()
-        self.summary.setContentsMargins(14, 10, 14, 12)
+        lay.addWidget(Divider())
+        self.summary = label("", "tertiary")
+        self.summary.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
+        self.summary.setContentsMargins(14, 8, 14, 8)
         lay.addWidget(self.summary)
+
+        # --- Inspector (360..420px) ---
         inspector = W.QFrame()
         inspector.setObjectName("sheet")
-        inspector.setMinimumWidth(308)
+        inspector.setMinimumWidth(360)
+        inspector.setMaximumWidth(420)
         splitter.addWidget(inspector)
         column = W.QVBoxLayout(inspector)
         column.setContentsMargins(0, 0, 0, 0)
@@ -346,43 +409,105 @@ class Window(W.QMainWindow):
         scroll = W.QScrollArea()
         scroll.setFrameShape(W.QFrame.NoFrame)
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(308)
+        scroll.setMinimumWidth(356)
         column.addWidget(scroll, 1)
         self.inspector = inspector
         self.side = W.QWidget()
         self.side.setObjectName("side")
         scroll.setWidget(self.side)
         panel = W.QVBoxLayout(self.side)
-        panel.setContentsMargins(20, 16, 20, 8)
-        panel.setSpacing(12)
-        self.state = label("", "teal", True)
+        panel.setContentsMargins(20, 16, 20, 16)
+        panel.setSpacing(14)
+
+        # Section 1: Header
+        hdr_row = W.QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        self.state = StatusPill()
+        hdr_row.addWidget(self.state)
+        self.series_lbl = label("", "tertiary", True)
+        hdr_row.addWidget(self.series_lbl, 1)
+        panel.addLayout(hdr_row)
         self.title = label("", "headline", True)
         self.cast = label("", "normal", True)
+        panel.addWidget(self.title)
+        panel.addWidget(self.cast)
+
+        # Section 2: Time (local & JST side-by-side)
+        time_row = W.QHBoxLayout()
+        time_row.setContentsMargins(0, 0, 0, 0)
+        time_row.setSpacing(10)
+        local_tag = label("本地", "tz_tag")
+        self._local_time_lbl = label("", "mono")
+        jst_tag = label("日本", "tz_tag")
+        self._jst_time_lbl = label("", "mono")
+        time_row.addWidget(local_tag)
+        time_row.addWidget(self._local_time_lbl)
+        time_row.addSpacing(4)
+        time_row.addWidget(jst_tag)
+        time_row.addWidget(self._jst_time_lbl)
+        time_row.addStretch()
+        panel.addLayout(time_row)
         self.when = label("", "muted", True)
-        for w in (self.state, self.title, self.cast, self.when):
-            panel.addWidget(w)
+        self.when.setVisible(False)
+        panel.addWidget(self.when)
+
+        panel.addWidget(Divider())
+
+        # Section 3: Details (cameras banner + bounded description + task cards)
+        self.cameras_banner = W.QFrame()
+        self.cameras_banner.setObjectName("info_banner")
+        cb_lay = W.QHBoxLayout(self.cameras_banner)
+        cb_lay.setContentsMargins(10, 8, 10, 8)
+        cb_lay.setSpacing(8)
+        self._cameras_icon = W.QLabel()
+        self._cameras_icon.setFixedSize(16, 16)
+        cb_lay.addWidget(self._cameras_icon, 0, C.Qt.AlignTop)
         self.cameras_hint = label("", "teal", True)
         self.cameras_hint.setObjectName("cameras_hint")
-        self.cameras_hint.setVisible(False)
-        panel.addWidget(self.cameras_hint)
+        cb_lay.addWidget(self.cameras_hint, 1)
+        self.cameras_banner.setVisible(False)
+        panel.addWidget(self.cameras_banner)
+
         self.body = W.QTextEdit()
         self.body.setReadOnly(True)
         self.body.setAccessibleName("节目原文与提醒")
         self.body.setMinimumHeight(56)
-        self.body.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Ignored)
-        panel.addWidget(self.body, 1)
+        self.body.setMaximumHeight(120)
+        self.body.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Maximum)
+        panel.addWidget(self.body)
+
+        self._task_cards_wrap = W.QWidget()
+        self._task_cards_lay = W.QVBoxLayout(self._task_cards_wrap)
+        self._task_cards_lay.setContentsMargins(0, 0, 0, 0)
+        self._task_cards_lay.setSpacing(8)
+        self._task_cards_wrap.setVisible(False)
+        panel.addWidget(self._task_cards_wrap)
+
         self.report = label("", "alert", True)
+        self.report.setVisible(False)
         panel.addWidget(self.report)
-        panel = W.QVBoxLayout()
-        panel.setContentsMargins(20, 6, 20, 14)
-        panel.setSpacing(7)
-        column.addLayout(panel)
-        self.important = W.QCheckBox("重要场次 · 资源冲突时优先")
-        panel.addWidget(self.important)
+
+        # Section 4: Reservation Settings (collapsible/conditional)
+        self._settings_section = W.QWidget()
+        set_lay = W.QVBoxLayout(self._settings_section)
+        set_lay.setContentsMargins(0, 4, 0, 0)
+        set_lay.setSpacing(10)
+        set_lay.addWidget(Divider())
+        set_lay.addWidget(label("预约设置", "section_title"))
+        self.important = SwitchCheckBox("重要场次 · 资源冲突时优先")
+        set_lay.addWidget(self.important)
+
+        form = W.QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        form.setLabelAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
         self.replay = W.QComboBox()
         self.replay.setAccessibleName("回放标记")
         self.replay.addItems(["回放情况：未知", "有回放", "没有回放 · 优先保留直播"])
-        panel.addWidget(self.replay)
+        self._replay_lbl = label("回放", "muted")
+        form.addRow(self._replay_lbl, self.replay)
+
         self.camera_box = W.QComboBox()
         self.camera_box.setAccessibleName("录制机位")
         self.camera_box.addItems([
@@ -393,19 +518,23 @@ class Window(W.QMainWindow):
         self.camera_box.setToolTip(
             "同场双机位将占用 2 路并发槽位；建议将单任务分片线程数控制在 1–3 以降低限流风险"
         )
-        panel.addWidget(self.camera_box)
+        self._camera_lbl = label("机位", "muted")
+        form.addRow(self._camera_lbl, self.camera_box)
+        set_lay.addLayout(form)
+
         self.advanced_toggle = W.QPushButton("高级选项（画质 / 时长） ▸")
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.setChecked(False)
         self.advanced_toggle.setObjectName("advanced_toggle")
         self.advanced_toggle.setCursor(C.Qt.PointingHandCursor)
         self.advanced_toggle.toggled.connect(self._on_advanced_toggled)
-        panel.addWidget(self.advanced_toggle)
-        self.advanced_panel = W.QWidget()
+        set_lay.addWidget(self.advanced_toggle)
+
+        self.advanced_panel = W.QFrame()
         self.advanced_panel.setObjectName("advanced_panel")
         adv_lay = W.QFormLayout(self.advanced_panel)
-        adv_lay.setContentsMargins(0, 0, 0, 0)
-        adv_lay.setSpacing(6)
+        adv_lay.setContentsMargins(10, 10, 10, 10)
+        adv_lay.setSpacing(8)
         self.quality_box = W.QComboBox()
         self.quality_box.setObjectName("task_quality_box")
         self.quality_box.setAccessibleName("单场画质覆盖")
@@ -438,38 +567,71 @@ class Window(W.QMainWindow):
         adv_lay.addRow(label("单场画质", "muted"), self.quality_box)
         adv_lay.addRow(label("单场最长录制", "muted"), self.runtime_box)
         self.advanced_panel.setVisible(False)
-        panel.addWidget(self.advanced_panel)
+        set_lay.addWidget(self.advanced_panel)
+        panel.addWidget(self._settings_section)
+        panel.addStretch()
+
+        # Section 5: Fixed Bottom Actions Bar
+        act_bar = W.QFrame()
+        act_bar.setObjectName("inspector_actions")
+        act_lay = W.QVBoxLayout(act_bar)
+        act_lay.setContentsMargins(20, 12, 20, 14)
+        act_lay.setSpacing(8)
         self.book_btn = button("预约录制", self.book, "primary")
-        actions = W.QHBoxLayout()
-        actions.addWidget(self.book_btn, 1)
-        self.cancel_btn = button("取消预约", self.cancel)
-        actions.addWidget(self.cancel_btn)
-        self.reacquire_btn = button("重新获取", self.reacquire)
-        self.reacquire_btn.setToolTip("重新下载并核验失效素材；旧原片与失效回执保留")
-        self.reacquire_btn.setVisible(False)
-        actions.addWidget(self.reacquire_btn)
-        panel.addLayout(actions)
+        self.book_btn.setMinimumHeight(40)
+        act_lay.addWidget(self.book_btn)
+
         self.watch_btn = button("实时观看", self.watch_live, "primary")
+        self.watch_btn.setMinimumHeight(36)
         self.watch_btn.setToolTip(
             "本地只读回环实时观看（支持浏览器双屏回看及 VLC / ffplay 外部播放器，零影响录制）"
         )
         self.watch_btn.setVisible(False)
-        panel.addWidget(self.watch_btn)
+        act_lay.addWidget(self.watch_btn)
+
+        sec_row = W.QHBoxLayout()
+        sec_row.setContentsMargins(0, 0, 0, 0)
+        sec_row.setSpacing(8)
+        self.cancel_btn = button("取消预约", self.cancel, "danger")
+        self.cancel_btn.setMinimumHeight(32)
+        sec_row.addWidget(self.cancel_btn, 1)
+        self.reacquire_btn = button("重新获取", self.reacquire)
+        self.reacquire_btn.setMinimumHeight(32)
+        self.reacquire_btn.setToolTip("重新下载并核验失效素材；旧原片与失效回执保留")
+        self.reacquire_btn.setVisible(False)
+        sec_row.addWidget(self.reacquire_btn, 1)
         self.files = button("查看录制素材", self.outputs)
-        panel.addWidget(self.files)
-        splitter.setSizes([740, 370])
+        self.files.setMinimumHeight(32)
+        sec_row.addWidget(self.files, 1)
+        act_lay.addLayout(sec_row)
+        column.addWidget(act_bar)
+
+        splitter.setSizes([860, 380])
         splitter.setStretchFactor(0, 1)
-        self.status = label(
-            "离线预览 · 使用示例数据" if offline else "正在启动…", "muted", True
-        )
-        self.health = label()
-        self.recover_btn = button("恢复计划文件…", self.recover_plan, "primary")
+
+        # --- Status Bar (28px) ---
+        outer.addSpacing(8)
+        outer.addWidget(Divider())
+        statusbar = W.QFrame()
+        statusbar.setObjectName("statusbar")
+        statusbar.setFixedHeight(28)
+        bottom = W.QHBoxLayout(statusbar)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(10)
+        self.recover_btn = button("恢复计划文件…", self.recover_plan, "danger")
         self.recover_btn.setVisible(False)
-        bottom = W.QHBoxLayout()
+        self.status = label(
+            "离线预览 · 使用示例数据" if offline else "正在启动…", "muted", False
+        )
+        self.health = label("", "mono")
         bottom.addWidget(self.recover_btn)
         bottom.addWidget(self.status, 1)
         bottom.addWidget(self.health)
-        outer.addLayout(bottom)
+        outer.addWidget(statusbar)
+
+        self._refresh_icons()
+        theme.on_system_change(self._on_system_theme_changed)
+
         G.QShortcut(G.QKeySequence.Find, self, activated=self.search.setFocus)
         G.QShortcut(G.QKeySequence.Refresh, self, activated=self.reload)
         self.timer = C.QTimer(self)
@@ -498,6 +660,160 @@ class Window(W.QMainWindow):
             self.reload()
         elif self.mode == 1:
             self.switch(0)
+
+    def _apply_ui_theme(self, pref: str | None = None) -> None:
+        target = pref or getattr(self.p, "ui_theme", "system")
+        theme.apply_theme(W.QApplication.instance(), target)
+        icons.clear_cache()
+        self.setWindowIcon(mark())
+        self._logo_lbl.setPixmap(self.windowIcon().pixmap(28, 28))
+        self._refresh_icons()
+        self.table.viewport().update()
+        self.state.update()
+
+    def _on_system_theme_changed(self, _mode: str) -> None:
+        if getattr(self.p, "ui_theme", "system") == "system":
+            self._apply_ui_theme("system")
+
+    def _cycle_theme(self) -> None:
+        nxt = "dark" if theme.current_mode() == "light" else "light"
+        if not self.offline and not getattr(self.p, "recovery_needed", False):
+            try:
+                self.p.update_settings(
+                    self.p.stay,
+                    list(self.p.follows),
+                    ui_theme=nxt,
+                )
+            except (OSError, ValueError):
+                pass
+        else:
+            self.p.ui_theme = nxt
+        self._apply_ui_theme(nxt)
+
+    def _refresh_icons(self) -> None:
+        for idx, b in enumerate(self.tabs):
+            reg, filled = self._tab_icons[idx]
+            active = idx == self.mode
+            b.setIcon(
+                icons.icon(
+                    filled if active else reg,
+                    16,
+                    color="text-primary" if active else "text-secondary",
+                )
+            )
+        self._search_action.setIcon(icons.icon("search", 16, color="text-tertiary"))
+        self.doctor_btn.setIcon(icons.icon("wrench", 16, color="text-secondary"))
+        self.settings_btn.setIcon(icons.icon("settings", 16, color="text-secondary"))
+        self.theme_btn.setIcon(icons.icon("dark_theme", 16, color="text-secondary"))
+        self.follow_btn.setIcon(icons.icon("person", 16, color="text-secondary"))
+        self.read.setIcon(icons.icon("checkmark_circle", 16, color="text-secondary"))
+        self.refresh.setIcon(icons.icon("arrow_clockwise", 16, color="text-secondary"))
+        self.add_ep_btn.setIcon(icons.icon("add", 16, color="text-secondary"))
+        self.files.setIcon(icons.icon("folder_open", 16, color="text-secondary"))
+        self.reacquire_btn.setIcon(icons.icon("arrow_clockwise", 16, color="text-secondary"))
+        self._update_auth_button(self._auth_needs_attention)
+        self.monitor_bar.refresh_icons()
+        self.empty.refresh_icons()
+
+    def _disk_free_text(self) -> str:
+        if self.offline and self.runtime is None:
+            return "—"
+        root = self._ledger_root()
+        if root is None:
+            return "—"
+        now_m = time.monotonic()
+        cached_ts, cached_root, cached_txt = self._disk_free_cache
+        if cached_root == root and (now_m - cached_ts) < 30.0:
+            return cached_txt
+        try:
+            info = inspect_storage(root)
+            free_b = info.get("free_bytes")
+            txt = f"{free_b / (1024**3):.1f} GB" if free_b is not None else "—"
+        except Exception:
+            txt = "—"
+        self._disk_free_cache = (now_m, root, txt)
+        return txt
+
+    def _update_monitor_bar(self) -> None:
+        show = self.mode != 3
+        self.monitor_bar.setVisible(show)
+        self._monitor_divider.setVisible(show)
+        if not show:
+            return
+        p = self.p
+        active = sum(t.phase in ACTIVE for t in p.tasks.values())
+        pending_eps: set[str] = set()
+        error_eps: set[str] = set()
+        for tk, t in p.tasks.items():
+            eid = task_episode_id(tk)
+            ledger = self._task_ledger(t)
+            if t.phase == "done" and ledger and ledger.get("kind") != "verified":
+                pending_eps.add(eid)
+            if t.phase == "failed" or (ledger and ledger.get("kind") == "lost"):
+                error_eps.add(eid)
+        self.monitor_bar.update_metrics(
+            active=active,
+            pending=len(pending_eps),
+            errors=len(error_eps),
+            disk_text=self._disk_free_text(),
+        )
+
+    def _on_monitor_card_clicked(self, key: str) -> None:
+        if key == "active":
+            self.switch(1)
+        elif key in ("pending", "error"):
+            self.switch(2)
+        elif key == "disk" and not self.offline:
+            self.storage_dialog()
+
+    def _update_tab_badges(self) -> None:
+        p = self.p
+        pending_eps = {
+            task_episode_id(tk)
+            for tk, t in p.tasks.items()
+            if t.phase in PENDING
+        }
+        check_eps = {
+            task_episode_id(tk)
+            for tk, t in p.tasks.items()
+            if t.phase == "done" and (self._task_ledger(t) or {}).get("kind") != "verified"
+        }
+        unread = sum(not x["read"] for x in p.notices)
+        counts = [0, len(pending_eps), len(check_eps), unread]
+        for idx, (title, cnt) in enumerate(zip(self._tab_titles, counts, strict=True)):
+            self.tabs[idx].setText(f"{title}  {cnt}" if cnt else title)
+            reg, filled = self._tab_icons[idx]
+            active = idx == self.mode
+            self.tabs[idx].setIcon(
+                icons.icon(
+                    filled if active else reg,
+                    16,
+                    color="text-primary" if active else "text-secondary",
+                )
+            )
+
+    def _rebuild_task_cards(self, tasks: list[tuple[str, object]]) -> None:
+        while self._task_cards_lay.count():
+            item = self._task_cards_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not tasks:
+            self._task_cards_wrap.setVisible(False)
+            return
+        for tk, t in tasks:
+            phase = t.phase
+            ledger = self._task_ledger(t)
+            st = STATUS.get(phase, "")
+            if phase == "done" and ledger and ledger.get("label"):
+                st = ledger["label"]
+            detail = self._format_task_report(tk, t, include_prefix=False)
+            alert = ""
+            if phase in ACTIVE and self.runtime:
+                alert = getattr(self.runtime, "live_alerts", {}).get(tk, "")
+            card = TaskCard(camera_label(tk, t), st, detail=detail, alert=alert)
+            self._task_cards_lay.addWidget(card)
+        self._task_cards_wrap.setVisible(True)
 
     @staticmethod
     def _valid_run_id(value: object) -> bool:
@@ -1230,7 +1546,8 @@ class Window(W.QMainWindow):
         self.recover_btn.setVisible(bool(getattr(p, "recovery_needed", False)))
         q = self.search.text().strip()
         n = sum(not x["read"] for x in p.notices)
-        self.tabs[3].setText("提醒" + (f"  {n}" if n else ""))
+        self._update_tab_badges()
+        self._update_monitor_bar()
         self.read.setVisible(self.mode == 3)
         self.read.setEnabled(bool(n))
         self.only.setVisible(self.mode == 0)
@@ -1418,7 +1735,7 @@ class Window(W.QMainWindow):
             self._synced_ref_key = ""
             self._inspector_drafts.clear()
             self.inspector.hide()
-            self.cameras_hint.setVisible(False)
+            self.cameras_banner.setVisible(False)
             self.reacquire_btn.setVisible(False)
             self.watch_btn.setVisible(False)
             return
@@ -1433,7 +1750,7 @@ class Window(W.QMainWindow):
             self._synced_camera_mode = ""
             self._synced_ref_key = ""
             self.inspector.hide()
-            self.cameras_hint.setVisible(False)
+            self.cameras_banner.setVisible(False)
             self.reacquire_btn.setVisible(False)
             self.watch_btn.setVisible(False)
             return
@@ -1464,15 +1781,18 @@ class Window(W.QMainWindow):
                     if task_camera(ref_pool[0][0], t0) != "main"
                     else ledger0["label"]
                 )
-        self.state.setText(
-            note["title"] if note else display_state + "   /   " + (e.series or "NATSLIVE")
+        self.state.setText(values[0] if note else display_state)
+        self.series_lbl.setText(
+            note["title"] if note else (e.series or "NATSLIVE")
         )
         self.title.setText(e.title)
         self.cast.setText(e.cast or "出演者信息尚未同步")
         jst = datetime.fromtimestamp(e.start, timezone(timedelta(hours=9)))
-        self.when.setText(
-            "本地  " + local(e.start) + "    日本  " + jst.strftime("%m/%d %H:%M")
-        )
+        local_str = local(e.start)
+        jst_str = jst.strftime("%m/%d %H:%M")
+        self._local_time_lbl.setText(local_str)
+        self._jst_time_lbl.setText(jst_str)
+        self.when.setText(f"本地  {local_str}    日本  {jst_str}")
         cams = tuple(dict.fromkeys(getattr(e, "cameras", ()) or ()))
         is_live_src = (k in self.p.air) or bool(e.live)
         prefix = "当前直播" if is_live_src else "已查回放"
@@ -1481,24 +1801,36 @@ class Window(W.QMainWindow):
             self.cameras_hint.setObjectName("teal")
             self.cameras_hint.style().unpolish(self.cameras_hint)
             self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_banner.setProperty("accent", "brand")
+            self.cameras_banner.style().unpolish(self.cameras_banner)
+            self.cameras_banner.style().polish(self.cameras_banner)
+            self._cameras_icon.setPixmap(icons.pixmap("info", 16, color="brand"))
             self.cameras_hint.setText(
                 f"{prefix}可用机位：{' + '.join(parts)} · 支持双机位并发"
             )
-            self.cameras_hint.setVisible(True)
+            self.cameras_banner.setVisible(True)
         elif cams == ("main",):
             self.cameras_hint.setObjectName("muted")
             self.cameras_hint.style().unpolish(self.cameras_hint)
             self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_banner.setProperty("accent", "")
+            self.cameras_banner.style().unpolish(self.cameras_banner)
+            self.cameras_banner.style().polish(self.cameras_banner)
+            self._cameras_icon.setPixmap(icons.pixmap("info", 16, color="st-info"))
             self.cameras_hint.setText(f"{prefix}已检测到机位：仅主机位")
-            self.cameras_hint.setVisible(True)
+            self.cameras_banner.setVisible(True)
         elif cams:
             self.cameras_hint.setObjectName("muted")
             self.cameras_hint.style().unpolish(self.cameras_hint)
             self.cameras_hint.style().polish(self.cameras_hint)
+            self.cameras_banner.setProperty("accent", "")
+            self.cameras_banner.style().unpolish(self.cameras_banner)
+            self.cameras_banner.style().polish(self.cameras_banner)
+            self._cameras_icon.setPixmap(icons.pixmap("info", 16, color="st-info"))
             self.cameras_hint.setText(f"{prefix}已检测到机位：仅副机位（{cams[0]}）")
-            self.cameras_hint.setVisible(True)
+            self.cameras_banner.setVisible(True)
         else:
-            self.cameras_hint.setVisible(False)
+            self.cameras_banner.setVisible(False)
         body = note["body"] if note else e.description or "暂无节目简介"
         if self.body.toPlainText() != body:
             self.body.setPlainText(body)
@@ -1510,7 +1842,8 @@ class Window(W.QMainWindow):
         ]
         msg = "\n".join(report_lines)
         self.report.setText(msg)
-        self.report.setVisible(bool(msg))
+        self.report.setVisible(False)
+        self._rebuild_task_cards(tasks)
         all_editable = not tasks or all(
             t.phase in ("wait", "cancelled") and not t.pending_check_run
             for _, t in tasks
@@ -1528,8 +1861,11 @@ class Window(W.QMainWindow):
             t.phase == "done" and bool((self._task_ledger(t) or {}).get("can_reacquire"))
             for _, t in tasks
         )
+        self._settings_section.setVisible(all_editable or can_add_camera)
         self.important.setVisible(all_editable)
+        self._replay_lbl.setVisible(all_editable)
         self.replay.setVisible(all_editable)
+        self._camera_lbl.setVisible(all_editable or can_add_camera)
         self.camera_box.setVisible(all_editable or can_add_camera)
         adv_visible = all_editable or can_add_camera
         self.advanced_toggle.setVisible(adv_visible)
@@ -1544,21 +1880,34 @@ class Window(W.QMainWindow):
             self.book_btn.setText("追加另一机位")
         elif has_retryable:
             self.book_btn.setText("补录回放")
-        self.book_btn.setVisible(all_editable or can_add_camera or has_retryable)
+        book_visible = all_editable or can_add_camera or has_retryable
+        self.book_btn.setVisible(book_visible)
         self.cancel_btn.setVisible(has_pending)
         self.cancel_btn.setText("停止录制" if has_active else "取消预约")
         self.reacquire_btn.setVisible(can_reacquire)
         self._refresh_watch_snapshot()
         live_watch = self._episode_live_watch_streams(k)
         self.watch_btn.setText("实时观看（双机位）" if len(live_watch) > 1 else "实时观看")
+        watch_role = "primary" if not book_visible else ""
+        if self.watch_btn.objectName() != watch_role:
+            self.watch_btn.setObjectName(watch_role)
+            self.watch_btn.style().unpolish(self.watch_btn)
+            self.watch_btn.style().polish(self.watch_btn)
+        self.watch_btn.setIcon(
+            icons.icon(
+                "play",
+                16,
+                color="text-on-brand" if watch_role == "primary" else "text-primary",
+            )
+        )
         self.watch_btn.setVisible(bool(live_watch))
         self.files.setVisible(any(t.files or t.runs for _, t in tasks))
 
     def _save_failed(self) -> None:
         message = "保存失败：无法写入预约计划，请检查磁盘空间和写入权限；本次操作未生效。"
         self.status.setText(message)
-        if self.report.isVisible():
-            self.report.setText(message)
+        self.report.setText(message)
+        self.report.setVisible(True)
 
     def recover_plan(self) -> None:
         if not getattr(self.p, "recovery_needed", False):
@@ -2404,11 +2753,21 @@ class Window(W.QMainWindow):
             return {}
 
     def _update_auth_button(self, needs_attention: bool) -> None:
-        role = "primary" if needs_attention else ""
+        self._auth_needs_attention = needs_attention
+        role = "primary" if needs_attention else "auth_pill"
         if self.auth_btn.objectName() != role:
             self.auth_btn.setObjectName(role)
             self.auth_btn.style().unpolish(self.auth_btn)
             self.auth_btn.style().polish(self.auth_btn)
+        if self.offline:
+            self.auth_btn.setText("账号接入")
+            self.auth_btn.setIcon(icons.icon("person_key", 15, color="text-disabled"))
+        elif needs_attention:
+            self.auth_btn.setText("需重新授权")
+            self.auth_btn.setIcon(icons.icon("warning", 15, color="text-on-brand"))
+        else:
+            self.auth_btn.setText("已接入")
+            self.auth_btn.setIcon(icons.icon("checkmark_circle_filled", 15, color="st-success"))
 
     def _apply_auth_saved(self) -> None:
         self._update_auth_button(False)
@@ -2771,6 +3130,7 @@ class Window(W.QMainWindow):
     def closeEvent(self, event: G.QCloseEvent) -> None:
         if self.offline or self.quitting:
             self._closed = True
+            theme.off_system_change(self._on_system_theme_changed)
             if self._reconcile_timer is not None:
                 self._reconcile_timer.stop()
                 self._reconcile_timer = None
