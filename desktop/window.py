@@ -348,7 +348,7 @@ class Window(W.QMainWindow):
         self.refresh.setMinimumHeight(32)
         self.refresh.setEnabled(not offline)
         tools.addWidget(self.refresh)
-        self.add_ep_btn = button("按场次号添加", self.add_episode_dialog)
+        self.add_ep_btn = button("按场次号添加…", self.add_episode_dialog)
         self.add_ep_btn.setMinimumHeight(32)
         self.add_ep_btn.setEnabled(not offline)
         if offline:

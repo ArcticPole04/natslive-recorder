@@ -410,11 +410,14 @@ class SwitchCheckBox(W.QCheckBox):
         elif checked:
             track_bg = G.QColor(theme.token(m, "brand"))
             track_border = track_bg
-            thumb_color = G.QColor(theme.token(m, "text-on-brand"))
+            thumb_color = G.QColor(theme.token(m, "switch-thumb"))
         else:
-            track_bg = G.QColor(theme.token(m, "bg-control"))
-            track_border = G.QColor(theme.token(m, "stroke-strong"))
-            thumb_color = G.QColor(theme.token(m, "text-secondary"))
+            # Off track must stay visible against bg-layer; bg-control is the same
+            # white as the inspector panel, which made the switch collapse into a
+            # lone dot. Fluent 3 keeps the thumb light and lets the track carry state.
+            track_bg = G.QColor(theme.token(m, "stroke-strong"))
+            track_border = track_bg
+            thumb_color = G.QColor(theme.token(m, "switch-thumb"))
 
         painter.setPen(G.QPen(track_border, 1.0))
         painter.setBrush(track_bg)

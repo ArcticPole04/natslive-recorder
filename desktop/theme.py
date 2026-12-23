@@ -52,6 +52,8 @@ TOKENS: dict[str, dict[str, str]] = {
         "text-tertiary": "#5C6B76",
         "text-disabled": "#A3B0B9",
         "text-on-brand": "#FFFFFF",
+        # Switch: thumb stays light in both states; the track carries the state.
+        "switch-thumb": "#FFFFFF",
         # Brand
         "brand": "#0F6B63",
         "brand-hover": "#0B544E",
@@ -90,6 +92,8 @@ TOKENS: dict[str, dict[str, str]] = {
         "text-tertiary": "#8A99A3",
         "text-disabled": "#55626C",
         "text-on-brand": "#04211F",
+        # Switch: thumb stays light in both states; the track carries the state.
+        "switch-thumb": "#FFFFFF",
         # Brand
         "brand": "#3CC9BC",
         "brand-hover": "#55D6CA",
@@ -772,8 +776,14 @@ def apply_theme(app: W.QApplication | None, mode: str) -> str:
     resolved = resolve_mode(mode)
     _ACTIVE_MODE = resolved
     if app is not None:
-        app.setPalette(_build_palette(resolved))
-        app.setStyleSheet(build_qss(resolved))
+        # Tolerate duck-typed app objects (test doubles) that only expose part of
+        # the QApplication surface; a real QApplication always has both setters.
+        set_palette = getattr(app, "setPalette", None)
+        if callable(set_palette):
+            set_palette(_build_palette(resolved))
+        set_stylesheet = getattr(app, "setStyleSheet", None)
+        if callable(set_stylesheet):
+            set_stylesheet(build_qss(resolved))
     return resolved
 
 
