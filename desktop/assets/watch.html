@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NATSLIVE 本地实时观看</title>
+<style>
+  :root {
+    --bg: #0b1014;
+    --panel: #131c23;
+    --panel-2: #19252e;
+    --border: #263845;
+    --text: #e6f0f5;
+    --muted: #8ea5b4;
+    --accent: #10a396;
+    --accent-hi: #19c3b4;
+    --danger: #e2554c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .topbar {
+    display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    min-height: 46px; flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; letter-spacing: .5px; color: var(--accent-hi); font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+  .ep-title { font-size: 13px; color: var(--text); max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .spacer { flex: 1; }
+  .group { display: flex; align-items: center; gap: 6px; }
+  select, button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--accent); background: #1e2e39; }
+  button.active { background: var(--accent); border-color: var(--accent-hi); color: #041b19; font-weight: 700; }
+  button.warn { border-color: #a8483f; color: #ffaea8; }
+  .stage {
+    flex: 1; min-height: 0; position: relative;
+    display: flex; align-items: center; justify-content: center;
+    padding: 8px 12px; gap: 10px; overflow: hidden;
+  }
+  .stage.layout-single .slot-b { display: none; }
+  .stage.layout-dual .slot { flex: 1 1 0; max-width: 50%; height: 100%; }
+  .stage.layout-dual-60 .slot-a { flex: 6 1 0; max-width: 60%; height: 100%; }
+  .stage.layout-dual-60 .slot-b { flex: 4 1 0; max-width: 40%; height: 100%; }
+  .stage.layout-single .slot-a { flex: 1 1 auto; width: 100%; height: 100%; }
+  .stage.layout-pip .slot-a { width: 100%; height: 100%; }
+  .stage.layout-pip .slot-b {
+    position: absolute; right: 20px; bottom: 20px; width: min(26vw, 280px); height: min(44vh, 420px);
+    z-index: 20; box-shadow: 0 12px 32px rgba(0,0,0,.7); border: 2px solid var(--accent);
+  }
+  .stage.layout-pip.pip-tl .slot-b { left: 20px; top: 20px; right: auto; bottom: auto; }
+  .stage.layout-pip.pip-tr .slot-b { right: 20px; top: 20px; left: auto; bottom: auto; }
+  .stage.layout-pip.pip-bl .slot-b { left: 20px; bottom: 20px; right: auto; top: auto; }
+  .slot {
+    position: relative; background: #05080b; border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .slot.audio-focus { border-color: var(--accent); }
+  .slot video {
+    width: 100%; height: 100%; object-fit: contain; background: #000;
+  }
+  .slot-hud-top {
+    position: absolute; top: 8px; left: 8px; right: 8px;
+    display: flex; align-items: center; gap: 6px; pointer-events: none; z-index: 5;
+  }
+  .badge {
+    background: rgba(11,16,20,.78); border: 1px solid rgba(255,255,255,.12);
+    padding: 3px 8px; border-radius: 999px; font-size: 11px; color: var(--text);
+    backdrop-filter: blur(4px); pointer-events: auto;
+  }
+  .badge.live { border-color: rgba(226,85,76,.7); color: #ffbbb6; }
+  .slot-hud-bottom {
+    position: absolute; bottom: 8px; left: 8px; right: 8px;
+    display: flex; align-items: center; gap: 6px; z-index: 5;
+    opacity: .92;
+  }
+  .slot-btn {
+    background: rgba(11,16,20,.82); border: 1px solid rgba(255,255,255,.18);
+    color: var(--text); padding: 4px 8px; border-radius: 6px; font-size: 11px;
+  }
+  .slot-btn.sound-on { border-color: var(--accent-hi); color: var(--accent-hi); }
+  .slot-status {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px;
+    background: rgba(5,8,11,.76); color: var(--muted); font-size: 13px; text-align: center;
+    padding: 16px; z-index: 4;
+  }
+  .slot-status.hidden { display: none; }
+  .controls {
+    display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+    background: var(--panel); border-top: 1px solid var(--border);
+  }
+  .scrubber { flex: 1; accent-color: var(--accent-hi); cursor: pointer; }
+  .time-readout { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 126px; text-align: right; }
+  .empty-banner {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; color: var(--muted);
+    background: var(--bg); z-index: 30;
+  }
+  .empty-banner.hidden { display: none; }
+  .hint { font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="live-dot"></span>NATSLIVE 本地实时观看</div>
+    <div class="ep-title" id="epTitle">正在连接本地只读流服务…</div>
+    <div class="spacer"></div>
+    <div class="group">
+      <label class="hint" for="selA">镜头 A</label>
+      <select id="selA"></select>
+      <label class="hint" for="selB">镜头 B</label>
+      <select id="selB"></select>
+    </div>
+    <div class="group">
+      <button id="btnDual" title="并排双屏 (快捷键 1)">并排双屏</button>
+      <button id="btnDual60" title="60/40 主大副小">主大副小</button>
+      <button id="btnPip" title="主画面 + 画中画 (快捷键 2)">画中画</button>
+      <button id="btnSingle" title="单镜头专注，释放另一路解码 (快捷键 3)">单镜头</button>
+      <button id="btnSwap" title="互换 A/B 镜头与声音焦点 (快捷键 S)">互换 A/B</button>
+    </div>
+    <div class="group">
+      <button id="btnSync" class="active" title="拖动或暂停主画面时联动同步副画面">同步锁: 开</button>
+      <button id="btnSolo" class="active" title="只允许一路出声，防止同场双机位回声">防回声: 开</button>
+    </div>
+  </header>
+
+  <main class="stage layout-single" id="stage">
+    <div class="empty-banner" id="emptyBanner">
+      <div style="font-size:15px;color:#e6f0f5;">当前没有正在进行的直播录制</div>
+      <div class="hint">仅直播录制（phase=live）支持实时观看；回放补录请在下载完成后通过「查看录制素材」播放。</div>
+    </div>
+
+    <section class="slot slot-a audio-focus" id="slotA">
+      <div class="slot-hud-top">
+        <span class="badge live" id="badgeA">镜头 A</span>
+        <span class="badge" id="metaA">--</span>
+      </div>
+      <video id="vidA" playsinline autoplay></video>
+      <div class="slot-status" id="statusA">等待首个分片写入…</div>
+      <div class="slot-hud-bottom">
+        <button class="slot-btn sound-on" id="audioA">声音: 开</button>
+        <input id="volA" type="range" min="0" max="1" step="0.05" value="1" style="width:72px;accent-color:#19c3b4;">
+        <div class="spacer"></div>
+        <button class="slot-btn" id="pipWinA" title="浏览器画中画悬浮窗">悬浮小窗</button>
+      </div>
+    </section>
+
+    <section class="slot slot-b" id="slotB">
+      <div class="slot-hud-top">
+        <span class="badge" id="badgeB">镜头 B</span>
+        <span class="badge" id="metaB">--</span>
+      </div>
+      <video id="vidB" playsinline autoplay muted></video>
+      <div class="slot-status" id="statusB">未选择第二镜头</div>
+      <div class="slot-hud-bottom">
+        <button class="slot-btn" id="audioB">声音: 静音</button>
+        <input id="volB" type="range" min="0" max="1" step="0.05" value="1" style="width:72px;accent-color:#19c3b4;">
+        <div class="spacer"></div>
+        <button class="slot-btn" id="pipCornerBtn" title="切换画中画角落" style="display:none;">切角</button>
+        <button class="slot-btn" id="swapQuickB" title="点此切为主画面">切为主画面</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="controls">
+    <button id="btnPlay" title="播放 / 暂停 (Space)">暂停</button>
+    <button id="btnBack10" title="回退 10 秒">-10s</button>
+    <input class="scrubber" id="scrubber" type="range" min="0" max="0" step="0.5" value="0">
+    <span class="time-readout" id="timeReadout">00:00 / 00:00</span>
+    <button id="btnLive" class="active" title="跳回最新直播边缘 (L)">回到最新 LIVE</button>
+    <button id="btnFull" title="全屏 (F)">全屏</button>
+  </footer>
+</div>
+
+<script src="assets/hls.light.min.js"></script>
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const preferredEp = qs.get("episode") || "";
+
+  const els = {
+    epTitle: document.getElementById("epTitle"),
+    selA: document.getElementById("selA"),
+    selB: document.getElementById("selB"),
+    stage: document.getElementById("stage"),
+    emptyBanner: document.getElementById("emptyBanner"),
+    slotA: document.getElementById("slotA"),
+    slotB: document.getElementById("slotB"),
+    vidA: document.getElementById("vidA"),
+    vidB: document.getElementById("vidB"),
+    badgeA: document.getElementById("badgeA"),
+    badgeB: document.getElementById("badgeB"),
+    metaA: document.getElementById("metaA"),
+    metaB: document.getElementById("metaB"),
+    statusA: document.getElementById("statusA"),
+    statusB: document.getElementById("statusB"),
+    audioA: document.getElementById("audioA"),
+    audioB: document.getElementById("audioB"),
+    volA: document.getElementById("volA"),
+    volB: document.getElementById("volB"),
+    pipWinA: document.getElementById("pipWinA"),
+    pipCornerBtn: document.getElementById("pipCornerBtn"),
+    swapQuickB: document.getElementById("swapQuickB"),
+    btnDual: document.getElementById("btnDual"),
+    btnDual60: document.getElementById("btnDual60"),
+    btnPip: document.getElementById("btnPip"),
+    btnSingle: document.getElementById("btnSingle"),
+    btnSwap: document.getElementById("btnSwap"),
+    btnSync: document.getElementById("btnSync"),
+    btnSolo: document.getElementById("btnSolo"),
+    btnPlay: document.getElementById("btnPlay"),
+    btnBack10: document.getElementById("btnBack10"),
+    scrubber: document.getElementById("scrubber"),
+    timeReadout: document.getElementById("timeReadout"),
+    btnLive: document.getElementById("btnLive"),
+    btnFull: document.getElementById("btnFull"),
+  };
+
+  const state = {
+    streams: [],
+    idA: "",
+    idB: "",
+    layout: "single",
+    pipCorner: 0,
+    syncLock: true,
+    audioSolo: true,
+    soundFocus: "A",
+    userSelected: false,
+    userLayout: false,
+    scrubbing: false,
+  };
+
+  const players = {
+    A: { hls: null, mode: "", attachedKey: "" },
+    B: { hls: null, mode: "", attachedKey: "" },
+  };
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "00:00";
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+  }
+
+  function findStream(id) {
+    return state.streams.find((s) => s.stream_id === id) || null;
+  }
+
+  function destroyPlayer(slot) {
+    const p = players[slot];
+    const vid = slot === "A" ? els.vidA : els.vidB;
+    if (p.hls) {
+      p.hls.destroy();
+      p.hls = null;
+    }
+    p.mode = "";
+    p.attachedKey = "";
+    vid.removeAttribute("src");
+    vid.load();
+  }
+
+  function attachPlayer(slot, stream) {
+    const p = players[slot];
+    const vid = slot === "A" ? els.vidA : els.vidB;
+    const statusEl = slot === "A" ? els.statusA : els.statusB;
+    if (slot === "B" && state.layout === "single") {
+      if (p.mode) destroyPlayer("B");
+      return;
+    }
+    if (!stream) {
+      destroyPlayer(slot);
+      statusEl.textContent = slot === "A" ? "请选择直播镜头" : "未选择第二镜头";
+      statusEl.classList.remove("hidden");
+      return;
+    }
+    if (!stream.has_hls) {
+      if (p.attachedKey !== "") destroyPlayer(slot);
+      statusEl.textContent = `${stream.camera_label} · 等待首个分片写入（已写入 ${(stream.live_bytes / 1048576).toFixed(1)} MB）…`;
+      statusEl.classList.remove("hidden");
+      return;
+    }
+    const nextKey = `${stream.stream_id}:${stream.run_gen || ""}`;
+    if (p.attachedKey === nextKey && p.mode) {
+      return;
+    }
+    destroyPlayer(slot);
+    p.attachedKey = nextKey;
+    statusEl.textContent = `正在加载 ${stream.camera_label}…`;
+    statusEl.classList.remove("hidden");
+
+    if (window.Hls && window.Hls.isSupported()) {
+      const hls = new window.Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: Infinity,
+        maxBufferLength: 30,
+        backBufferLength: 120,
+      });
+      hls.loadSource(stream.hls_url);
+      hls.attachMedia(vid);
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        statusEl.classList.add("hidden");
+        vid.play().catch(() => {});
+      });
+      hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+        if (!data || !data.fatal) return;
+        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.startLoad();
+        } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+        } else {
+          statusEl.textContent = `播放异常（${data.details || "fatal"}），正在重试…`;
+          statusEl.classList.remove("hidden");
+          setTimeout(() => {
+            if (players[slot].attachedKey === nextKey) {
+              players[slot].attachedKey = "";
+              attachPlayer(slot, findStream(stream.stream_id));
+            }
+          }, 1500);
+        }
+      });
+      p.hls = hls;
+      p.mode = "hlsjs";
+    } else if (vid.canPlayType("application/vnd.apple.mpegurl")) {
+      p.mode = "native";
+      vid.src = stream.hls_url;
+      vid.play().catch(() => {});
+      statusEl.classList.add("hidden");
+    } else {
+      p.attachedKey = "";
+      statusEl.textContent = "当前浏览器不支持 MSE / HLS 播放，请改用 VLC 或 ffplay 打开。";
+      statusEl.classList.remove("hidden");
+    }
+  }
+
+  function applyAudio() {
+    if (state.audioSolo) {
+      els.vidA.muted = state.soundFocus !== "A";
+      els.vidB.muted = state.soundFocus !== "B";
+    }
+    els.vidA.volume = Number(els.volA.value);
+    els.vidB.volume = Number(els.volB.value);
+    els.slotA.classList.toggle("audio-focus", !els.vidA.muted);
+    els.slotB.classList.toggle("audio-focus", !els.vidB.muted);
+    els.audioA.textContent = els.vidA.muted ? "声音: 静音" : "声音: 开";
+    els.audioB.textContent = els.vidB.muted ? "声音: 静音" : "声音: 开";
+    els.audioA.classList.toggle("sound-on", !els.vidA.muted);
+    els.audioB.classList.toggle("sound-on", !els.vidB.muted);
+    els.btnSolo.classList.toggle("active", state.audioSolo);
+    els.btnSolo.textContent = state.audioSolo ? "防回声: 开" : "防回声: 关";
+  }
+
+  function setLayout(mode, manual = false) {
+    if (manual) state.userLayout = true;
+    state.layout = mode;
+    const corners = ["", "pip-bl", "pip-tl", "pip-tr"];
+    els.stage.className = `stage layout-${mode}` + (mode === "pip" && corners[state.pipCorner] ? ` ${corners[state.pipCorner]}` : "");
+    els.btnDual.classList.toggle("active", mode === "dual");
+    els.btnDual60.classList.toggle("active", mode === "dual-60");
+    els.btnPip.classList.toggle("active", mode === "pip");
+    els.btnSingle.classList.toggle("active", mode === "single");
+    els.pipCornerBtn.style.display = mode === "pip" ? "" : "none";
+    if (mode === "single") {
+      destroyPlayer("B");
+      if (state.audioSolo) state.soundFocus = "A";
+    } else {
+      attachPlayer("B", findStream(state.idB));
+    }
+    applyAudio();
+  }
+
+  function syncSecondaryToPrimary(forceSeek = false) {
+    if (!state.syncLock || state.layout === "single" || !players.B.mode) return;
+    const vA = els.vidA;
+    const vB = els.vidB;
+    if (!vB.seekable || vB.seekable.length === 0) return;
+    const hA = players.A.hls;
+    const hB = players.B.hls;
+    let targetB = null;
+    if (hA && hB && hA.playingDate && hB.playingDate) {
+      const diffSec = (hA.playingDate.getTime() - hB.playingDate.getTime()) / 1000;
+      if (forceSeek || Math.abs(diffSec) > 1.8) {
+        targetB = vB.currentTime + diffSec;
+      }
+    } else if (vA.seekable && vA.seekable.length > 0) {
+      const endA = vA.seekable.end(vA.seekable.length - 1);
+      const endB = vB.seekable.end(vB.seekable.length - 1);
+      const lagA = Math.max(0, endA - vA.currentTime);
+      const lagB = Math.max(0, endB - vB.currentTime);
+      if (forceSeek || Math.abs(lagA - lagB) > 1.8) {
+        targetB = endB - lagA;
+      }
+    }
+    if (targetB !== null && Number.isFinite(targetB)) {
+      const minB = vB.seekable.start(0);
+      const maxB = vB.seekable.end(vB.seekable.length - 1);
+      vB.currentTime = Math.max(minB, Math.min(maxB, targetB));
+    }
+  }
+
+  function jumpLive() {
+    for (const slot of ["A", "B"]) {
+      const p = players[slot];
+      const v = slot === "A" ? els.vidA : els.vidB;
+      if (!p.mode || !v.seekable || v.seekable.length === 0) continue;
+      const syncPos = p.hls ? p.hls.liveSyncPosition : NaN;
+      const maxPos = v.seekable.end(v.seekable.length - 1);
+      v.currentTime = Number.isFinite(syncPos) ? Math.min(maxPos, syncPos) : Math.max(0, maxPos - 2);
+      v.play().catch(() => {});
+    }
+  }
+
+  function renderSelectors() {
+    const makeOpts = (sel, current, allowNone) => {
+      const prev = sel.value;
+      sel.innerHTML = "";
+      if (allowNone) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "（关闭第二镜头）";
+        sel.appendChild(opt);
+      }
+      for (const s of state.streams) {
+        const opt = document.createElement("option");
+        opt.value = s.stream_id;
+        opt.textContent = `${s.camera_label} · ${s.title || s.episode_id}${s.active ? "" : " (已结束)"}`;
+        sel.appendChild(opt);
+      }
+      sel.value = current || (allowNone ? "" : prev);
+    };
+    makeOpts(els.selA, state.idA, false);
+    makeOpts(els.selB, state.idB, true);
+  }
+
+  function updateHud() {
+    const sA = findStream(state.idA);
+    const sB = findStream(state.idB);
+    els.emptyBanner.classList.toggle("hidden", state.streams.length > 0);
+    els.epTitle.textContent = sA ? `${sA.title || "#" + sA.episode_id}` : "等待直播流…";
+    els.badgeA.textContent = sA ? `${sA.camera_label}${sA.active ? " · LIVE" : " · 已结束"}` : "镜头 A";
+    els.badgeB.textContent = sB ? `${sB.camera_label}${sB.active ? " · LIVE" : " · 已结束"}` : "镜头 B";
+    const fmtMeta = (s, vid) => {
+      if (!s) return "--";
+      const res = vid.videoWidth ? `${vid.videoWidth}x${vid.videoHeight}` : "";
+      let lag = "";
+      if (vid.seekable && vid.seekable.length > 0 && s.active) {
+        const end = vid.seekable.end(vid.seekable.length - 1);
+        lag = `延迟 ${Math.max(0, end - vid.currentTime).toFixed(1)}s`;
+      }
+      return [res, lag, `${(s.live_bytes / 1048576).toFixed(1)} MB`].filter(Boolean).join(" · ");
+    };
+    els.metaA.textContent = fmtMeta(sA, els.vidA);
+    els.metaB.textContent = fmtMeta(sB, els.vidB);
+
+    const vA = els.vidA;
+    if (vA.seekable && vA.seekable.length > 0 && !state.scrubbing) {
+      const start = vA.seekable.start(0);
+      const end = vA.seekable.end(vA.seekable.length - 1);
+      els.scrubber.min = String(start);
+      els.scrubber.max = String(end);
+      els.scrubber.value = String(vA.currentTime);
+      const lag = Math.max(0, end - vA.currentTime);
+      els.timeReadout.textContent = `${fmtTime(vA.currentTime)} / ${fmtTime(end)}`;
+      els.btnLive.classList.toggle("active", lag < 9);
+    }
+    els.btnPlay.textContent = vA.paused ? "播放" : "暂停";
+  }
+
+  async function pollStreams() {
+    try {
+      const resp = await fetch("streams.json", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.streams = Array.isArray(data.streams) ? data.streams : [];
+    } catch (_err) {
+      return;
+    }
+
+    if (!state.userSelected) {
+      const pool = preferredEp
+        ? state.streams.filter((s) => s.episode_id === preferredEp)
+        : state.streams;
+      const chosen = pool.length ? pool : state.streams;
+      const nextA = chosen[0] ? chosen[0].stream_id : "";
+      const nextB = chosen[1] ? chosen[1].stream_id : "";
+      state.idA = nextA;
+      state.idB = nextB;
+      if (!state.userLayout) {
+        const desired = nextB ? "dual" : "single";
+        if (state.layout !== desired) setLayout(desired, false);
+      }
+    } else {
+      if (state.idA && !findStream(state.idA)) state.idA = state.streams[0]?.stream_id || "";
+      if (state.idB && !findStream(state.idB)) state.idB = "";
+    }
+
+    renderSelectors();
+    attachPlayer("A", findStream(state.idA));
+    if (state.layout !== "single") {
+      attachPlayer("B", findStream(state.idB));
+    }
+    updateHud();
+  }
+
+  els.selA.addEventListener("change", () => {
+    state.userSelected = true;
+    state.idA = els.selA.value;
+    attachPlayer("A", findStream(state.idA));
+    updateHud();
+  });
+  els.selB.addEventListener("change", () => {
+    state.userSelected = true;
+    state.idB = els.selB.value;
+    if (state.idB && state.layout === "single") setLayout("dual", true);
+    if (!state.idB && state.layout !== "single") setLayout("single", true);
+    attachPlayer("B", findStream(state.idB));
+    updateHud();
+  });
+  els.btnDual.addEventListener("click", () => setLayout("dual", true));
+  els.btnDual60.addEventListener("click", () => setLayout("dual-60", true));
+  els.btnPip.addEventListener("click", () => setLayout("pip", true));
+  els.btnSingle.addEventListener("click", () => setLayout("single", true));
+  els.pipCornerBtn.addEventListener("click", () => {
+    state.pipCorner = (state.pipCorner + 1) % 4;
+    setLayout("pip", true);
+  });
+
+  function swapSlots() {
+    if (!state.idB) return;
+    state.userSelected = true;
+    const tmp = state.idA;
+    state.idA = state.idB;
+    state.idB = tmp;
+    if (state.audioSolo) state.soundFocus = "A";
+    renderSelectors();
+    attachPlayer("A", findStream(state.idA));
+    attachPlayer("B", findStream(state.idB));
+    applyAudio();
+    updateHud();
+  }
+  els.btnSwap.addEventListener("click", swapSlots);
+  els.swapQuickB.addEventListener("click", swapSlots);
+
+  els.btnSync.addEventListener("click", () => {
+    state.syncLock = !state.syncLock;
+    els.btnSync.classList.toggle("active", state.syncLock);
+    els.btnSync.textContent = state.syncLock ? "同步锁: 开" : "同步锁: 关";
+    if (state.syncLock) syncSecondaryToPrimary(true);
+  });
+  els.btnSolo.addEventListener("click", () => {
+    state.audioSolo = !state.audioSolo;
+    applyAudio();
+  });
+  els.audioA.addEventListener("click", () => {
+    if (state.audioSolo) {
+      state.soundFocus = state.soundFocus === "A" && !els.vidA.muted ? "" : "A";
+    } else {
+      els.vidA.muted = !els.vidA.muted;
+    }
+    applyAudio();
+  });
+  els.audioB.addEventListener("click", () => {
+    if (state.audioSolo) {
+      state.soundFocus = state.soundFocus === "B" && !els.vidB.muted ? "" : "B";
+    } else {
+      els.vidB.muted = !els.vidB.muted;
+    }
+    applyAudio();
+  });
+  els.volA.addEventListener("input", applyAudio);
+  els.volB.addEventListener("input", applyAudio);
+
+  els.btnPlay.addEventListener("click", () => {
+    if (els.vidA.paused) {
+      els.vidA.play().catch(() => {});
+      if (state.syncLock && state.layout !== "single") els.vidB.play().catch(() => {});
+    } else {
+      els.vidA.pause();
+      if (state.syncLock && state.layout !== "single") els.vidB.pause();
+    }
+    updateHud();
+  });
+  els.btnBack10.addEventListener("click", () => {
+    if (els.vidA.seekable && els.vidA.seekable.length > 0) {
+      els.vidA.currentTime = Math.max(els.vidA.seekable.start(0), els.vidA.currentTime - 10);
+      syncSecondaryToPrimary(true);
+    }
+  });
+  els.scrubber.addEventListener("input", () => {
+    state.scrubbing = true;
+    els.vidA.currentTime = Number(els.scrubber.value);
+  });
+  els.scrubber.addEventListener("change", () => {
+    state.scrubbing = false;
+    els.vidA.currentTime = Number(els.scrubber.value);
+    syncSecondaryToPrimary(true);
+  });
+  els.btnLive.addEventListener("click", jumpLive);
+  els.btnFull.addEventListener("click", () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  });
+  els.pipWinA.addEventListener("click", () => {
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else if (els.vidA.requestPictureInPicture) els.vidA.requestPictureInPicture().catch(() => {});
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.target && ["INPUT", "SELECT", "TEXTAREA"].includes(ev.target.tagName)) return;
+    if (ev.code === "Space") { ev.preventDefault(); els.btnPlay.click(); }
+    else if (ev.key === "1") setLayout("dual", true);
+    else if (ev.key === "2") setLayout("pip", true);
+    else if (ev.key === "3") setLayout("single", true);
+    else if (ev.key.toLowerCase() === "s") swapSlots();
+    else if (ev.key.toLowerCase() === "m") {
+      if (state.soundFocus === "A") els.audioA.click(); else els.audioB.click();
+    }
+    else if (ev.key.toLowerCase() === "l") jumpLive();
+    else if (ev.key.toLowerCase() === "f") els.btnFull.click();
+  });
+
+  applyAudio();
+  pollStreams();
+  setInterval(pollStreams, 2000);
+  setInterval(() => {
+    updateHud();
+    if (state.syncLock && !els.vidA.paused) syncSecondaryToPrimary(false);
+  }, 1000);
+})();
+</script>
+</body>
+</html>

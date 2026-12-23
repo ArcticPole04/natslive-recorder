@@ -33,6 +33,13 @@ Install or obtain them separately and comply with their respective licenses.
   build you obtain.
   Home: https://ffmpeg.org/legal.html
 
+Bundled third-party assets
+==========================
+- hls.js 1.5.18 (`desktop/assets/hls.light.min.js`)
+  License: Apache-2.0 (upstream attribution in `desktop/assets/hls.light.min.js.LICENSE`;
+  full Apache License 2.0 text in `desktop/assets/APACHE-2.0.txt`)
+  Home: https://github.com/video-dev/hls.js
+
 Test fixtures
 =============
 The synthetic playlists and short synthetic MPEG-TS segments under

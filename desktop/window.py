@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +36,14 @@ from .core import (
     match,
     normalized,
     task_camera,
+    task_episode_id,
+)
+from .live_watch import (
+    LiveWatchServer,
+    WatchStream,
+    discover_players,
+    launch_external_player,
+    stream_slug,
 )
 from .runtime import _AUTH_ERROR_MESSAGES, production
 from .windows import set_startup, startup
@@ -117,6 +126,12 @@ class Window(W.QMainWindow):
         self.offline = offline
         self.runtime = None
         self._shutdown_runtime = None
+        self._watch_server: LiveWatchServer | None = None
+        self._watch_lock = threading.Lock()
+        self._watch_snapshot: list[WatchStream] = []
+        self._recent_watch_streams: dict[str, tuple[WatchStream, float | None]] = {}
+        self._watch_recent_ttl_s = 180.0
+        self._watch_recent_cap = 16
         self.key = ""
         self._synced_camera_mode = ""
         self.mode = 0
@@ -291,6 +306,12 @@ class Window(W.QMainWindow):
         self.reacquire_btn.setVisible(False)
         actions.addWidget(self.reacquire_btn)
         panel.addLayout(actions)
+        self.watch_btn = button("实时观看", self.watch_live, "primary")
+        self.watch_btn.setToolTip(
+            "本地只读回环实时观看（支持浏览器双屏回看及 VLC / ffplay 外部播放器，零影响录制）"
+        )
+        self.watch_btn.setVisible(False)
+        panel.addWidget(self.watch_btn)
         self.files = button("查看录制素材", self.outputs)
         panel.addWidget(self.files)
         splitter.setSizes([740, 370])
@@ -830,6 +851,7 @@ class Window(W.QMainWindow):
             self._synced_camera_mode = ""
             self.inspector.hide()
             self.reacquire_btn.setVisible(False)
+            self.watch_btn.setVisible(False)
             return
         k, values, note = self.rows[row]
         changed = self.key != k
@@ -842,6 +864,7 @@ class Window(W.QMainWindow):
             self._synced_camera_mode = ""
             self.inspector.hide()
             self.reacquire_btn.setVisible(False)
+            self.watch_btn.setVisible(False)
             return
         non_cancelled = [(tk, t) for tk, t in tasks if t.phase != "cancelled"]
         ref_pool = non_cancelled or tasks
@@ -916,6 +939,10 @@ class Window(W.QMainWindow):
         self.cancel_btn.setVisible(has_pending)
         self.cancel_btn.setText("停止录制" if has_active else "取消预约")
         self.reacquire_btn.setVisible(can_reacquire)
+        self._refresh_watch_snapshot()
+        live_watch = self._episode_live_watch_streams(k)
+        self.watch_btn.setText("实时观看（双机位）" if len(live_watch) > 1 else "实时观看")
+        self.watch_btn.setVisible(bool(live_watch))
         self.files.setVisible(any(t.files or t.runs for _, t in tasks))
 
     def _save_failed(self) -> None:
@@ -1162,6 +1189,241 @@ class Window(W.QMainWindow):
                     add(prefix + "待核对回执 · " + rel, receipt, receipt)
                 add(prefix + "批次目录 · " + rid[:12], work, work)
         return entries
+
+    def _build_watch_stream(self, tk: str, t, root: Path, folder: Path, *, active: bool) -> WatchStream:
+        eid = task_episode_id(tk)
+        ep = self.p.episodes.get(eid)
+        title = ep.title if ep else eid
+        cam = t.resolved_camera or task_camera(tk, t)
+        return WatchStream(
+            stream_id=stream_slug(tk),
+            task_key=tk,
+            episode_id=eid,
+            title=title,
+            camera=cam,
+            camera_label=camera_label(tk, t),
+            run_dir=folder,
+            media_root=root,
+            active=active,
+        )
+
+    def _refresh_watch_snapshot(self) -> list[WatchStream]:
+        if self.offline and self.runtime is None:
+            with self._watch_lock:
+                self._watch_snapshot = []
+                self._recent_watch_streams.clear()
+            return []
+        root = self._ledger_root()
+        runtime = self.runtime
+        if root is None or runtime is None:
+            with self._watch_lock:
+                self._watch_snapshot = []
+            return []
+        folders = getattr(runtime, "folders", None)
+        if not isinstance(folders, dict):
+            with self._watch_lock:
+                self._watch_snapshot = []
+            return []
+        now_m = time.monotonic()
+        active_streams: list[WatchStream] = []
+        active_ids: set[str] = set()
+        items = sorted(
+            list(self.p.tasks.items()),
+            key=lambda pair: (
+                task_episode_id(pair[0]),
+                0 if task_camera(pair[0], pair[1]) == "main" else 1,
+                pair[0],
+            ),
+        )
+        for tk, t in items:
+            if t.phase != "live":
+                continue
+            folder = folders.get(tk)
+            if not isinstance(folder, Path):
+                continue
+            ws = self._build_watch_stream(tk, t, root, folder, active=True)
+            active_streams.append(ws)
+            active_ids.add(ws.stream_id)
+
+        # Snapshot prior ended candidates under lock, perform filesystem checks OUTSIDE lock.
+        with self._watch_lock:
+            prior = dict(self._recent_watch_streams)
+        ended_candidates: list[tuple[str, WatchStream, float]] = []
+        for sid, (cached, ended_at) in prior.items():
+            if sid in active_ids:
+                continue
+            ts_ended = ended_at if ended_at is not None else now_m
+            if (now_m - ts_ended) > self._watch_recent_ttl_s:
+                continue
+            if not cached.run_dir.is_dir():
+                continue
+            ended_candidates.append((sid, cached, ts_ended))
+        ended_candidates.sort(key=lambda row: row[2], reverse=True)
+        ended_candidates = ended_candidates[: self._watch_recent_cap]
+
+        next_recent: dict[str, tuple[WatchStream, float | None]] = {}
+        out: list[WatchStream] = list(active_streams)
+        for ws in active_streams:
+            next_recent[ws.stream_id] = (ws, None)
+        for sid, cached, ts_ended in ended_candidates:
+            ended_ws = WatchStream(
+                stream_id=cached.stream_id,
+                task_key=cached.task_key,
+                episode_id=cached.episode_id,
+                title=cached.title,
+                camera=cached.camera,
+                camera_label=cached.camera_label,
+                run_dir=cached.run_dir,
+                media_root=cached.media_root,
+                active=False,
+            )
+            next_recent[sid] = (ended_ws, ts_ended)
+            out.append(ended_ws)
+
+        with self._watch_lock:
+            self._recent_watch_streams = next_recent
+            self._watch_snapshot = out
+
+        srv = self._watch_server
+        if srv is not None:
+            valid_runs: set[str] = set()
+            for ws in out:
+                try:
+                    valid_runs.add(str(ws.run_dir.resolve()))
+                except OSError:
+                    continue
+            srv.cache.prune(valid_runs)
+        return list(out)
+
+    def _collect_watch_streams(self) -> list[WatchStream]:
+        with self._watch_lock:
+            return list(self._watch_snapshot)
+
+    def _episode_live_watch_streams(self, eid: str) -> list[WatchStream]:
+        if not eid or (self.offline and self.runtime is None):
+            return []
+        root = self._ledger_root()
+        runtime = self.runtime
+        if root is None or runtime is None:
+            return []
+        folders = getattr(runtime, "folders", None)
+        if not isinstance(folders, dict):
+            return []
+        streams: list[WatchStream] = []
+        for tk, t in self.p.episode_tasks(eid):
+            if t.phase != "live":
+                continue
+            folder = folders.get(tk)
+            if not isinstance(folder, Path):
+                continue
+            streams.append(self._build_watch_stream(tk, t, root, folder, active=True))
+        return streams
+
+    def _ensure_watch_server(self) -> LiveWatchServer | None:
+        if self.offline and self.runtime is None:
+            return None
+        if self._watch_server is None or not self._watch_server.running:
+            srv = LiveWatchServer(self._collect_watch_streams)
+            srv.start()
+            self._watch_server = srv
+        return self._watch_server
+
+    def _stop_watch_server(self) -> None:
+        srv = self._watch_server
+        self._watch_server = None
+        with self._watch_lock:
+            self._watch_snapshot = []
+            self._recent_watch_streams.clear()
+        if srv is not None:
+            srv.stop()
+
+    def _open_external_watch(
+        self,
+        player_kind: str,
+        streams: list[WatchStream],
+        srv: LiveWatchServer,
+        players: dict[str, Path],
+    ) -> None:
+        dual = len(streams) > 1
+        try:
+            for idx, s in enumerate(streams):
+                launch_external_player(
+                    player_kind,
+                    srv.ts_url(s.stream_id, from_mode="live"),
+                    title=f"{s.camera_label} · {s.title}",
+                    muted=dual and idx > 0,
+                    new_instance=dual,
+                    players=players,
+                )
+            if dual:
+                self.status.setText(f"已用 {player_kind} 打开双机位实时流（副机位默认静音防回声）。")
+            else:
+                self.status.setText(f"已用 {player_kind} 打开 {streams[0].camera_label} 实时流。")
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"无法启动外部播放器（{player_kind}）：{exc}")
+
+    def _copy_watch_url(self, url: str, label_text: str) -> None:
+        cb = W.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+        self.status.setText(f"已复制 {label_text}（仅限本机 127.0.0.1 访问）。")
+
+    def watch_live(self) -> None:
+        if self.offline and self.runtime is None:
+            return
+        if not self.key:
+            return
+        ep_streams = self._episode_live_watch_streams(self.key)
+        if not ep_streams:
+            self.status.setText("当前场次没有正在进行的直播录制（回放补录请在下载完成后查看素材）。")
+            return
+        srv = self._ensure_watch_server()
+        if srv is None:
+            return
+        self._refresh_watch_snapshot()
+        players = discover_players()
+        menu = W.QMenu(self)
+        watch_url = srv.watch_page_url(episode_id=self.key)
+        menu.addAction(
+            "浏览器实时观看（双屏 / 画中画 / 拖动回看）",
+            lambda _checked=False, url=watch_url: G.QDesktopServices.openUrl(C.QUrl(url)),
+        )
+        menu.addSeparator()
+        if len(ep_streams) > 1 and "vlc" in players:
+            menu.addAction(
+                "VLC 双窗口同时打开双机位（副机位静音）",
+                lambda _checked=False, items=tuple(ep_streams): self._open_external_watch(
+                    "vlc", list(items), srv, players
+                ),
+            )
+        any_ext = False
+        for player_kind, player_title in (("vlc", "VLC"), ("ffplay", "ffplay"), ("mpv", "mpv")):
+            if player_kind not in players:
+                continue
+            any_ext = True
+            for s in ep_streams:
+                menu.addAction(
+                    f"{player_title} 打开 {s.camera_label}（低延迟实时流）",
+                    lambda _checked=False, pk=player_kind, item=s: self._open_external_watch(
+                        pk, [item], srv, players
+                    ),
+                )
+        if not any_ext:
+            hint = menu.addAction("未检测到 VLC / ffplay / mpv（可复制下方地址）")
+            hint.setEnabled(False)
+        menu.addSeparator()
+        for s in ep_streams:
+            ts_u = srv.ts_url(s.stream_id, from_mode="live")
+            hls_u = srv.hls_url(s.stream_id)
+            menu.addAction(
+                f"复制 {s.camera_label} 实时流地址（TS）",
+                lambda _checked=False, u=ts_u, lbl=f"{s.camera_label} TS 实时流地址": self._copy_watch_url(u, lbl),
+            )
+            menu.addAction(
+                f"复制 {s.camera_label} 回看流地址（HLS）",
+                lambda _checked=False, u=hls_u, lbl=f"{s.camera_label} HLS 地址": self._copy_watch_url(u, lbl),
+            )
+        menu.exec(self.watch_btn.mapToGlobal(C.QPoint(0, 0)))
 
     def outputs(self) -> None:
         if self.offline and self.runtime is None:
@@ -1675,8 +1937,10 @@ class Window(W.QMainWindow):
         ledger_changed = self._refresh_ledger()
         if before != self.p._last or ledger_changed:
             self.render()
-        elif self.key and self.key in r.running:
+        elif self.key and any(tk in r.running for tk, _ in self.p.episode_tasks(self.key)):
             self.select(self.table.currentRow())
+        elif self._watch_server is not None and self._watch_server.running:
+            self._refresh_watch_snapshot()
 
     def notify(self) -> None:
         notes = [n for n in self.p.notices if n["id"] not in self.notice_ids]
@@ -1712,6 +1976,7 @@ class Window(W.QMainWindow):
         self.tray.show()
 
     def shutdown_runtime(self) -> None:
+        self._stop_watch_server()
         runtime = self.runtime
         if runtime is None or runtime is self._shutdown_runtime:
             return
@@ -1742,6 +2007,7 @@ class Window(W.QMainWindow):
 
     def closeEvent(self, event: G.QCloseEvent) -> None:
         if self.offline or self.quitting:
+            self._stop_watch_server()
             event.accept()
             return
         event.ignore()
