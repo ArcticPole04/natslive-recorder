@@ -12,7 +12,7 @@ from unittest.mock import patch
 from desktop.core import Episode, Planner, Result
 from desktop.engine import record as engine_record
 from desktop.engine import translate as engine_translate
-from recorder import backend, cli
+from recorder import backend, cli, service
 from recorder.evidence import live_evidence, verdict
 from recorder.source import SourceClient, SourceConfig, StreamDescriptor
 from recorder.supervisor import Supervisor, SupervisorConfig, build_streamlink_cmd
@@ -454,9 +454,9 @@ class Fix2AuthoritativeBoundsTests(unittest.TestCase):
                 return verdict(rid, request, result, work, bounds, bounds_error=bounds_error)
 
             with (
-                patch.object(cli, "_BOUNDS_RETRY_DELAYS", (0.0, 0.0)),
+                patch.object(service, "BOUNDS_RETRY_DELAYS", (0.0, 0.0)),
                 patch.object(Supervisor, "run", fake_sup_run),
-                patch("recorder.cli.verdict", side_effect=fake_verdict),
+                patch("recorder.service.verdict", side_effect=fake_verdict),
             ):
                 cli.record(cfg, "live", 18326, "main", client=FakeSource())
 
@@ -499,9 +499,9 @@ class Fix2AuthoritativeBoundsTests(unittest.TestCase):
 
                     cfg_sub = {"paths": {"media_root": str(Path(td) / f"media_{tag}")}, "supervisor": {"max_concurrent": 2}}
                     with (
-                        patch.object(cli, "_BOUNDS_RETRY_DELAYS", (0.0, 0.0)),
+                        patch.object(service, "BOUNDS_RETRY_DELAYS", (0.0, 0.0)),
                         patch.object(Supervisor, "run", fake_sup_run),
-                        patch("recorder.cli.verdict", side_effect=cap_v),
+                        patch("recorder.service.verdict", side_effect=cap_v),
                     ):
                         cli.record(cfg_sub, "live", 18326, "main", client=BadBoundsSource(seq, call_n))
                     self.assertEqual(len(call_n), exp_calls)

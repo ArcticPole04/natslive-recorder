@@ -30,7 +30,8 @@
 
 | 模块 | 职责与核心入口 |
 |---|---|
-| `cli.py` | 统一 CLI 与内核总入口：`record`、`list`、`monitor-once`、`reconcile`、`doctor`、`storage`、`reclaim`、`auth-status/setup` |
+| `service.py` | 可编程内核应用门面：配置/路径、工厂装配、`numeric_episode`、`record`、`monitor_once`（CLI 与桌面端共用） |
+| `cli.py` | 纯命令行入口（`argparse` 参数解析、终端输出与子命令分发，薄委托 `service.py`） |
 | `credential.py` | Firebase `refresh_token → ID token` 单飞刷新、跨进程文件锁 + CAS 落盘、凭据校验与导入解析 |
 | `source.py` | GraphQL / REST 源取址（`SourceClient`）：在播列表、主/副机位解析、权威边界 `live_bounds()`（REST+GraphQL 合并） |
 | `retry.py` / `policy.py` | 控制面有界退避重试（`RetryPolicy`、`request_json`）；纯配置、参数严格校验与三层超时对齐契约（`SupervisorConfig`、`effective_streamlink_timeouts`） |
@@ -77,7 +78,7 @@
 [desktop/runtime.py: Runtime (单 UI 线程 + Meter)]          │
         │  配置快照隔离 + 后台工作线程                        │
         ▼                                                   │
-[desktop/engine.py] ──► [recorder/cli.py: record()]         │
+[desktop/engine.py] ──► [recorder/service.py: record()]     │
                               │                             │
                               ├─► SourceClient (取址/边界)   │
                               ├─► Ledger (ledger.sqlite 锁) ┴── 权威状态裁决

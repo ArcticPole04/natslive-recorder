@@ -65,14 +65,16 @@ def case_discontinuity(results: dict):
         def resolve_archive(self, *a, **k):
             raise RuntimeError("not used")
 
-    saved = (climod.make_tokens, climod.make_source, climod.Supervisor)
-    climod.make_tokens = lambda _cfg: None
-    climod.make_source = lambda _cfg, _tokens: FakeClient()
-    climod.Supervisor = FakeSupervisor
+    import recorder.service as servicemod
+
+    saved = (servicemod.make_tokens, servicemod.make_source, servicemod.Supervisor)
+    servicemod.make_tokens = lambda _cfg: None
+    servicemod.make_source = lambda _cfg, _tokens: FakeClient()
+    servicemod.Supervisor = FakeSupervisor
     try:
         rc = climod.cmd_record_live(cfg, 123, "main")
     finally:
-        climod.make_tokens, climod.make_source, climod.Supervisor = saved
+        servicemod.make_tokens, servicemod.make_source, servicemod.Supervisor = saved
 
     vpath = Path(cfg["paths"]["work_dir"]) / "live_123" / "verify.json"
     data = json.loads(vpath.read_text(encoding="utf-8")) if vpath.exists() else {}

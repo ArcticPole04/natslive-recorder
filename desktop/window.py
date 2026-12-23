@@ -15,7 +15,7 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
-from recorder import cli
+from recorder import service
 from recorder.credential import (
     OFFICIAL_LOGIN_URL,
     CredentialError,
@@ -844,7 +844,7 @@ class Window(W.QMainWindow):
             paths = cfg.get("paths")
             if isinstance(paths, dict) and paths.get("media_root"):
                 try:
-                    return cli._media_root(cfg).resolve()
+                    return service.media_root(cfg).resolve()
                 except (KeyError, TypeError, ValueError, OSError):
                     pass
         meter = getattr(runtime, "meter", None)
@@ -930,7 +930,7 @@ class Window(W.QMainWindow):
             try:
                 cfg = self._load_p1_config()
                 if isinstance(cfg, dict):
-                    media_root = cli._media_root(cfg)
+                    media_root = service.media_root(cfg)
             except (KeyError, TypeError, ValueError, OSError, RuntimeError):
                 media_root = None
         if media_root is None:
@@ -2716,7 +2716,7 @@ class Window(W.QMainWindow):
             return
         try:
             cfg = self._load_p1_config()
-            media_root = cli._media_root(cfg)
+            media_root = service.media_root(cfg)
             info = inspect_storage(media_root)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             W.QMessageBox.warning(
@@ -2730,7 +2730,7 @@ class Window(W.QMainWindow):
         dlg_alive = [True]
         dlg.finished.connect(lambda *_a: dlg_alive.__setitem__(0, False))
         dlg.destroyed.connect(lambda *_a: dlg_alive.__setitem__(0, False))
-        mb = cli._fmt_bytes
+        mb = service.format_bytes
         summary_card = W.QFrame()
         summary_card.setObjectName("card")
         sc_lay = W.QVBoxLayout(summary_card)
@@ -2854,7 +2854,7 @@ class Window(W.QMainWindow):
         if self.runtime and isinstance(self.runtime.cfg, dict) and self.runtime.cfg:
             return self.runtime.cfg
         try:
-            return cli.load_config(cli.ROOT / "recorder" / "config.toml")
+            return service.load_config()
         except OSError:
             return {}
 
@@ -2900,7 +2900,7 @@ class Window(W.QMainWindow):
             )
             return
         cfg = self._load_p1_config()
-        auth_path = cli._auth_path(cfg)
+        auth_path = service.auth_path(cfg)
         securetoken_url = str(
             cfg.get("credential", {}).get(
                 "securetoken_url", "https://securetoken.googleapis.com/v1/token"

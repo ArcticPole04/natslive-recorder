@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from recorder import cli
+from recorder import service
 
 from .core import Episode
 
@@ -86,7 +86,7 @@ def parse_episode_ref(raw: str) -> tuple[str, str]:
         eid = found.group(1)
         return eid, _episode_gid(eid)
     try:
-        eid = str(cli.numeric_episode(text))
+        eid = str(service.numeric_episode(text))
     except ValueError as exc:
         raise ValueError("场次引用无效") from exc
     if not _EID_RE.fullmatch(eid):
@@ -225,7 +225,7 @@ def parse_with_meta(data: dict) -> tuple[list[Episode], dict]:
             if not isinstance(node, dict) or not node.get("id"):
                 raise ValueError("节目表场次格式错误")
             gid = str(node["id"])
-            eid = str(cli.numeric_episode(gid))
+            eid = str(service.numeric_episode(gid))
             if not re.fullmatch(r"[1-9][0-9]{0,14}", eid):
                 raise ValueError("无效场次")
             start = stamp(node.get("startedAt") or node["startsAt"])

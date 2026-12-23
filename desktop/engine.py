@@ -7,7 +7,7 @@ import re
 import threading
 from pathlib import Path
 
-from recorder import cli
+from recorder import service
 from recorder.ledger import Busy
 
 from .core import (
@@ -142,7 +142,7 @@ def record(
             if ep.gid and not ep.gid.isdecimal()
             else base64.b64encode(f"Episode-{ep.eid}".encode()).decode().rstrip("=")
         )
-        if str(cli.numeric_episode(target)) != ep.eid:
+        if str(service.numeric_episode(target)) != ep.eid:
             raise ValueError("场次不一致")
 
     preferred = (camera or "main").strip().casefold().replace("_", "-")
@@ -150,7 +150,7 @@ def record(
         raise ValueError("无效机位")
     source = client
     if preferred == SECONDARY_CAMERA:
-        source = client or cli.make_source(settings, cli.make_tokens(settings))
+        source = client or service.make_source(settings, service.make_tokens(settings))
         resolved, early = _resolve_secondary_camera(source, kind, ep, target)
         if early is not None:
             return early
@@ -167,7 +167,7 @@ def record(
             progress(Path(sup.out_dir))
 
     try:
-        response = cli.record(
+        response = service.record(
             settings,
             kind,
             target,

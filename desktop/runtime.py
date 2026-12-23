@@ -16,7 +16,7 @@ from pathlib import Path
 
 import psutil
 
-from recorder import cli
+from recorder import service
 from recorder.credential import CredentialError, inspect_auth_file
 from recorder.doctor import nearest_existing_dir
 
@@ -184,7 +184,7 @@ class Runtime:
             return
         media_root = getattr(self.meter, "root", None)
         if media_root is None and isinstance(self.cfg, dict):
-            media_root = cli._media_root(self.cfg)
+            media_root = service.media_root(self.cfg)
         if media_root is None:
             return
         try:
@@ -219,7 +219,7 @@ class Runtime:
             return False
         p = Path(str(raw_path))
         if not p.is_absolute():
-            p = cli.ROOT / p
+            p = service.ROOT / p
         info = inspect_auth_file(p)
         updated = max(float(info.get("obtained_at") or 0.0), float(info.get("mtime") or 0.0))
         return updated > float(ts)
@@ -495,11 +495,11 @@ class Runtime:
 
 
 def production(p: Planner) -> Runtime:
-    cfg = cli.load_config(cli.ROOT / "recorder" / "config.toml")
-    client = cli.make_source(cfg, cli.make_tokens(cfg))
+    cfg = service.load_config()
+    client = service.make_source(cfg, service.make_tokens(cfg))
     if type(p.max_concurrent) is int and 1 <= p.max_concurrent <= 8:
         max_c = p.max_concurrent
     else:
         raw_mc = cfg.get("supervisor", {}).get("max_concurrent", 2)
         max_c = max(1, min(32, raw_mc)) if type(raw_mc) is int else 2
-    return Runtime(p, cfg, client, Power(), Meter(cli._media_root(cfg), max_concurrent=max_c))
+    return Runtime(p, cfg, client, Power(), Meter(service.media_root(cfg), max_concurrent=max_c))

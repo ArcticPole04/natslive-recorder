@@ -415,7 +415,7 @@ class P1EngineAndRuntimeTests(unittest.TestCase):
             captured["kwargs"] = kwargs
             return {"verify": {"status": "VERIFIED", "reasons": [], "product": "", "run_id": "a" * 32}}
 
-        with patch("desktop.engine.cli.record", side_effect=fake_cli_record):
+        with patch("desktop.engine.service.record", side_effect=fake_cli_record):
             res = engine_record(
                 ep, "live", 2, cancel, cfg, quality="720p", max_runtime_s=3600
             )

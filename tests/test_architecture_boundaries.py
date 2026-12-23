@@ -136,6 +136,68 @@ def _find_private_imports(
     return violations
 
 
+def _unwind_attribute_chain(node: ast.Attribute) -> tuple[str, list[str]] | None:
+    """Unwind `a.b.c` into ('a', ['b', 'c']); return None if root is not a Name."""
+    attrs: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    attrs.reverse()
+    return cur.id, attrs
+
+
+def _find_recorder_attr_violations_in_source(
+    src_mod: str, source: str, pkg_parts: tuple[str, ...]
+) -> tuple[list[str], list[str]]:
+    """Return (private_attr_violations, cli_attr_violations) for a module's source."""
+    tree = ast.parse(source)
+    # Map local alias -> resolved module prefix (e.g., {"recorder": "recorder", "svc": "recorder.service"})
+    recorder_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "recorder" or alias.name.startswith("recorder."):
+                    if alias.asname:
+                        recorder_aliases[alias.asname] = alias.name
+                    else:
+                        recorder_aliases["recorder"] = "recorder"
+        elif isinstance(node, ast.ImportFrom):
+            dst = _resolve_import_from(pkg_parts, node.level or 0, node.module or "")
+            if dst == "recorder":
+                for alias in node.names:
+                    recorder_aliases[alias.asname or alias.name] = f"recorder.{alias.name}"
+
+    priv_hits: list[str] = []
+    cli_hits: list[str] = []
+    seen_priv: set[tuple[int, str]] = set()
+    seen_cli: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        unwound = _unwind_attribute_chain(node)
+        if unwound is None:
+            continue
+        root_name, attrs = unwound
+        prefix = recorder_aliases.get(root_name)
+        if not prefix:
+            continue
+        full_chain = f"{prefix}.{'.'.join(attrs)}"
+        if any(a.startswith("_") and not a.startswith("__") for a in attrs):
+            key = (node.lineno, full_chain)
+            if key not in seen_priv:
+                seen_priv.add(key)
+                priv_hits.append(f"{src_mod}:{node.lineno} -> {full_chain}")
+        if prefix == "recorder.cli" or (prefix == "recorder" and attrs and attrs[0] == "cli"):
+            key = (node.lineno, full_chain)
+            if key not in seen_cli:
+                seen_cli.add(key)
+                cli_hits.append(f"{src_mod}:{node.lineno} -> {full_chain}")
+    return priv_hits, cli_hits
+
+
 class ArchitectureBoundaryTests(unittest.TestCase):
     def test_no_circular_dependencies(self):
         edges = _collect_internal_imports()
@@ -180,8 +242,39 @@ class ArchitectureBoundaryTests(unittest.TestCase):
     def test_ledger_does_not_depend_on_execution_or_cli_layers(self):
         edges = _collect_internal_imports()
         ledger_deps = {dst for dst, _, _, _ in edges["recorder.ledger"]}
-        forbidden = {"recorder.backend", "recorder.supervisor", "recorder.source", "recorder.cli"}
+        forbidden = {"recorder.backend", "recorder.supervisor", "recorder.source", "recorder.service", "recorder.cli"}
         self.assertEqual(ledger_deps & forbidden, set(), f"Ledger must not depend on {ledger_deps & forbidden}")
+
+    def test_desktop_and_recorder_internals_never_import_recorder_cli(self):
+        edges = _collect_internal_imports()
+        violations = [
+            f"{src}:{ln} -> {dst}"
+            for src, lst in edges.items()
+            if src != "recorder.cli"
+            for dst, _, ln, _ in lst
+            if dst == "recorder.cli" or dst.startswith("recorder.cli.")
+        ]
+        for src_mod, path in _iter_module_files():
+            if src_mod == "recorder.cli":
+                continue
+            rel = path.relative_to(ROOT)
+            _, cli_attrs = _find_recorder_attr_violations_in_source(
+                src_mod, path.read_text(encoding="utf-8"), rel.parent.parts
+            )
+            violations.extend(cli_attrs)
+        self.assertEqual(violations, [], f"Modules must depend on recorder.service, not recorder.cli: {violations}")
+
+    def test_desktop_never_accesses_private_recorder_module_attributes(self):
+        violations: list[str] = []
+        for src_mod, path in _iter_module_files():
+            if not (src_mod == "desktop" or src_mod.startswith("desktop.")):
+                continue
+            rel = path.relative_to(ROOT)
+            priv_attrs, _ = _find_recorder_attr_violations_in_source(
+                src_mod, path.read_text(encoding="utf-8"), rel.parent.parts
+            )
+            violations.extend(priv_attrs)
+        self.assertEqual(violations, [], f"Desktop must not access private recorder module attrs: {violations}")
 
     def test_scanner_catches_multilevel_relative_and_package_private_imports(self):
         # 1. Multi-level relative import from recorder.foo -> desktop.window must be caught.
@@ -215,9 +308,48 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         priv_hits = _find_private_imports(edges_priv)
         self.assertEqual(len(priv_hits), 3, priv_hits)
 
+        # 4. Chained attribute access on recorder modules (e.g. recorder.service._x / recorder.cli._media_root) is caught.
+        chained_src = (
+            "import recorder.service\n"
+            "import recorder as rec\n"
+            "x = recorder.service._x\n"
+            "y = rec.cli._media_root({})\n"
+            "z = rec.cli.record()\n"
+        )
+        priv_chained, cli_chained = _find_recorder_attr_violations_in_source(
+            "desktop.probe", chained_src, ("desktop",)
+        )
+        self.assertTrue(any("recorder.service._x" in h for h in priv_chained), priv_chained)
+        self.assertTrue(any("recorder.cli._media_root" in h for h in priv_chained), priv_chained)
+        self.assertTrue(any("recorder.cli.record" in h for h in cli_chained), cli_chained)
+
+    def test_service_patch_intercepts_cli_subcommands_and_monitor_once(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from recorder import cli, service
+
+        calls: list[tuple] = []
+
+        def fake_record(cfg, mode, episode, preferred="main", **kwargs):
+            calls.append((mode, episode, preferred, kwargs.get("automatic")))
+            return {"verify": {"exit_code": 0, "status": "VERIFIED"}}
+
+        fake_client = SimpleNamespace(list_on_air=lambda: [{"episode_id": "18326"}])
+        out = io.StringIO()
+        with patch.object(service, "record", side_effect=fake_record), contextlib.redirect_stdout(out):
+            rc = cli.cmd_record_live({}, 18326, "main")
+            payload, mon_rc = cli.monitor_once({}, [18326], client=fake_client)
+        self.assertEqual(rc, 0)
+        self.assertEqual(mon_rc, 0)
+        self.assertEqual(payload["status"], "CHECKED")
+        self.assertEqual(calls, [("live", 18326, "main", None), ("live", 18326, "main", True)])
+
     def test_backward_compatible_reexports_preserved(self):
         from desktop import runtime
-        from recorder import backend, evidence, naming, policy, source, supervisor, util
+        from recorder import backend, cli, evidence, naming, policy, service, source, supervisor, util
 
         self.assertIs(naming._FileLock, util.FileLock)
         self.assertIs(source._clean_iso_timestamp, util.clean_iso_timestamp)
@@ -228,6 +360,18 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertIs(supervisor.validate_segment_timeout, policy.validate_segment_timeout)
         self.assertIs(supervisor.validate_thread_count, policy.validate_thread_count)
         self.assertIs(runtime._AUTH_ERROR_MESSAGES, runtime.AUTH_ERROR_MESSAGES)
+        self.assertIs(cli.record, service.record)
+        self.assertIs(cli.monitor_once, service.monitor_once)
+        self.assertIs(cli.load_config, service.load_config)
+        self.assertIs(cli.tools_root, service.tools_root)
+        self.assertIs(cli.make_tokens, service.make_tokens)
+        self.assertIs(cli.make_source, service.make_source)
+        self.assertIs(cli.make_supervisor_cfg, service.make_supervisor_cfg)
+        self.assertIs(cli.numeric_episode, service.numeric_episode)
+        self.assertIs(cli._media_root, service.media_root)
+        self.assertIs(cli._auth_path, service.auth_path)
+        self.assertIs(cli._fmt_bytes, service.format_bytes)
+        self.assertIs(cli._request, service.build_request)
 
 
 if __name__ == "__main__":

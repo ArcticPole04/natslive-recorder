@@ -84,7 +84,7 @@ class F08ConcurrencyCeilingTests(unittest.TestCase):
 
         cfg = {"supervisor": {"max_concurrent": 2}}
         import threading
-        with patch("desktop.engine.cli.record", side_effect=fake_cli_record):
+        with patch("desktop.engine.service.record", side_effect=fake_cli_record):
             engine.record(ep, "live", 10, threading.Event(), cfg)
         self.assertEqual(captured["max_concurrent"], 2)
 

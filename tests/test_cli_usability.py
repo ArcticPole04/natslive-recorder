@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from recorder import cli, storage as storage_mod
+from recorder import cli, service, storage as storage_mod
 from recorder.credential import CredentialError, CredentialErrorKind, describe_credential_error, parse_auth_file
 from recorder.ledger import Ledger
 
@@ -122,8 +122,8 @@ class CliUsabilityTests(unittest.TestCase):
                 return []
 
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(cli, "make_tokens", return_value=object()), \
-             patch.object(cli, "make_source", return_value=_FakeClient()), \
+        with patch.object(service, "make_tokens", return_value=object()), \
+             patch.object(service, "make_source", return_value=_FakeClient()), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(["--config", str(self.cfg_path), "list"])
         self.assertEqual(rc, 0)

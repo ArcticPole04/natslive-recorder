@@ -212,7 +212,7 @@ class DualCameraPlannerAndRuntimeTests(unittest.TestCase):
             cli_calls.append((kind, target, kwargs.get("preferred")))
             return {"verify": {"status": "VERIFIED", "reasons": [], "product": "", "run_id": "a" * 32}}
 
-        with patch("desktop.engine.cli.record", side_effect=fake_cli_record):
+        with patch("desktop.engine.service.record", side_effect=fake_cli_record):
             res = engine.record(
                 self.ep1, "live", 2, cancel, cfg, client=client_multi,
                 camera=SECONDARY_CAMERA, on_camera=seen_cam.append,
@@ -224,7 +224,7 @@ class DualCameraPlannerAndRuntimeTests(unittest.TestCase):
         # 2. Only main camera available -> NO_CAMERA (without invoking cli.record)
         client_main_only = Mock()
         client_main_only.list_live_cameras.return_value = ["main"]
-        with patch("desktop.engine.cli.record", side_effect=AssertionError("should not invoke cli.record")):
+        with patch("desktop.engine.service.record", side_effect=AssertionError("should not invoke service.record")):
             res_none = engine.record(
                 self.ep1, "live", 2, cancel, cfg, client=client_main_only, camera=SECONDARY_CAMERA,
             )
