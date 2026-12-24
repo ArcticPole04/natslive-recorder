@@ -1,6 +1,7 @@
 """Layer-5 business dialogs and async reconciliation coordinators (zero recorder.* imports)."""
 from __future__ import annotations
 
+import logging
 import math
 import queue
 import sqlite3
@@ -10,6 +11,8 @@ from pathlib import Path
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
+
+LOG = logging.getLogger(__name__)
 
 from . import icons, services
 from .core import (
@@ -126,6 +129,7 @@ def fill_runtime_combo(
 
 
 def reconcile_ledger(win, parent=None, on_done=None) -> None:
+    parent = parent if isinstance(parent, W.QWidget) else None
     if win.offline and win.runtime is None:
         return
     if getattr(win.p, "recovery_needed", False):
@@ -141,7 +145,7 @@ def reconcile_ledger(win, parent=None, on_done=None) -> None:
     if media_root is None and not win.offline:
         try:
             cfg = win._load_p1_config()
-            if isinstance(cfg, dict):
+            if isinstance(cfg, dict) and cfg:
                 media_root = services.media_root(cfg)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError):
             media_root = None
@@ -264,6 +268,7 @@ def reconcile_ledger(win, parent=None, on_done=None) -> None:
 
 
 def add_episode_dialog(win, parent=None) -> None:
+    parent = parent if isinstance(parent, W.QWidget) else None
     if win.offline and win.runtime is None:
         return
     if getattr(win.p, "recovery_needed", False):
@@ -287,6 +292,7 @@ def add_episode_dialog(win, parent=None) -> None:
     ref_row.setSpacing(8)
     ref_edit = W.QLineEdit()
     ref_edit.setPlaceholderText("例如 18304 或 https://natslive.jp/episodes/18304")
+    ref_edit.returnPressed.connect(lambda: start_lookup(False))
     ref_row.addWidget(ref_edit, 1)
     query_btn = button("查询场次", lambda: start_lookup(False))
     query_btn.setIcon(icons.icon("search", 15, color="text-secondary"))
@@ -665,9 +671,13 @@ def settings_dialog(win) -> None:
     def remove() -> None:
         if names.currentRow() >= 0:
             names.takeItem(names.currentRow())
+        rm_btn.setEnabled(names.currentRow() >= 0)
 
     rm_btn = button("移除选中的关注", remove)
     rm_btn.setIcon(icons.icon("delete", 15, color="text-secondary"))
+    rm_btn.setEnabled(names.currentRow() >= 0)
+    names.currentRowChanged.connect(lambda row: rm_btn.setEnabled(row >= 0))
+    names.itemSelectionChanged.connect(lambda: rm_btn.setEnabled(names.currentRow() >= 0))
     fol_lay.addWidget(rm_btn, 0, C.Qt.AlignLeft)
     stack.addWidget(p_fol)
 
@@ -746,6 +756,7 @@ def settings_dialog(win) -> None:
 
 
 def storage_dialog(win, parent=None) -> None:
+    parent = parent if isinstance(parent, W.QWidget) else None
     if win.offline:
         W.QMessageBox.information(
             parent or win,
@@ -824,7 +835,16 @@ def storage_dialog(win, parent=None) -> None:
     def refresh_storage() -> None:
         if not dlg_alive[0]:
             return
-        latest = services.inspect_storage(media_root)
+        try:
+            latest = services.inspect_storage(media_root)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            LOG.warning("Failed to refresh storage info for %s: %s", media_root, exc)
+            W.QMessageBox.warning(
+                dlg,
+                "刷新存储失败",
+                f"无法刷新媒体目录信息（{type(exc).__name__}），请检查磁盘连接与访问权限。",
+            )
+            return
         info.clear()
         info.update(latest)
         render_storage()
@@ -832,13 +852,31 @@ def storage_dialog(win, parent=None) -> None:
     def open_media_root() -> None:
         if win.offline and win.runtime is None:
             return
-        G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(media_root)))
+        if not media_root.exists():
+            W.QMessageBox.warning(
+                dlg,
+                "媒体目录不存在",
+                f"媒体根目录尚未创建或已被移动：{media_root}",
+            )
+            return
+        if G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(media_root))) is False:
+            LOG.warning("QDesktopServices.openUrl failed for media_root %s", media_root)
+            W.QMessageBox.warning(
+                dlg,
+                "无法打开媒体目录",
+                f"系统未能打开目录：{media_root}",
+            )
 
     render_storage()
 
     def do_reclaim() -> None:
         rids = [item.data(C.Qt.UserRole) for item in lst.selectedItems()]
         if not rids:
+            W.QMessageBox.information(
+                dlg,
+                "未选择项目",
+                "请先在上方列表中选中要回收的运行记录，再点击回收。",
+            )
             return
         if (
             W.QMessageBox.question(
@@ -852,7 +890,16 @@ def storage_dialog(win, parent=None) -> None:
             != W.QMessageBox.Yes
         ):
             return
-        res = services.reclaim_runs(media_root, rids, confirm=True)
+        try:
+            res = services.reclaim_runs(media_root, rids, confirm=True)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            LOG.warning("Failed to reclaim runs %s: %s", rids, exc)
+            W.QMessageBox.warning(
+                dlg,
+                "回收执行失败",
+                f"执行回收时出错（{type(exc).__name__}），请先刷新列表核对当前状态。",
+            )
+            return
         reclaimed_ids = list(res.get("reclaimed_ids") or [])
         partial_ids = list(res.get("partial_ids") or [])
         skipped_map = dict(res.get("skipped") or {})
@@ -931,12 +978,14 @@ def auth_setup_dialog(win) -> None:
     step1 = W.QHBoxLayout()
     step1.addWidget(label("第 1 步：在系统浏览器亲自登录官方账号", "subtitle"))
     step1.addStretch()
-    step1.addWidget(
-        button(
-            "打开官方登录页",
-            lambda: G.QDesktopServices.openUrl(C.QUrl(services.OFFICIAL_LOGIN_URL)),
-        )
-    )
+    def _open_official_login() -> None:
+        if G.QDesktopServices.openUrl(C.QUrl(services.OFFICIAL_LOGIN_URL)) is False:
+            LOG.warning("QDesktopServices.openUrl failed for official login URL")
+            hint_lbl.setText(
+                f"无法自动打开系统浏览器，请手动访问：{services.OFFICIAL_LOGIN_URL}"
+            )
+
+    step1.addWidget(button("打开官方登录页", _open_official_login))
     lay.addLayout(step1)
     lay.addWidget(
         label(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -11,6 +12,8 @@ from pathlib import Path
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
+
+LOG = logging.getLogger(__name__)
 
 from . import dialogs, icons, services, theme, watch_bridge
 from .core import (
@@ -214,7 +217,9 @@ class Window(W.QMainWindow):
         self.refresh.setMinimumHeight(32)
         self.refresh.setEnabled(not offline)
         tools.addWidget(self.refresh)
-        self.add_ep_btn = button("按场次号添加…", self.add_episode_dialog)
+        self.add_ep_btn = button(
+            "按场次号添加…", lambda _checked=False: self.add_episode_dialog()
+        )
         self.add_ep_btn.setMinimumHeight(32)
         self.add_ep_btn.setEnabled(not offline)
         if offline:
@@ -545,6 +550,7 @@ class Window(W.QMainWindow):
 
     def _cycle_theme(self) -> None:
         nxt = "dark" if theme.current_mode() == "light" else "light"
+        save_error = False
         if not self.offline and not getattr(self.p, "recovery_needed", False):
             try:
                 self.p.update_settings(
@@ -552,11 +558,16 @@ class Window(W.QMainWindow):
                     list(self.p.follows),
                     ui_theme=nxt,
                 )
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                save_error = True
+                LOG.warning("Failed to persist ui_theme=%s: %s", nxt, exc)
         else:
             self.p.ui_theme = nxt
         self._apply_ui_theme(nxt)
+        if save_error:
+            self.status.setText(
+                "主题已临时切换，但无法保存到预约计划，请检查磁盘空间和写入权限。"
+            )
 
     def _refresh_icons(self) -> None:
         for idx, b in enumerate(self.tabs):
@@ -631,8 +642,11 @@ class Window(W.QMainWindow):
             self.switch(1)
         elif key in ("pending", "error"):
             self.switch(2)
-        elif key == "disk" and not self.offline:
-            self.storage_dialog()
+        elif key == "disk":
+            if self.offline:
+                self.status.setText("离线预览模式不访问真实磁盘目录，请正式启动后查看存储与清理。")
+            else:
+                self.storage_dialog()
 
     def _update_tab_badges(self) -> None:
         p = self.p
@@ -1507,6 +1521,13 @@ class Window(W.QMainWindow):
         except OSError:
             self._save_failed()
             return
+        except ValueError as exc:
+            LOG.warning("Invalid booking parameters for episode %s: %s", self.key, exc)
+            msg = f"预约参数无效：{exc}"
+            self.status.setText(msg)
+            self.report.setText(msg)
+            self.report.setVisible(True)
+            return
         if self.runtime:
             self.runtime.next_fetch = 0
         self._inspector_drafts.pop(self.key, None)
@@ -1532,6 +1553,10 @@ class Window(W.QMainWindow):
             applied = self.p.reacquire_many(targets)
         except OSError:
             self._save_failed()
+            return
+        except ValueError as exc:
+            LOG.warning("Invalid reacquire request for episode %s: %s", self.key, exc)
+            self.status.setText(f"无法重新获取：{exc}")
             return
         if not applied:
             self.render()
@@ -1568,6 +1593,10 @@ class Window(W.QMainWindow):
             )
         except OSError:
             self._save_failed()
+            return
+        except ValueError as exc:
+            LOG.warning("Invalid cancel request: %s", exc)
+            self.status.setText(f"取消任务失败：{exc}")
             return
         if applied and self.key:
             self._inspector_drafts.get(self.key, {}).pop("camera", None)
@@ -1631,8 +1660,8 @@ class Window(W.QMainWindow):
             return
         self.render()
 
-    def _output_entries(self) -> list[tuple[str, Path]]:
-        root = self._ledger_root()
+    def _output_entries(self, root: Path | None = None) -> list[tuple[str, Path]]:
+        root = root if root is not None else self._ledger_root()
         if root is None or not self.key:
             return []
         self._refresh_ledger()
@@ -1727,17 +1756,36 @@ class Window(W.QMainWindow):
 
     def outputs(self) -> None:
         if self.offline and self.runtime is None:
+            self.status.setText("离线预览模式不打开真实录制目录，请正式启动后查看素材。")
             return
-        if self._ledger_root() is None:
+        root = self._ledger_root()
+        if root is None and not self.offline:
+            try:
+                cfg = self._load_p1_config()
+                if isinstance(cfg, dict) and cfg:
+                    root = services.media_root(cfg).resolve()
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+                LOG.warning("Failed to resolve media_root for outputs: %s", exc)
+                root = None
+        if root is None:
+            W.QMessageBox.warning(
+                self,
+                "无法定位媒体目录",
+                "无法确定媒体根目录，请先检查 recorder/config.toml 或完成正式启动后再查看素材。",
+            )
             return
-        entries = self._output_entries()
+        entries = self._output_entries(root)
         menu = W.QMenu(self)
+
+        def _open_path(target: Path) -> None:
+            if G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(target))) is False:
+                LOG.warning("QDesktopServices.openUrl failed for %s", target)
+                self.status.setText(f"无法打开素材路径：{target}")
+
         for label_text, target in entries:
             menu.addAction(
                 label_text,
-                lambda _checked=False, path=target: G.QDesktopServices.openUrl(
-                    C.QUrl.fromLocalFile(str(path))
-                ),
+                lambda _checked=False, path=target: _open_path(path),
             )
         if not menu.actions():
             W.QMessageBox.warning(

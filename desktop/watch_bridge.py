@@ -1,12 +1,15 @@
 """Layer-5 UI bridge for read-only local live watching (delegated from Window)."""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
+
+LOG = logging.getLogger(__name__)
 
 from .core import camera_label, task_camera, task_episode_id
 from .live_watch import (
@@ -220,9 +223,14 @@ def open_watch_live_menu(win) -> None:
     players = discover_players()
     menu = W.QMenu(win)
     watch_url = srv.watch_page_url(episode_id=win.key)
+    def _open_watch_browser(url: str) -> None:
+        if G.QDesktopServices.openUrl(C.QUrl(url)) is False:
+            LOG.warning("QDesktopServices.openUrl failed for local watch URL")
+            win.status.setText("无法自动打开浏览器，可选择下方「复制地址」手动访问。")
+
     menu.addAction(
         "浏览器实时观看（双屏 / 画中画 / 拖动回看）",
-        lambda _checked=False, url=watch_url: G.QDesktopServices.openUrl(C.QUrl(url)),
+        lambda _checked=False, url=watch_url: _open_watch_browser(url),
     )
     menu.addSeparator()
     if len(ep_streams) > 1 and "vlc" in players:
