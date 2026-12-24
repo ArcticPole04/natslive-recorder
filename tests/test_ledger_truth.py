@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from desktop.core import Episode, Planner, Result
 from desktop.runtime import Runtime
 from recorder.ledger import Ledger
+from tests._qt_helpers import destroy_window
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "sl863" / "ok.ts"
@@ -218,7 +219,7 @@ class LedgerDesktopTests(unittest.TestCase):
         from desktop.window import Window
 
         w = Window(p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         w.runtime = runtime_for(p, media)
         w.switch(2)
         self.app.processEvents()

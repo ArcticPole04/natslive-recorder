@@ -14,6 +14,7 @@ from desktop import icons, theme
 from desktop.app import preview
 from desktop.core import Planner
 from desktop.widgets import semantic_for_status
+from tests._qt_helpers import destroy_window
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -155,7 +156,7 @@ class ThemePersistenceAndWindowUITests(unittest.TestCase):
         p = Planner(self.plan_path)
         preview(p, 1_800_000_000)
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
 
         # Geometry & table density
         self.assertEqual(win.minimumWidth(), 960)

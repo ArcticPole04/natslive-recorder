@@ -66,7 +66,7 @@ python -B -m unittest discover -s tests -v
 
 ### 快速反馈模式
 
-设置 `NATSLIVE_FAST_TESTS=1` 会跳过所有 `slow_integration` 标记的重型用例（真实引擎、子进程、墙钟等待），本地几秒内出结果：
+设置 `NATSLIVE_FAST_TESTS=1` 会跳过所有 `@slow_integration` 标记的重型用例（真实引擎、子进程、墙钟等待），本地约 20–30 秒内完成：
 
 ```powershell
 $env:NATSLIVE_FAST_TESTS = '1'
@@ -77,7 +77,20 @@ python -B -m unittest discover -s tests
 
 ### 允许跳过的用例
 
-当前没有本地 18304 历史运行产物时，只允许 `test_cross_attempt_audit.py` 与 `test_run_watch.py` 的相关用例跳过。其余用例应全部通过；Windows Job Object 相关测试（`test_process_owner.py`）不得以任何理由跳过。
+全量离线套件（默认不设 `NATSLIVE_FAST_TESTS`）应全部通过且 **0 skipped**；仅在显式开启 `NATSLIVE_FAST_TESTS=1` 时允许跳过带有 `@slow_integration` 标记的重型集成用例。Windows Job Object 相关测试（`test_process_owner.py`）与并发回归测试不得以任何理由跳过。
+
+### 性能基准与干净快照验收
+
+使用无第三方依赖的 `scripts/benchmark_tests.py` 记录逐用例耗时、Top-N 慢用例、多轮劣化比与 Qt 顶层窗口残留数（`qt_widgets`，目标为 `0`）：
+
+```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
+$env:NATSLIVE_TEST_TOOLS = '<包含 streamlink-8.6.3 与 nm3u8dl-0.6.0 的目录>'
+python -B scripts/benchmark_tests.py --fast --top 15
+python -B scripts/benchmark_tests.py --repeat 2 --top 15
+```
+
+做可比前后基准或合入前验收时，建议将受控工作树复制到系统临时目录（`%TEMP%` 干净快照），并设置 `PYTHONPATH=""`、`QT_QPA_PLATFORM=offscreen`、`NATSLIVE_TEST_TOOLS=<原仓库 tools 目录>`，以验证不依赖仓库根 ACL 继承或本地缓存残留。
 
 ## 代码风格
 

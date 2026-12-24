@@ -1,12 +1,18 @@
 """Tests for segment_speed_probe helpers (no network)."""
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
 
-TOOLS = Path(__file__).resolve().parents[1] / "scripts"
-sys.path.insert(0, str(TOOLS))
-
-import segment_speed_probe as S  # noqa: E402
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "segment_speed_probe.py"
+_SPEC = importlib.util.spec_from_file_location("segment_speed_probe", _SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+S = importlib.util.module_from_spec(_SPEC)
+_ORIG_SYS_PATH = sys.path[:]
+try:
+    _SPEC.loader.exec_module(S)
+finally:
+    sys.path[:] = _ORIG_SYS_PATH
 
 
 class GidTests(unittest.TestCase):

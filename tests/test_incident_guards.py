@@ -20,10 +20,7 @@ from recorder import cli
 from recorder.evidence import verdict
 from recorder.ledger import Ledger
 
-if __package__:
-    from . import test_recording as fixture
-else:
-    import test_recording as fixture
+from tests import test_recording as fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE = {"episode": "18302", "mode": "live", "camera": "main", "quality": "best"}

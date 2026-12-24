@@ -23,6 +23,7 @@ from desktop.runtime import Power, Runtime
 from recorder.ledger import Ledger
 from recorder.source import SourceClient, SourceConfig
 from recorder.util import sha256_file
+from tests._qt_helpers import destroy_window
 
 
 class DualCameraSourceTests(unittest.TestCase):
@@ -624,7 +625,7 @@ class DualCameraPlannerAndRuntimeTests(unittest.TestCase):
         p.update([self.ep1], self.now)
 
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         win.render()
         self.assertEqual(win.table.rowCount(), 1)
         win.select(0)
@@ -747,7 +748,7 @@ class DualCameraPlannerAndRuntimeTests(unittest.TestCase):
         self.assertEqual(p.tasks["18350::secondary"].phase, "live")
 
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         win.render()
         win.select(0)
         self.assertEqual(win.camera_box.currentIndex(), 1)

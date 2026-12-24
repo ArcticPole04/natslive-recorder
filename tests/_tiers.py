@@ -2,7 +2,7 @@
 
 Default mode runs the full offline suite. Set NATSLIVE_FAST_TESTS=1 (or true/yes)
 to skip heavy real-engine / subprocess / wall-clock integration tests for rapid
-local feedback (< 15s).
+local feedback (~25s).
 """
 from __future__ import annotations
 

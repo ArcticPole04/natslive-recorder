@@ -19,6 +19,7 @@ from recorder.credential import CredentialError, CredentialErrorKind, describe_c
 from recorder.ledger import Ledger
 from recorder.storage import reclaim_runs
 from recorder.util import StorageError
+from tests._qt_helpers import destroy_window
 
 
 class R4OfflineOverwriteLockTests(unittest.TestCase):
@@ -137,7 +138,7 @@ class R7AuthSaveErrorHandlingTests(unittest.TestCase):
         }
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=False)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
 
         for injected_exc, expected_substr in (
             (CredentialError(CredentialErrorKind.TRANSIENT, "auth_state save failed: DISK_FULL"), "磁盘空间不足"),
@@ -244,7 +245,7 @@ class R3PartialReclaimReportingTests(unittest.TestCase):
 
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=False)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         cfg = {"paths": {"media_root": str(self.media)}}
 
         # 1. Partial batch

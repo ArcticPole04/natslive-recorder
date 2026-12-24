@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from desktop.core import Episode, Planner, Result
 from desktop.runtime import Runtime
+from tests._qt_helpers import destroy_window
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1800000000
@@ -79,7 +80,7 @@ class RuntimeExitTests(unittest.TestCase):
         power = Mock()
         rt = Runtime(p, {}, None, power, Mock())
         window = Window(p, offline=True)
-        self.addCleanup(window.deleteLater)
+        self.addCleanup(destroy_window, window)
         self.addCleanup(app.processEvents)
         window.runtime = rt
         with patch(
@@ -206,7 +207,7 @@ class CancelConfirmationTests(unittest.TestCase):
             rt.step(NOW)
         self.assertIn("18326", rt.running)
         w = Window(self.p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         w.runtime = rt
         w.search.setText("薮岛朱音")
         self.app.processEvents()
@@ -238,7 +239,7 @@ class CancelConfirmationTests(unittest.TestCase):
         from desktop.window import Window
 
         w = Window(self.p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         w.search.setText("薮岛朱音")
         self.app.processEvents()
         self.assertEqual(w.key, "18326")

@@ -23,6 +23,7 @@ from recorder.credential import (
 )
 from recorder.naming import _FileLock
 from desktop.core import Episode, Planner
+from tests._qt_helpers import destroy_window
 from desktop.runtime import Runtime, background
 
 
@@ -391,7 +392,7 @@ class WindowAuthRecoveryTests(unittest.TestCase):
         from desktop.window import Window
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         # Switch to non-offline to test reload paths without starting real production()
         win.offline = False
 
@@ -422,7 +423,7 @@ class WindowAuthRecoveryTests(unittest.TestCase):
         from desktop.window import Window
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         win.offline = False
         with patch("desktop.window.production", side_effect=CredentialError(CredentialErrorKind.INVALID_STATE, "missing")):
             win.reload()

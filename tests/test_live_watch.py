@@ -24,6 +24,7 @@ from desktop.live_watch import (
     find_ts_sync_offset,
     stream_slug,
 )
+from tests._qt_helpers import destroy_window
 
 
 def _make_ts_packet(payload_byte: int) -> bytes:
@@ -542,7 +543,7 @@ class LiveWatchBridgeTests(unittest.TestCase):
 
         # 1. R2 offline isolation: offline=True with runtime=None MUST hide watch_btn & never start server
         win_off = Window(p, offline=True)
-        self.addCleanup(win_off.close)
+        self.addCleanup(destroy_window, win_off)
         win_off.render()
         win_off.select(0)
         self.assertTrue(win_off.watch_btn.isHidden())

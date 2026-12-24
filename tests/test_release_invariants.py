@@ -16,12 +16,8 @@ from recorder import cli, evidence
 from recorder.ledger import Ledger
 from recorder.source import SourceClient, SourceConfig
 
-if __package__:
-    from . import test_incident_guards as cases
-    from . import test_recording as fixture
-else:
-    import test_incident_guards as cases
-    import test_recording as fixture
+from tests import test_incident_guards as cases
+from tests import test_recording as fixture
 
 
 class ReleaseInvariants(unittest.TestCase):

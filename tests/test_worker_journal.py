@@ -13,10 +13,16 @@ SL = TOOLS / "streamlink-8.6.3"
 
 class EventJournalTests(unittest.TestCase):
     def load_worker(self):
-        if str(SL) not in sys.path:
-            sys.path.insert(0, str(SL))
-        from recorder import engine_worker
-        return engine_worker
+        sl = str(SL)
+        added = sl not in sys.path
+        if added:
+            sys.path.insert(0, sl)
+        try:
+            from recorder import engine_worker
+            return engine_worker
+        finally:
+            if added and sl in sys.path:
+                sys.path.remove(sl)
 
     def test_write_reuses_single_handle_and_flushes_each_line(self):
         worker = self.load_worker()

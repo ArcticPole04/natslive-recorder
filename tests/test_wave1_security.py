@@ -17,6 +17,7 @@ from recorder.doctor import run_doctor
 from recorder.ledger import Ledger
 from recorder.storage import _move_to_trash, _query_recycle_bin_supported, inspect_storage, reclaim_runs
 from recorder.util import inspect_path_acl_broad_access
+from tests._qt_helpers import destroy_window
 
 
 def _fake_jwt(exp: float, iat: float) -> str:
@@ -31,16 +32,33 @@ def _icacls_text(path: Path) -> str:
     return (cp.stdout or b"").decode("mbcs", errors="replace")
 
 
+def _reset_acl(path: Path) -> None:
+    if os.name != "nt" or not path.exists():
+        return
+    subprocess.run(
+        ["icacls", str(path), "/reset", "/T", "/C", "/Q"],
+        capture_output=True,
+        creationflags=0x08000000,
+    )
+
+
 class R8CredentialAclTests(unittest.TestCase):
     def setUp(self):
-        # Create dir via Path.mkdir() (NOT TemporaryDirectory, which applies 0o700 ACL in Python 3.12)
-        # so on Windows under C:\Dev it genuinely inherits BUILTIN\Users & Authenticated Users!
-        import shutil
-        import uuid
-        repo_root = Path(__file__).resolve().parents[1]
-        self.root = repo_root / f".tmp_r8_acl_{uuid.uuid4().hex[:8]}"
-        self.root.mkdir(parents=False, exist_ok=False)
-        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        # Create test root in system temp (never inside the repo root) and explicitly
+        # grant inheritable BUILTIN\Users RX via language-neutral SID *S-1-5-32-545 so
+        # initial paths are deterministically broad even under restricted %TEMP% ACLs.
+        self._tmp = tempfile.TemporaryDirectory(prefix="natslive_r8_acl_")
+        self.root = Path(self._tmp.name)
+        # addCleanup is LIFO: register TemporaryDirectory cleanup first, then ACL reset.
+        self.addCleanup(self._tmp.cleanup)
+        if os.name == "nt":
+            self.addCleanup(_reset_acl, self.root)
+            subprocess.run(
+                ["icacls", str(self.root), "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"],
+                capture_output=True,
+                check=True,
+                creationflags=0x08000000,
+            )
 
     def test_setup_refresh_and_lock_restrict_acl_with_icacls_crosscheck(self):
         priv_dir = self.root / "private_inputs"
@@ -338,7 +356,7 @@ class R2OfflinePreviewIsolationTests(unittest.TestCase):
         _app = W.QApplication.instance() or W.QApplication([])
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
 
         self.assertFalse(win.auth_btn.isEnabled())
         self.assertFalse(win.doctor_btn.isEnabled())
@@ -383,7 +401,7 @@ class R2OfflinePreviewIsolationTests(unittest.TestCase):
         _app = W.QApplication.instance() or W.QApplication([])
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=False)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         self.assertTrue(win.auth_btn.isEnabled())
         self.assertTrue(win.doctor_btn.isEnabled())
 

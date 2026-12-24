@@ -22,6 +22,7 @@ from desktop.source import (
     parse_episode_ref,
 )
 from recorder.ledger import Ledger
+from tests._qt_helpers import destroy_window
 
 NOW = 1_700_000_000
 
@@ -42,13 +43,7 @@ def _drive(predicate, timeout=5.0):
 
 
 def _close_window(win) -> None:
-    win.offline = True
-    win.runtime = None
-    try:
-        win.timer.stop()
-    except Exception:
-        pass
-    win.close()
+    destroy_window(win, clear_runtime=True)
 
 
 def _make_episode(eid="18326", *, live=False, **changes) -> Episode:
@@ -908,11 +903,10 @@ class P02LookupTests(unittest.TestCase):
         self.assertEqual(res2["episode"].title, "标题待公布")
 
         node3 = {"id": self.GID, "title": "B"}
-        before = int(time.time())
-        res3 = lookup_episode(Client(node3), self.GID)
-        after = int(time.time())
-        self.assertGreaterEqual(res3["episode"].start, before)
-        self.assertLessEqual(res3["episode"].start, after)
+        fixed_now = 1_700_000_000.9
+        with patch("desktop.source.time.time", return_value=fixed_now):
+            res3 = lookup_episode(Client(node3), self.GID)
+        self.assertEqual(res3["episode"].start, int(fixed_now))
         self.assertEqual(res3["episode"].end, res3["episode"].start + LIVE_ESTIMATE_SECONDS)
 
         # Abnormal timestamps (0, millisecond epoch) fall back safely and remain renderable.
@@ -1816,7 +1810,7 @@ class P03WindowSettingsTests(unittest.TestCase):
         plan_path = self.root / "plan_off.json"
         p = Planner(plan_path)
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         seen = []
 
         def drive(dlg):

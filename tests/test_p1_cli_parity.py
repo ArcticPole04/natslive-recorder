@@ -26,6 +26,7 @@ from desktop.core import (
 from desktop.engine import record as engine_record
 from desktop.runtime import Power, Runtime
 from desktop.source import QUERY, lookup_episode, parse_with_meta
+from tests._qt_helpers import destroy_window
 
 NOW = 1_700_000_000
 
@@ -48,13 +49,7 @@ def _make_ep(eid="18326", *, live=True, cameras=(), **extra) -> Episode:
 
 
 def _close_window(win) -> None:
-    win.offline = True
-    win.runtime = None
-    try:
-        win.timer.stop()
-    except Exception:
-        pass
-    win.close()
+    destroy_window(win, clear_runtime=True)
 
 
 class P1ValidationAndPlannerTests(unittest.TestCase):

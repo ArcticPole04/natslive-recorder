@@ -12,6 +12,7 @@ from desktop.core import Episode, Planner
 from desktop.runtime import Power, Runtime
 from recorder import backend, cli
 from recorder.supervisor import SupervisorConfig
+from tests._qt_helpers import destroy_window
 
 
 class DownloadThreadsSettingTests(unittest.TestCase):
@@ -176,7 +177,7 @@ class DownloadThreadsSettingTests(unittest.TestCase):
 
         # 1. Offline preview mode must NOT call _load_p1_config() when opening settings
         win_off = Window(p, offline=True)
-        self.addCleanup(win_off.close)
+        self.addCleanup(destroy_window, win_off)
         seen_initial = []
 
         def drive_offline(dlg):
@@ -205,7 +206,7 @@ class DownloadThreadsSettingTests(unittest.TestCase):
              patch.object(Window, "reload"), \
              patch("desktop.dialogs.startup", return_value=False):
             win_prod = Window(p2, offline=False)
-            self.addCleanup(win_prod.close)
+            self.addCleanup(destroy_window, win_prod)
             prod_vals = []
 
             def drive_prod(dlg):

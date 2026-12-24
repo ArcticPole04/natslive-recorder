@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from tests._qt_helpers import destroy_window
 from tests._tiers import slow_integration
 
 from desktop.core import Episode, Planner, Result, capacity, match, power_plan
@@ -290,7 +291,7 @@ class Business(Isolated):
 class LocalChain(Isolated):
     @slow_integration("4 real Streamlink/VOD + ffmpeg loopback captures")
     def test_real_loopback(self):
-        import test_recording as fx
+        from tests import test_recording as fx
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), fx.Fixture)
         server.base = f"http://127.0.0.1:{server.server_port}"
@@ -364,6 +365,7 @@ class Gui(Isolated):
 
         app = QApplication.instance() or QApplication([])
         w = Window(self.p, offline=True)
+        self.addCleanup(destroy_window, w)
         w.show()
         w.search.setText("薮岛朱音")
         app.processEvents()
@@ -371,9 +373,6 @@ class Gui(Isolated):
         w.book_btn.click()
         app.processEvents()
         self.assertIn("18326", Planner(self.db).tasks)
-        w.hide()
-        w.deleteLater()
-        app.processEvents()
 
 
 class Integration(Isolated):
@@ -475,6 +474,7 @@ class Entry(Isolated):
 
         app = QApplication.instance() or QApplication([])
         w = Window(self.p, offline=True)
+        self.addCleanup(destroy_window, w)
         w.search.setText("薮岛朱音")
         w.follow_btn.click()
         app.processEvents()
@@ -488,9 +488,6 @@ class Entry(Isolated):
         with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
             w.cancel_btn.click()
         self.assertEqual(Planner(self.db).tasks["18326"].phase, "cancelled")
-        w.close()
-        w.deleteLater()
-        app.processEvents()
 
 
 class Recovery(Isolated):
@@ -562,7 +559,7 @@ class Compact(Isolated):
 
         app = QApplication.instance() or QApplication([])
         w = Window(self.p, offline=True)
-        self.addCleanup(w.close)
+        self.addCleanup(destroy_window, w)
         w.setAttribute(C.Qt.WA_DontShowOnScreen, True)
         w.resize(820, 540)
         w.show()

@@ -1,6 +1,7 @@
 """End-to-end offscreen PySide6 button click & wiring verification suite."""
 from __future__ import annotations
 
+import faulthandler
 import os
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from desktop import dialogs, widgets
 from desktop.app import preview
 from desktop.core import Episode, Planner
 from desktop.window import Window
+from tests._qt_helpers import destroy_window
 
 
 class GuiButtonsEndToEndTests(unittest.TestCase):
@@ -39,8 +41,12 @@ class GuiButtonsEndToEndTests(unittest.TestCase):
             self.uncaught.append("".join(traceback.format_exception(exc_type, exc_val, exc_tb)))
 
         sys.excepthook = _capture_hook
+        watchdog_file = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+        if watchdog_file is not None:
+            faulthandler.dump_traceback_later(60, repeat=False, file=watchdog_file)
 
     def tearDown(self):
+        faulthandler.cancel_dump_traceback_later()
         sys.excepthook = self._orig_hook
         self.app.processEvents()
         self._td.cleanup()
@@ -59,7 +65,7 @@ class GuiButtonsEndToEndTests(unittest.TestCase):
             win.doctor_btn.setEnabled(True)
             win.refresh.setEnabled(True)
             win.add_ep_btn.setEnabled(True)
-        self.addCleanup(lambda: (setattr(win, "offline", True), win.close()))
+        self.addCleanup(destroy_window, win)
         return win, p
 
     def test_add_episode_button_does_not_pass_bool_parent_and_guards_non_widget_parent(self):
@@ -358,6 +364,7 @@ class GuiButtonsEndToEndTests(unittest.TestCase):
 
         # 5. add_password_toggle action toggles echoMode cleanly
         edit = W.QLineEdit()
+        self.addCleanup(destroy_window, edit)
         edit.setEchoMode(W.QLineEdit.Password)
         widgets.add_password_toggle(edit)
         edit.actions()[0].trigger()

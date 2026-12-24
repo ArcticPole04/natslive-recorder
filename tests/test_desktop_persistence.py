@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from desktop.core import Episode, Planner, Result
 from desktop.runtime import Runtime
+from tests._qt_helpers import destroy_window
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1800000000
@@ -249,7 +250,7 @@ class WindowErrorTests(unittest.TestCase):
         from desktop.window import Window
 
         w = Window(self.p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         w.search.setText("薮岛朱音")
         self.app.processEvents()
         self.assertEqual(w.table.rowCount(), 1)
@@ -267,7 +268,7 @@ class WindowErrorTests(unittest.TestCase):
 
         self.p.book("18326")
         w = Window(self.p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         w.search.setText("薮岛朱音")
         self.app.processEvents()
         with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(
@@ -287,7 +288,7 @@ class WindowErrorTests(unittest.TestCase):
         path.write_bytes(raw)
         p = Planner(path)
         w = Window(p, offline=True)
-        self.addCleanup(w.deleteLater)
+        self.addCleanup(destroy_window, w)
         self.assertFalse(w.recover_btn.isHidden())
         w.recover_btn.click()
         self.app.processEvents()

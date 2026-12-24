@@ -12,6 +12,7 @@ from desktop import engine
 from desktop.core import Episode, Planner
 from desktop.runtime import Meter, Runtime
 from desktop.source import SCHEDULED_LIMIT, parse_with_meta, probe_episode_state
+from tests._qt_helpers import destroy_window
 
 
 class F05TruncationAndProbeTests(unittest.TestCase):
@@ -143,7 +144,7 @@ class DesktopBacklogW01W03W04Tests(unittest.TestCase):
         from desktop.window import Window
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         rt = Mock()
         rt.cfg = {"paths": {"media_root": str(self.root / "m1")}}
         win.runtime = rt
@@ -180,7 +181,7 @@ class DesktopBacklogW01W03W04Tests(unittest.TestCase):
         p.notify("e1", "T", "B")
         p.save()
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
 
         # 1) follow save failure
         win.search.setText("CastA")

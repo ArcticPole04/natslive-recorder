@@ -15,6 +15,7 @@ from recorder import cli
 from recorder.doctor import nearest_existing_dir, run_doctor
 from desktop.core import Planner
 from desktop.runtime import Meter, Runtime
+from tests._qt_helpers import destroy_window
 
 
 class NearestDirAndMeterTests(unittest.TestCase):
@@ -163,7 +164,7 @@ class DoctorTests(unittest.TestCase):
         _app = W.QApplication.instance() or W.QApplication([])
         p = Planner(self.root / "plan.json")
         win = Window(p, offline=True)
-        self.addCleanup(win.close)
+        self.addCleanup(destroy_window, win)
         self.assertEqual(win.auth_btn.text(), "账号接入")
         self.assertEqual(win.doctor_btn.text(), "环境自检")
         self.assertFalse(win.auth_btn.isEnabled())
