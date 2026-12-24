@@ -1,7 +1,7 @@
 """Bounded retry policy for small JSON requests (fetch layer only).
 
-This is NOT an HLS downloader. Download retries stay with Streamlink /
-N_m3u8DL-RE; this module only governs our own control-plane requests.
+This is NOT an HLS downloader. Media segment download retries live in
+recorder.hls; this module only governs control-plane JSON requests.
 """
 from __future__ import annotations
 

@@ -430,14 +430,14 @@ def describe_credential_error(err: CredentialError) -> str:
     if "lock busy" in msg:
         return "另一进程正在更新凭据文件，请稍后重试。"
     if err.kind == CredentialErrorKind.NEEDS_REAUTH:
-        return "本地凭据未配置或已失效，请运行 python -m recorder.cli auth-setup 或在桌面端点击「账号接入」重新配置。"
+        return "本地凭据未配置或已失效，请运行 python -m recorder.cli auth import 或在桌面端点击「账号接入」重新配置。"
     if err.kind == CredentialErrorKind.TRANSIENT:
         return "凭据校验遇到临时网络或服务端异常，请稍后重试。"
     if err.kind == CredentialErrorKind.CLOCK_SKEW:
         return "系统时间偏差导致令牌校验失败，请校准 Windows 系统时间后重试。"
     if err.kind == CredentialErrorKind.PERMISSION_DENIED:
         return "服务端拒绝了该凭据的访问权限，请确认账号状态。"
-    return "凭据状态无效，请检查凭据文件内容或重新运行 auth-setup。"
+    return "凭据状态无效，请检查凭据文件内容或重新运行 auth import。"
 
 
 def inspect_auth_file(path: str | Path, *, now: float | None = None, refresh_margin_s: int = 600) -> dict[str, Any]:

@@ -1,107 +1,110 @@
-# NATSLIVE Recorder 架构索引
+# NATSLIVE Recorder V2 架构索引
 
-> 本文档为仓库根目录架构速查索引，目标长度 **100–150 行**。详细可靠性契约、退出码与恢复规则见 [docs/RELIABILITY.md](docs/RELIABILITY.md)；用户使用说明见 [README.md](README.md)。
+> 本文档为仓库根目录架构速查索引，严格控制在 **100–150 行**。可靠性契约、完整性分档与恢复规则见 [docs/RELIABILITY.md](docs/RELIABILITY.md)；使用说明见 [README.md](README.md)。
 
 ## 1. 架构分层总览
 
-本项目采用**双层单向依赖**架构，运行于 Windows 10/11（x64，NTFS 硬链接卷）：
+本项目采用 **V2 单核统一架构**，运行于 Windows 10/11（x64），外部媒体依赖仅保留 **FFmpeg / FFprobe**：
 
-- **`recorder/`（权威内核与 CLI）**：独立无 UI 依赖。负责账号凭据续期、GraphQL/REST 节目取址、子进程托管录制、证据核验、SQLite 账本裁决与空间回收。
-- **`desktop/`（PySide6 桌面端）**：单向调用 `recorder/`。负责节目表轮询、单写入者预约状态机、单 UI 线程并发调度、双机位预约、只读本地实时观看桥接与 Fluent 3 界面。
-- **`scripts/` & `tests/`**：运维诊断脚本、离线回环夹具与全离线自动化回归测试套件（不访问真实平台或生产数据）。
+- **L0 基础设施层**：`recorder.util`（零内部依赖）——原子写盘、跨进程 `FileLock`、Windows DACL 收紧、脱敏日志与回收站移动。
+- **L1 纯逻辑层**：`recorder.naming`、`recorder.retry`、`recorder.metadata`——文件/系列命名规范、有界重试策略、三层系列识别规则（不依赖数据库、网络、录制或 CLI）。
+- **L2 存储与鉴权层**：`recorder.db`、`recorder.credential`、`recorder.auth`——单库 `.natslive-data/app.sqlite`、Firebase `refresh_token → ID token` 单飞续期与账号状态管理。
+- **L3 媒体与编排层**：`recorder.api`、`recorder.hls`、`recorder.remux`、`recorder.orchestrator`、`recorder.diagnostics`——节目/播放列表取址、原生 `urllib3` HLS 抓取引擎、单遍 MP4/TS 封装交付、录制调度/自愈与环境诊断。
+- **L4 应用网关与命令层**：`recorder.commands`、`recorder.cli`（极薄入口）、`desktop.services`（桌面端**唯一**允许导入 `recorder.*` 的桥接网关）。
+- **L5 桌面表现层**：`desktop.{app,window,dialogs,watch_bridge,live_watch,widgets,theme,icons,windows}`——零 `recorder.*` 直接依赖，零内部路径暴露的简洁 UX。
 
-## 2. 根目录与运行期布局
+## 2. 根目录与便携运行布局
 
 | 路径 | 角色 |
 |---|---|
 | `NATSLIVE.pyw` / `NATSLIVE.cmd` | Windows 桌面端启动入口（支持 `--preview` 隔离演示模式） |
-| `recorder/config.toml` | 默认运行配置（路径、API 端点、超时、并发上限、线程数） |
-| `tools.lock.json` | 外部引擎锁定清单（Streamlink 8.6.3、N_m3u8DL-RE 0.6.0、FFmpeg/FFprobe） |
-| `pyproject.toml` / `requirements.txt` | Ruff 静态检查规则与最小运行时依赖（`PySide6-Essentials`、`psutil`） |
-| `docs/RELIABILITY.md` | 录制状态机、账本真理、退出码、恢复与验收基线文档 |
-| `private_inputs/` *(忽略)* | 用户本地续期凭据 `auth_state.json` 及刷新锁（Windows 严格 ACL 收紧） |
-| `state/` *(忽略)* | 桌面端状态：`plan.json`（预约计划）、`alert.json`、`desktop.log` |
-| `media/` *(忽略)* | 权威媒体根目录：`ledger.sqlite`、`runs/<run_id>/`、`verified/<run_id>.ts` |
-| `tools/` *(忽略)* | 用户自行放置的外部录制引擎目录（不纳入版本库） |
+| `pyproject.toml` / `requirements.txt` | Ruff 规则与运行时依赖（`PySide6-Essentials`、`psutil`、`urllib3`） |
+| `docs/RELIABILITY.md` | 完整性分档、Live→VOD 自愈、画质回退守卫与恢复说明 |
+| `.natslive-data/` *(忽略)* | 便携数据目录：`app.sqlite`（单库统一状态）、`auth.json`（Windows ACL 收紧）与刷新锁 |
+| `<输出目录>/<系列名>/` *(忽略)* | 用户可见成品目录，按三层系列识别自动归类输出 `.mp4` / `.ts` |
+| `tests/fixtures/` | 最小离线合成音视频夹具（由 `SHA256SUMS` 校验） |
 
 ## 3. 核心模块索引
 
-### 3.1 `recorder/` —— 录制、取址与账本内核
+### 3.1 `recorder/` —— 统一核心与 CLI
 
-| 模块 | 职责与核心入口 |
-|---|---|
-| `service.py` | 可编程内核应用门面：配置/路径、工厂装配、`numeric_episode`、`record`、`monitor_once`（CLI 与桌面端共用） |
-| `cli.py` | 纯命令行入口（`argparse` 参数解析、终端输出与子命令分发，薄委托 `service.py`） |
-| `credential.py` | Firebase `refresh_token → ID token` 单飞刷新、跨进程文件锁 + CAS 落盘、凭据校验与导入解析 |
-| `source.py` | GraphQL / REST 源取址（`SourceClient`）：在播列表、主/副机位解析、权威边界 `live_bounds()`（REST+GraphQL 合并） |
-| `retry.py` / `policy.py` | 控制面有界退避重试（`RetryPolicy`、`request_json`）；纯配置、参数严格校验与三层超时对齐契约（`SupervisorConfig`、`effective_streamlink_timeouts`） |
-| `supervisor.py` | 有界重试录制循环（`Supervisor`）与状态收口（重导出 `policy.py` 配置契约） |
-| `backend.py` | 外部录制引擎子进程适配：直播托管 `engine_worker.py`、回放先固化计划再调 `N_m3u8DL-RE` |
-| `engine_worker.py` | 独立进程运行的 Streamlink 8.6.3 适配层：分段观测、SHA-256 回执与 `events.jsonl` 实时记账 |
-| `child_job.py` | Windows Job Object 绑定，确保宿主异常退出时自动回收子进程树 |
-| `evidence.py` | 单次捕获证据核验（`live_evidence`、`vod_evidence`、`verdict`）：段序/字节哈希/时长/边界总赤字预算/解码 |
-| `verify.py` | HLS 播放列表解析、FFprobe 时长/DTS 检查、后端日志扫描与幂等归档提交 |
-| `ledger.py` | 权威 SQLite 账本（`Ledger`、`LedgerReader`）：单次运行锁、幂等防重复、对账恢复（`reconcile`）与 JSON 投影 |
-| `storage.py` | 只读磁盘与运行分布巡检（`inspect_storage`）及用户确认的受控空间回收（`reclaim_runs`） |
-| `doctor.py` | 分级环境自检（`run_doctor`：只读基础模式 / `--deep` 深度写盘与硬链接探测 / ACL 审计） |
-| `naming.py` / `util.py` | Windows 安全路径规范化、标题映射；原子写盘、`FileLock`、ISO 时间校验、临时清理、脱敏日志与 ACL 收紧 |
+| 模块 | 层级 | 职责 |
+|---|---|---|
+| `util.py` | L0 | 原子写盘（`write_json_atomic`）、`FileLock`、ACL 检查与收紧、脱敏日志、ISO 时间校验 |
+| `naming.py` | L1 | Windows 安全文件名、目录名规范化与防重名策略 |
+| `retry.py` | L1 | `RetryPolicy` 与 `request_json`（429 `Retry-After`、5xx 退避、401/404 零重试） |
+| `metadata.py` | L1 | 三层系列识别（API 系列字段 → 标题模式 → 兜底分类）与输出子目录映射 |
+| `db.py` | L2 | 单库 `.natslive-data/app.sqlite`：预约、任务、录制记录、设置与状态迁移 |
+| `credential.py` | L2 | `TokenManager` 单飞 + CAS 刷新、错误分类、凭据导入解析与 `setup_auth_state` |
+| `auth.py` | L2 | 账号接入状态、校验与凭据文件读/写封装 |
+| `api.py` | L3 | NATSLIVE GraphQL/REST 客户端、在播/排期查询、机位与权威边界解析 |
+| `hls.py` | L3 | 原生 `urllib3` HLS 下载引擎（直播/VOD、分片重试、并发抓取、进度回调） |
+| `remux.py` | L3 | 调用 FFmpeg 单遍无损封装交付 MP4/TS，结合 FFprobe 核验音视频轨与时长 |
+| `orchestrator.py` | L3 | 录制生命周期编排：并发调度、完整性裁决、Live→VOD 自动自愈与画质回退守卫 |
+| `diagnostics.py` | L3 | 分级环境诊断（FFmpeg/FFprobe、凭据状态/ACL、目录写盘与磁盘空间检查） |
+| `commands.py` | L4 | CLI 命令实现（与桌面端共用同一核心，无重复状态机） |
+| `cli.py` | L4 | 极薄命令行入口（`cli.main is commands.main`） |
 
-### 3.2 `desktop/` —— Windows 桌面端与实时观看
+### 3.2 `desktop/` —— PySide6 桌面端
 
-| 模块 | 职责与核心入口 |
-|---|---|
-| `app.py` | 单实例锁（`Instance`）、`--preview` 离线沙盒入口与生产模式启动 |
-| `core.py` | 单写入者预约状态机（`Planner`、`Task`、`Episode`）：双机位键（`eid` / `eid::secondary`）、全局与单场画质/时长覆盖、R10 恢复对账、故障退避与回滚 |
-| `runtime.py` | 单 UI 线程调度器（`Runtime`、`Meter`）：后台任务派单与配置快照隔离、实时事件流消费（防 403/告警覆盖）、账本只读轮询 |
-| `engine.py` / `services.py` | 任务录制桥接（副机位解析、状态归一化）；桌面 L4 后端网关（唯一对接 `recorder.*` 的账本/自检/存储/凭据适配器） |
-| `source.py` | 节目排期拉取（含 `onAirEpisodes` 多机位预知）、公开页面补全与按 ID/URL 手动查询（`lookup_episode`） |
-| `live_watch.py` / `watch_bridge.py` | 只读本地回环实时观看服务（虚拟 HLS + HTTP-TS + 播放器探测）与 UI 桥接菜单控制器 |
-| `assets/` | 浏览器双镜头观看页 `watch.html`、内置 `hls.light.min.js`（Apache-2.0）与 Fluent SVG 图标集 |
-| `window.py` / `dialogs.py` | 主窗口壳层（节目表与 Inspector）与独立业务弹窗模块（设置/账号接入/存储回收/环境自检/手动添加/异步对账，零 `recorder.*` 依赖） |
-| `theme.py` / `widgets.py` / `icons.py` | Fluent 3 浅/深色 Design Tokens 与 QSS 构建、表格 Delegate / 状态胶囊组件、图标着色缓存 |
-| `windows.py` | Windows 当前用户开机自启注册表管理与录制期间防休眠电源请求（`Power`） |
+| 模块 | 层级 | 职责 |
+|---|---|---|
+| `services.py` | L4 | 桌面端唯一 `recorder.*` 网关：统一封装预约、录制、账号、诊断、设置与事件流 |
+| `app.py` | L5 | 单实例锁、`--preview` 离线沙盒与正式模式启动 |
+| `window.py` / `dialogs.py` | L5 | 主窗口壳层与独立业务弹窗（设置/账号接入/诊断/手动添加，零内部路径暴露） |
+| `live_watch.py` / `watch_bridge.py` | L5 | 只读本地回环（`127.0.0.1`）实时观看服务与 UI 桥接控制器 |
+| `widgets.py` / `theme.py` / `icons.py` | L5 | Fluent 3 浅/深色 Design Tokens、表格组件、状态胶囊与图标着色缓存 |
+| `windows.py` | L5 | Windows 当前用户开机自启注册表与录制期防休眠电源请求 |
 
 ### 3.3 `scripts/` 与 `tests/`
 
-- **`scripts/`**：工具锁校验（`check_tools_lock.py`）、跨尝试分片审计（`cross_attempt_audit.py`）、单/双窗口真机探针（`live_window_probe.py`、`dual_window_runner.py`）、本地一键门禁（`verify.ps1`）。
-- **`tests/`**：全离线 `unittest` 套件（335+ 项，覆盖内核契约、账本真理、安全 ACL、可靠性恢复、双机位、本地实时观看、桌面 P0/P1 对齐与直播/回放重试）；合成音视频夹具位于 `tests/fixtures/`。
+- **`scripts/`**：`verify.ps1` / `verify.spec.json`（本地验证规格）与 `benchmark_tests.py`（耗时与 Qt 残留检查）。
+- **`tests/`**：全离线 `unittest` 套件，包含 `test_architecture_boundaries.py`（AST 分层门禁）、`test_v2_security_and_retry.py`（ACL、单飞刷新、重试、并发锁、故障安全写盘）及各 `test_v2_*.py` 回归测试。
 
 ## 4. 核心数据流与控制流
 
 ```text
-[用户 / 节目表 source.py]
-        │  预约 / 手动添加 / 画质与时长覆盖
+[用户 / 桌面端 window.py & dialogs.py (L5)]
+        │  预约 / 立即录制 / 设置（零内部路径 UX）
         ▼
-[desktop/core.py: Planner (plan.json)] ◄── 恢复对账 (R10) ──┐
-        │  tick() 产出待派单 (mode, task_key)               │
-        ▼                                                   │
-[desktop/runtime.py: Runtime (单 UI 线程 + Meter)]          │
-        │  配置快照隔离 + 后台工作线程                        │
-        ▼                                                   │
-[desktop/engine.py] ──► [recorder/service.py: record()]     │
-                              │                             │
-                              ├─► SourceClient (取址/边界)   │
-                              ├─► Ledger (ledger.sqlite 锁) ┴── 权威状态裁决
-                              ├─► Supervisor + backend.py
-                              │     ├─ live: engine_worker.py (Streamlink) ──► runs/<id>/a00x/{events.jsonl, capture.ts}
-                              │     └─ vod:  N_m3u8DL-RE (固定计划下载)    ──► runs/<id>/a00x/capture.ts
-                              └─► evidence.py + verify.py ──► 硬链接提交 ──► media/verified/<run_id>.ts
+[desktop/services.py (L4 唯一网关)] ◄──────► [recorder/commands.py & cli.py (L4)]
+        │                                              │
+        └──────────────────┬───────────────────────────┘
+                           ▼
+             [recorder/orchestrator.py (L3)]
+              ├─► api.py        (取址、双机位、权威起止边界)
+              ├─► db.py         (.natslive-data/app.sqlite 统一状态)
+              ├─► hls.py        (原生 urllib3 分片下载，实时事件)
+              ├─► remux.py      (FFmpeg 单遍 MP4/TS 交付 + FFprobe 核验)
+              ├─► metadata.py   (三层系列识别 → <输出目录>/<系列名>/)
+              └─► 完整性裁决: COMPLETE / USABLE / FAILED
+                    └─ 直播未达 COMPLETE 且存在回放 → Live→VOD 自动自愈（含画质回退守卫）
 
-[只读旁路] desktop/live_watch.py (127.0.0.1) ──(短时只读拷贝，零句柄常驻)──► 浏览器 watch.html / MPV / VLC
+[只读旁路] desktop/live_watch.py (127.0.0.1) ──(短时只读拷贝，零锁冲突)──► 浏览器 / 外部播放器
 ```
 
-## 5. 关键架构不变量
+## 5. 完整性分档与自愈策略
 
-1. **账本唯一真理**：成片完整性仅由 `ledger.sqlite` 与 `verify.json` 决定，**绝不以子进程退出码判成功**；只对 `VERIFIED` 产物创建 `media/verified/<run_id>.ts` 硬链接。
-2. **单写入者与 UI 线程边界**：`Planner` 是 `plan.json` 的唯一写入者；后台线程只通过队列向 `Runtime` 回传不可变结果与事件，严禁跨线程直接修改状态或操作 Qt 控件。
-3. **双机位隔离与调度公平**：同场主/副机位拆分为独立任务键（`eid`、`eid::secondary`），互不抢占；任一机位取消或完成均同步刷新面板，避免已取消机位被误复活。
-4. **三层直播超时对齐**：强制满足 `streamlink_segment_timeout (6s) ≤ stream-timeout (≤75s) ≤ stall_timeout_s (90s)`，确保单分片重试在流超时前完成，避免误杀长直播。
-5. **直播边界防假通过**：边界容差封顶 `1.25s`（异常 `TARGETDURATION` 降为 `0.25s`），且要求 `start_deficit + end_deficit < boundary_tol`，兼容 API 整秒截断同时拦住任意单分片缺漏。
-6. **VOD 故障精确分流**：区分未上架空归档（`ARCHIVE_NOT_READY`，允许手动补录自动退避重试）、单机位缺副机位（`NO_CAMERA`）与损坏流/复合故障（`FATAL`）。
-7. **实时观看零锁冲突**：`live_watch.py` 仅绑定 `127.0.0.1`，切片读取在内存拷贝后立即释放文件句柄，绝不阻塞 `capture.ts` 归档与清理，且不改写 `recorder/` 状态。
-8. **安全与恢复模式保护**：凭据目录与文件强制 Windows 用户级 ACL 收紧；日志自动脱敏签名 URL 与令牌；损坏计划恢复模式下严格禁止写盘探测、对账写入与注册表修改。
+| 终态 | 判定条件 | 后续行为 |
+|---|---|---|
+| `COMPLETE` | 音视频轨齐全、边界与时长满足要求、无关键缺口 | 交付为 `<输出目录>/<系列名>/` 正式成品，无需补录 |
+| `USABLE` | 可正常播放，但存在轻度缺口、中断或画质降级 | 保留可用成品；直播场景下若检测到可用回放则触发 Live→VOD 自愈 |
+| `FAILED` | 未产出可用成品或封装/探测失败 | 保留脱敏错误摘要；若存在可用回放则自动尝试补录 |
 
-## 6. 维护约定
+画质回退守卫约束：Live→VOD 自愈仅在新回放完整性更高且未发生非预期画质劣化时替换/晋升主成品，绝不静默用低画质覆盖高画质成品。
 
-- **篇幅控制**：保持在 **100–150 行**，仅记录模块职责、边界契约与主链路，不堆砌函数级细节。
-- **同步触发**：增删模块、重构核心状态流、变更运行期目录结构或新增架构级不变量时，必须在同一变更中同步更新本文件。
+## 6. 关键架构不变量
+
+1. **单向分层与零环依赖**：由 `tests/test_architecture_boundaries.py` 以 AST 静态扫描强制守护——`recorder.*` 永不导入 `desktop.*`，L5 表现层零 `recorder.*` 直接导入，全包零循环依赖、零跨模块私有符号导入、零函数内延迟内部导入。
+2. **单库唯一事实源**：预约、任务、录制状态、设置与元数据统一存于 `.natslive-data/app.sqlite`，消除多文件双脑状态失配。
+3. **零外部下载器依赖**：全链路使用原生 `urllib3` HLS 引擎，仅依赖系统 `FFmpeg` / `FFprobe` 完成封装与探测。
+4. **单遍 MP4/TS 交付**：直播与回放均以单遍封装输出至 `<输出目录>/<系列名>/`，避免冗余多倍拷贝占用磁盘。
+5. **三档完整性与自愈守卫**：输出状态统一归为 `COMPLETE`（完整）、`USABLE`（可用但有缺口或降级）与 `FAILED`（失败）。直播结果若不完整且检测到可用 VOD，自动触发 Live→VOD 自愈，并执行画质回退守卫，绝不静默用低画质覆盖高画质成品。
+6. **零内部路径 UX**：桌面端向用户展示系列目录、成片状态与可读操作提示，屏蔽内部数据库表、临时文件名与凭据路径细节。
+7. **凭据与写盘安全**：`.natslive-data/` 及 `auth.json` 在 Windows 上强制收紧用户级 DACL，并在读取时支持自愈；共享父目录不锁死但文件本体必锁；日志自动脱敏签名 URL 与令牌；原子写盘故障时保留旧文件且清理临时文件。
+
+## 7. 维护约定
+
+- **篇幅控制**：保持在 **100–150 行**，仅记录模块职责、分层契约与主链路，不堆砌函数级细节。
+- **同步触发**：增删模块、调整依赖方向、变更数据目录或新增架构级不变量时，须在同一变更中同步更新本文件。
+- **边界回归**：涉及 `recorder.*` / `desktop.*` 导入关系调整后，必须运行 `tests/test_architecture_boundaries.py` 与 `tests/test_v2_security_and_retry.py`。

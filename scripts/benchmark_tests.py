@@ -76,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pattern", default="test_*.py")
     parser.add_argument("--top", type=int, default=15)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--fast", action="store_true", help="Set NATSLIVE_FAST_TESTS=1 for this run")
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Deprecated compatibility no-op (the V2 offline suite always runs in full)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -88,7 +92,6 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("PYTHONUTF8", "1")
     os.environ.setdefault("NO_PROXY", "*")
-    os.environ["NATSLIVE_FAST_TESTS"] = "1" if args.fast else "0"
 
     start_dir = Path(args.start_dir).resolve()
     root_dir = str(start_dir.parent)
@@ -104,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             rounds.append(_run_once(start_dir, args.pattern, 2 if args.verbose else 0))
 
     summary = {
-        "mode": "fast" if args.fast else "full",
+        "mode": "full",
         "start_dir": str(start_dir),
         "pattern": args.pattern,
         "repeat": len(rounds),

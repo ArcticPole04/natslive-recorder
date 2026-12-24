@@ -34,7 +34,7 @@ _SECRET_PATTERNS = [
     re.compile(r"refresh[_A-Za-z]*token[\"'=:\s]+[A-Za-z0-9_\-]{20,}", re.IGNORECASE),
 ]
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
-# Relative media paths seen in urllib3/Streamlink errors (e.g. "with url: /natslive/<uuid>/primary.m3u8?token=...").
+# Relative media paths seen in urllib3/HTTP errors (e.g. "with url: /natslive/<uuid>/primary.m3u8?token=...").
 # Negative lookbehind avoids eating inside absolute URLs, Windows paths, or ordinary words.
 _REL_MEDIA_PATH_RE = re.compile(r"(?<![\w:])/[^\s\"'<>]*\.(?:m3u8|ts|m4s|mp4)(?:\?[^\s\"'<>]*)?", re.IGNORECASE)
 _REL_NATSLIVE_PATH_RE = re.compile(r"(?<![\w:])/natslive/[^\s\"'<>]+", re.IGNORECASE)

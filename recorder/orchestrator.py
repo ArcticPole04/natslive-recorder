@@ -228,6 +228,7 @@ class JobOrchestrator:
         self.log = build_logger("recorder.orchestrator")
 
         self._lock = threading.Lock()
+        self._shutting_down = threading.Event()
         self._active: dict[str, _ActiveEntry] = {}
         self._starting: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}
@@ -262,12 +263,16 @@ class JobOrchestrator:
     # ── Schedule sync ─────────────────────────────────────────────────────
 
     def sync_schedule(self, *, enrich_public: bool = False, max_enrich: int = 6) -> dict[str, Any]:
+        if self._shutting_down.is_set():
+            return {"episodes": 0, "aborted": True}
         episodes, meta = self.source.fetch_schedule()
         processed: list[EpisodeMeta] = []
         enriched_count = 0
         limit = max(0, int(max_enrich))
 
         for ep in episodes:
+            if self._shutting_down.is_set():
+                return {"episodes": 0, "aborted": True}
             current = ep
             if enrich_public and enriched_count < limit:
                 existing = self.db.get_episode(ep.eid)
@@ -288,6 +293,8 @@ class JobOrchestrator:
                         )
             processed.append(current)
 
+        if self._shutting_down.is_set():
+            return {"episodes": 0, "aborted": True}
         self.db.upsert_episodes(processed)
         for ep in processed:
             if ep.program_id:
@@ -1654,12 +1661,18 @@ class JobOrchestrator:
 
     # ── Graceful shutdown ─────────────────────────────────────────────────
 
-    def shutdown(self, wait: bool = True, timeout_s: float = 10.0) -> None:
+    def request_stop(self) -> None:
+        """Signal shutdown and cancel active recordings without blocking."""
+        self._shutting_down.set()
         with self._lock:
             for ev in list(self._cancel_events.values()):
                 ev.set()
             for entry in self._active.values():
                 entry.cancel_event.set()
+
+    def shutdown(self, wait: bool = True, timeout_s: float = 10.0) -> None:
+        self.request_stop()
+        with self._lock:
             threads = list(self._threads.values())
 
         if wait and threads:

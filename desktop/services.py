@@ -1,60 +1,957 @@
-"""Desktop Layer-4 backend gateway: single adapter from UI layers to recorder.*."""
+"""Desktop Layer-4 backend gateway: sole adapter from UI layers to recorder.*."""
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Callable, Iterable
+import json
+import os
 from pathlib import Path
+import stat
+import threading
+import time
+from typing import Any
 
-from recorder import service as recorder_service
-from recorder.credential import (
-    OFFICIAL_LOGIN_URL,
+from recorder.api import SourceClient
+from recorder.auth import (
+    AuthManager,
     CredentialError,
+    CredentialErrorKind,
+    default_data_dir,
     describe_credential_error,
-    inspect_auth_file,
-    parse_auth_file,
     parse_auth_input,
-    setup_auth_state,
 )
-from recorder.doctor import run_doctor
-from recorder.ledger import Ledger, read_ledger
-from recorder.storage import inspect_storage, reclaim_runs
-from recorder.util import StorageError
+from recorder.credential import OFFICIAL_LOGIN_URL
+from recorder.db import (
+    AppDB,
+    DEFAULT_SETTINGS,
+    VALID_CONTAINERS,
+    VALID_GRADES,
+    VALID_JOB_STATES,
+)
+from recorder.diagnostics import format_diagnostic_bundle, run_diagnostics as run_v2_diagnostics
+from recorder.naming import ensure_within
+from recorder.orchestrator import JobOrchestrator
+from recorder.util import (
+    StorageError,
+    build_logger,
+    move_to_recycle_bin,
+    redact_error,
+    write_json_atomic,
+)
+
+QUALITY_CHOICES: tuple[str, ...] = ("best", "1080p", "720p", "480p", "360p")
+RUNTIME_PRESETS_S: tuple[int, ...] = (86400, 43200, 28800, 21600, 14400, 7200, 3600, 1800)
+
+_CAMERA_LABELS: dict[str, str] = {
+    "main": "主机位",
+    "secondary": "副机位",
+    "sub": "副机位",
+    "second": "副机位",
+}
+_GRADE_LABELS: dict[str, str] = {
+    "COMPLETE": "完整",
+    "USABLE": "可用·含瑕疵",
+    "FAILED": "失败",
+}
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_is_junction = getattr(os.path, "isjunction", lambda _p: False)
+_OUTPUT_ROOTS_FILENAME = "output_roots.json"
+_MAX_KNOWN_OUTPUT_ROOTS = 32
+
+
+def _normalize_output_dir(raw: object) -> str:
+    """Validate and resolve an output_dir setting value."""
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("成片保存目录包含非法控制字符")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        raise ValueError("成片保存目录必须为绝对路径")
+    return str(path.resolve())
 
 __all__ = [
     "CredentialError",
-    "Ledger",
+    "CredentialErrorKind",
+    "DEFAULT_SETTINGS",
+    "DesktopBackend",
     "OFFICIAL_LOGIN_URL",
+    "QUALITY_CHOICES",
+    "RUNTIME_PRESETS_S",
     "StorageError",
-    "auth_path",
+    "VALID_CONTAINERS",
+    "VALID_GRADES",
+    "VALID_JOB_STATES",
+    "camera_display_label",
+    "default_data_dir",
     "describe_credential_error",
     "format_bytes",
-    "inspect_auth_file",
-    "inspect_storage",
-    "load_config",
-    "media_root",
-    "parse_auth_file",
+    "grade_display_label",
+    "move_to_recycle_bin",
     "parse_auth_input",
-    "read_ledger",
-    "reclaim_runs",
-    "reconcile_ledger",
-    "run_doctor",
-    "setup_auth_state",
 ]
 
 
-def load_config() -> dict:
-    return recorder_service.load_config()
-
-
-def media_root(cfg: dict) -> Path:
-    return recorder_service.media_root(cfg)
-
-
-def auth_path(cfg: dict) -> Path:
-    return recorder_service.auth_path(cfg)
-
-
 def format_bytes(num_bytes: int | None) -> str:
-    return recorder_service.format_bytes(num_bytes)
+    """Format byte counts into concise human-readable B/KB/MB/GB strings."""
+    if num_bytes is None:
+        return "0 B"
+    val = max(0, int(num_bytes))
+    if val < 1024:
+        return f"{val} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        val_f = val / 1024.0
+        if val_f < 1024.0 or unit == "TB":
+            return f"{val_f:.1f} {unit}"
+        val = val_f  # type: ignore[assignment]
+    return f"{num_bytes} B"
 
 
-def reconcile_ledger(root: Path, *, full: bool = True) -> dict:
-    return Ledger(root).reconcile(full=full)
+def camera_display_label(camera: str) -> str:
+    """Return a concise Chinese display label for a camera role."""
+    key = str(camera or "").strip().casefold()
+    return _CAMERA_LABELS.get(key, str(camera or ""))
+
+
+def grade_display_label(grade: str) -> str:
+    """Return a human-readable Chinese display label for a recording grade."""
+    key = str(grade or "").strip().upper()
+    return _GRADE_LABELS.get(key, str(grade or ""))
+
+
+def _format_quality_label(height: object, fps: object) -> str:
+    parts: list[str] = []
+    if isinstance(height, (int, float)) and not isinstance(height, bool) and height > 0:
+        parts.append(f"{int(round(height))}p")
+    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+        fps_int = int(round(fps))
+        fps_text = f"{fps_int}fps" if abs(fps - fps_int) < 0.05 else f"{fps:.1f}fps"
+        parts.append(fps_text)
+    return " · ".join(parts) if parts else "未知画质"
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink() or _is_junction(path):
+            return True
+        lst = os.lstat(path)
+        if getattr(lst, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+class DesktopBackend:
+    """Single V2 backend controller backing the thin PySide6 desktop UI.
+
+    Production mode owns AppDB + AuthManager + SourceClient + JobOrchestrator
+    and runs silent V1 migration & crash recovery on startup.
+    Offline preview mode owns ONLY an isolated temp AppDB seeded with
+    illustrative episodes and NEVER touches real credentials, network, or disk.
+    """
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        offline: bool = False,
+        repo_root: str | Path | None = None,
+        source: SourceClient | None = None,
+        orchestrator: JobOrchestrator | None = None,
+        auth: AuthManager | None = None,
+        recycle_fn: Callable[[Path], None] = move_to_recycle_bin,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.data_dir = Path(data_dir).resolve()
+        self.offline = bool(offline)
+        self.repo_root = (
+            Path(repo_root).resolve()
+            if repo_root is not None
+            else Path(__file__).resolve().parents[1]
+        )
+        self._recycle_fn = recycle_fn
+        self._clock = clock
+        self.log = build_logger("desktop.services")
+
+        self._state_lock = threading.Lock()
+        self._closing = False
+        self._events: deque[dict[str, Any]] = deque(maxlen=512)
+        self._syncing = False
+        self._sync_error = ""
+        self._last_sync_at: float | None = None
+        self._sync_thread: threading.Thread | None = None
+
+        self.db = AppDB(self.data_dir)
+        self._output_roots_path = self.data_dir / _OUTPUT_ROOTS_FILENAME
+        self._known_output_roots: list[str] = self._load_output_roots()
+        self.auth: AuthManager | None = None
+        self.source: SourceClient | None = None
+        self.orchestrator: JobOrchestrator | None = None
+
+        if not self.offline:
+            self.auth = auth if auth is not None else AuthManager(self.data_dir)
+            self.source = source if source is not None else SourceClient(tokens=self.auth)
+            self.orchestrator = (
+                orchestrator
+                if orchestrator is not None
+                else JobOrchestrator(
+                    self.db,
+                    self.source,
+                    repo_root=self.repo_root,
+                    recycle_fn=recycle_fn,
+                    clock=clock,
+                    on_update=self._on_orchestrator_event,
+                )
+            )
+            try:
+                self.db.migrate_from_v1(self.repo_root)
+            except Exception as exc:
+                self.log.warning("V1 migration skipped due to error: %s", redact_error(exc))
+            try:
+                self.orchestrator.startup_recovery()
+            except Exception as exc:
+                self.log.warning("startup recovery skipped due to error: %s", redact_error(exc))
+        self._remember_output_root(self.output_dir())
+
+    def _on_orchestrator_event(self, payload: dict[str, Any]) -> None:
+        if isinstance(payload, dict):
+            self._push_event(dict(payload))
+
+    def _push_event(self, payload: dict[str, Any]) -> None:
+        with self._state_lock:
+            if self._closing:
+                return
+            self._events.append(payload)
+
+    def _require_online(self) -> None:
+        if self.offline:
+            raise RuntimeError("OFFLINE_MODE")
+
+    def _require_open(self) -> None:
+        with self._state_lock:
+            if self._closing:
+                raise RuntimeError("BACKEND_CLOSED")
+
+    def _load_output_roots(self) -> list[str]:
+        if not self._output_roots_path.is_file():
+            return []
+        try:
+            raw = json.loads(self._output_roots_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return []
+        items = raw.get("roots") if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+        if not isinstance(items, list):
+            return []
+        roots: list[str] = []
+        seen: set[str] = set()
+        for entry in items:
+            try:
+                norm = _normalize_output_dir(entry)
+            except (ValueError, OSError):
+                continue
+            if not norm:
+                continue
+            key = os.path.normcase(norm)
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(norm)
+            if len(roots) >= _MAX_KNOWN_OUTPUT_ROOTS:
+                break
+        return roots
+
+    def _remember_output_root(self, *roots: Path | str) -> None:
+        to_persist: list[str] | None = None
+        with self._state_lock:
+            merged: list[str] = []
+            seen: set[str] = set()
+            for candidate in (*roots, *self._known_output_roots):
+                try:
+                    norm = _normalize_output_dir(candidate)
+                except (ValueError, OSError):
+                    continue
+                if not norm:
+                    continue
+                key = os.path.normcase(norm)
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(norm)
+                if len(merged) >= _MAX_KNOWN_OUTPUT_ROOTS:
+                    break
+            if merged != self._known_output_roots or not self._output_roots_path.exists():
+                self._known_output_roots = merged
+                to_persist = list(merged)
+        if to_persist is not None:
+            try:
+                write_json_atomic(self._output_roots_path, {"roots": to_persist})
+            except (OSError, StorageError) as exc:
+                self.log.warning("failed to persist output_roots.json: %s", redact_error(exc))
+
+    def known_output_roots(self) -> list[Path]:
+        """Return current and historical known output root directories (deduplicated)."""
+        current = self.output_dir().resolve()
+        with self._state_lock:
+            historical = list(self._known_output_roots)
+        result: list[Path] = []
+        seen: set[str] = set()
+        for entry in (str(current), *historical):
+            key = os.path.normcase(entry)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(Path(entry))
+        return result
+
+    # ── Preview seeding ───────────────────────────────────────────────────
+
+    def seed_preview(self, now: int | None = None) -> None:
+        """Seed isolated offline AppDB with illustrative episodes for --preview."""
+        if not self.offline:
+            raise RuntimeError("seed_preview is only allowed in offline preview mode")
+        base_ts = int(self._clock() if now is None else now)
+        samples = [
+            {
+                "eid": "900001",
+                "gid": "gid-900001",
+                "title": "【生放送】深夜の特別キッチン（プレビュー）",
+                "program_id": "prog-kitchen",
+                "series": "深夜の特別キッチン",
+                "cast": "佐藤あおい・高橋はるか",
+                "description": "雙機位ライブ配信のプレビュー用サンプル番組です。",
+                "start_ts": base_ts - 900,
+                "end_ts": base_ts + 2700,
+                "is_live": True,
+                "cameras": ["main", "secondary"],
+                "has_archive": False,
+            },
+            {
+                "eid": "900002",
+                "gid": "gid-900002",
+                "title": "週末ベーカリー Vol.12",
+                "program_id": "prog-bakery",
+                "series": "週末ベーカリー",
+                "cast": "鈴木さくら",
+                "description": "予約済み番組のサンプルです。",
+                "start_ts": base_ts + 3600,
+                "end_ts": base_ts + 7200,
+                "is_live": False,
+                "cameras": ["main"],
+                "has_archive": False,
+            },
+            {
+                "eid": "900003",
+                "gid": "gid-900003",
+                "title": "スパイス研究部 #08（2カメラ）",
+                "program_id": "prog-spice",
+                "series": "スパイス研究部",
+                "cast": "田中れん・中村みお",
+                "description": "複数アングル対応の予定番組です。",
+                "start_ts": base_ts + 10800,
+                "end_ts": base_ts + 14400,
+                "is_live": False,
+                "cameras": ["main", "secondary"],
+                "has_archive": False,
+            },
+            {
+                "eid": "900004",
+                "gid": "gid-900004",
+                "title": "おうちカフェ時間 第5回",
+                "program_id": "prog-cafe",
+                "series": "おうちカフェ時間",
+                "cast": "伊藤ゆい",
+                "description": "アーカイブ視聴イメージ用サンプル。",
+                "start_ts": base_ts - 86400,
+                "end_ts": base_ts - 82800,
+                "is_live": False,
+                "cameras": ["main"],
+                "has_archive": True,
+            },
+            {
+                "eid": "900005",
+                "gid": "gid-900005",
+                "title": "季節の和菓子づくり",
+                "program_id": "prog-wagashi",
+                "series": "和菓子サロン",
+                "cast": "渡辺りん",
+                "description": "今後の配信スケジュールサンプルです。",
+                "start_ts": base_ts + 86400,
+                "end_ts": base_ts + 90000,
+                "is_live": False,
+                "cameras": ["main"],
+                "has_archive": False,
+            },
+            {
+                "eid": "900006",
+                "gid": "gid-900006",
+                "title": "ゲスト対談スペシャル",
+                "program_id": "prog-talk",
+                "series": "深夜の特別キッチン",
+                "cast": "佐藤あおい・山田そら",
+                "description": "同シリーズ別エピソードのプレビュー。",
+                "start_ts": base_ts + 172800,
+                "end_ts": base_ts + 176400,
+                "is_live": False,
+                "cameras": ["main", "secondary"],
+                "has_archive": False,
+            },
+        ]
+        self.db.upsert_episodes(samples)
+        for ep in samples:
+            self.db.upsert_program(ep["program_id"], ep["series"], ep["cast"])
+        self.db.upsert_job("900002", camera="main", mode="live", state="BOOKED", important=True)
+        self.db.upsert_job("900003", camera="main", mode="live", state="BOOKED")
+        self.db.upsert_job("900003", camera="secondary", mode="live", state="BOOKED")
+        self.db.set_settings({"follows": ["佐藤あおい", "鈴木さくら"]})
+        self.db.add_notice(
+            "info",
+            "离线预览模式已就绪",
+            "当前展示为隔离的演示数据，不会访问真实账号、网络或输出目录。",
+        )
+
+    # ── Background schedule sync & scheduler driving ──────────────────────
+
+    def refresh_schedule_async(self, *, enrich_public: bool = True) -> bool:
+        """Kick off a single-flight background schedule sync. Returns False if skipped."""
+        if self.offline or self.orchestrator is None:
+            return False
+        with self._state_lock:
+            if self._closing or self._syncing:
+                return False
+            self._syncing = True
+            self._sync_error = ""
+
+        orch = self.orchestrator
+
+        def _worker() -> None:
+            with self._state_lock:
+                if self._closing:
+                    self._syncing = False
+                    self._sync_thread = None
+                    return
+            error_text = ""
+            try:
+                orch.sync_schedule(enrich_public=enrich_public)
+            except Exception as exc:
+                error_text = redact_error(exc)
+                with self._state_lock:
+                    closing = self._closing
+                if not closing:
+                    self.log.warning("background schedule sync failed: %s", error_text)
+            finally:
+                finished_at = float(self._clock())
+                with self._state_lock:
+                    self._syncing = False
+                    self._sync_thread = None
+                    if not self._closing:
+                        self._sync_error = error_text
+                        if not error_text:
+                            self._last_sync_at = finished_at
+                        self._events.append(
+                            {
+                                "event": "sync_error" if error_text else "sync_done",
+                                "error": error_text,
+                                "at": finished_at,
+                            }
+                        )
+
+        thread = threading.Thread(
+            target=_worker,
+            name="natslive-schedule-sync",
+            daemon=True,
+        )
+        with self._state_lock:
+            if self._closing:
+                self._syncing = False
+                return False
+            self._sync_thread = thread
+        thread.start()
+        return True
+
+    def tick(self) -> list[str]:
+        if self.offline or self.orchestrator is None:
+            return []
+        with self._state_lock:
+            if self._closing:
+                return []
+        return self.orchestrator.tick()
+
+    def drain_events(self) -> list[dict[str, Any]]:
+        with self._state_lock:
+            items = list(self._events)
+            self._events.clear()
+            return items
+
+    def has_pending_work(self) -> bool:
+        return bool(self.db.list_jobs(states=("BOOKED", "RUNNING", "HEALING_WAIT")))
+
+    def active_streams(self) -> list[object]:
+        if self.offline or self.orchestrator is None:
+            return []
+        return list(self.orchestrator.active_watch_streams())
+
+    def shutdown(self) -> None:
+        with self._state_lock:
+            self._closing = True
+            sync_thread = self._sync_thread
+        if self.orchestrator is not None and hasattr(self.orchestrator, "request_stop"):
+            try:
+                self.orchestrator.request_stop()
+            except Exception as exc:
+                self.log.warning("orchestrator.request_stop failed: %s", redact_error(exc))
+        if self.source is not None:
+            try:
+                self.source.close()
+            except Exception as exc:
+                self.log.warning("source.close failed: %s", redact_error(exc))
+        if sync_thread is not None and sync_thread.is_alive():
+            sync_thread.join(timeout=5.0)
+        if sync_thread is not None and not sync_thread.is_alive():
+            with self._state_lock:
+                if self._sync_thread is sync_thread:
+                    self._sync_thread = None
+        if self.orchestrator is not None:
+            try:
+                self.orchestrator.shutdown()
+            except Exception as exc:
+                self.log.warning("orchestrator.shutdown failed: %s", redact_error(exc))
+
+    # ── Paths, snapshot & human-readable library ──────────────────────────
+
+    def output_dir(self) -> Path:
+        if self.offline or self.orchestrator is None:
+            return (self.data_dir / "preview_recordings").resolve()
+        return self.orchestrator.output_dir()
+
+    def snapshot(self) -> dict[str, Any]:
+        settings = self.db.get_all_settings()
+        episodes = self.db.list_episodes()
+        jobs = self.db.list_jobs()
+        artifacts = self.db.list_artifacts(active_only=True)
+        notices = self.db.list_notices(limit=100)
+        unread_notices = sum(1 for n in notices if not n.get("read"))
+        auth_info = self.auth_status()
+        with self._state_lock:
+            syncing = self._syncing
+            sync_error = self._sync_error
+            last_sync_at = self._last_sync_at
+        return {
+            "offline": self.offline,
+            "settings": settings,
+            "episodes": episodes,
+            "jobs": jobs,
+            "artifacts": artifacts,
+            "notices": notices,
+            "unread_notices": unread_notices,
+            "active_streams": self.active_streams(),
+            "output_dir": str(self.output_dir()),
+            "auth_exists": bool(auth_info.get("exists")),
+            "auth_acl_warn": bool(auth_info.get("file_broad") or auth_info.get("dir_broad")),
+            "syncing": syncing,
+            "sync_error": sync_error,
+            "last_sync_at": last_sync_at,
+        }
+
+    def _load_programs_map(self) -> dict[str, dict[str, Any]]:
+        with self.db.connection() as conn:
+            rows = conn.execute("SELECT * FROM programs").fetchall()
+        return {str(row["program_id"]): dict(row) for row in rows}
+
+    def list_library_items(self) -> list[dict[str, Any]]:
+        """Assemble a fully human-readable list of active recorded artifacts."""
+        artifacts = self.db.list_artifacts(active_only=True)
+        episodes_map = {str(ep["eid"]): ep for ep in self.db.list_episodes()}
+        jobs_map = {str(job["job_id"]): job for job in self.db.list_jobs()}
+        programs_map = self._load_programs_map()
+
+        items: list[dict[str, Any]] = []
+        for art in artifacts:
+            eid = str(art.get("eid") or "")
+            job_id = str(art.get("job_id") or "")
+            ep = episodes_map.get(eid) or {}
+            job = jobs_map.get(job_id) or {}
+            program_id = str(ep.get("program_id") or "")
+            prog = programs_map.get(program_id) or {}
+            series = str(
+                prog.get("custom_folder_name")
+                or prog.get("canonical_name")
+                or ep.get("series")
+                or "单期节目"
+            )
+            title = str(ep.get("title") or f"节目 {eid}")
+            camera = str(art.get("camera") or "main")
+            grade = str(art.get("grade") or "FAILED")
+            bytes_size = int(art.get("bytes") or 0)
+            file_path_str = str(art.get("file_path") or "")
+            exists = False
+            if file_path_str:
+                try:
+                    exists = Path(file_path_str).is_file()
+                except OSError:
+                    exists = False
+            items.append(
+                {
+                    "artifact_id": str(art.get("artifact_id") or ""),
+                    "job_id": job_id,
+                    "eid": eid,
+                    "series": series,
+                    "title": title,
+                    "camera": camera,
+                    "camera_label": camera_display_label(camera),
+                    "mode": str(art.get("mode") or "live"),
+                    "grade": grade,
+                    "grade_label": grade_display_label(grade),
+                    "quality_label": _format_quality_label(art.get("height"), art.get("fps")),
+                    "duration_s": art.get("duration_s"),
+                    "bytes": bytes_size,
+                    "size_label": format_bytes(bytes_size),
+                    "file_path": file_path_str,
+                    "exists": exists,
+                    "container": str(art.get("container") or "mp4"),
+                    "note": str(art.get("note") or ""),
+                    "created_at": str(art.get("created_at") or ""),
+                    "is_active_job": job.get("state") == "RUNNING",
+                }
+            )
+        items.sort(key=lambda item: (item["created_at"], item["artifact_id"]), reverse=True)
+        return items
+
+    def recycle_artifact(self, artifact_id: str) -> dict[str, Any]:
+        """Safely move an active artifact file to the Recycle Bin and hide it from the active library."""
+        self._require_open()
+        self._require_online()
+        art_id = str(artifact_id or "").strip()
+        if not art_id:
+            raise ValueError("artifact_id must be non-empty")
+
+        matches = [a for a in self.db.list_artifacts(active_only=True) if a.get("artifact_id") == art_id]
+        if not matches:
+            raise LookupError(f"artifact not found: {art_id}")
+        art = matches[0]
+        job = self.db.get_job(str(art.get("job_id") or ""))
+        if job is not None and job.get("state") == "RUNNING":
+            raise RuntimeError("JOB_RUNNING")
+
+        raw_path = str(art.get("file_path") or "").strip()
+        if not raw_path:
+            raise ValueError("artifact has no file_path")
+        target = Path(raw_path)
+        in_allowed_root = False
+        for out_root in self.known_output_roots():
+            try:
+                ensure_within(out_root, target)
+                in_allowed_root = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed_root:
+            raise ValueError(f"path escapes media root: {target}")
+        if _is_link_or_reparse(target):
+            raise ValueError(f"refusing to recycle symlink or junction: {target}")
+
+        recycled_file = False
+        if target.exists():
+            if not target.is_file():
+                raise ValueError(f"artifact path is not a regular file: {target}")
+            self._recycle_fn(target)
+            recycled_file = True
+
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE artifacts SET superseded_by='RECYCLED', note='已移入回收站' WHERE artifact_id=?",
+                (art_id,),
+            )
+
+        self._push_event({"event": "artifact_recycled", "artifact_id": art_id, "recycled_file": recycled_file})
+        return {
+            "artifact_id": art_id,
+            "file_path": str(target),
+            "recycled_file": recycled_file,
+            "status": "RECYCLED",
+        }
+
+    # ── Business operations pass-through ──────────────────────────────────
+
+    def get_episode(self, eid: str) -> dict[str, Any] | None:
+        return self.db.get_episode(eid)
+
+    def jobs_for_episode(self, eid: str) -> list[dict[str, Any]]:
+        eid_clean = str(eid or "").strip()
+        if not eid_clean:
+            return []
+        return [job for job in self.db.list_jobs() if str(job.get("eid") or "") == eid_clean]
+
+    def get_setting(self, key: str) -> Any:
+        return self.db.get_setting(key)
+
+    def get_all_settings(self) -> dict[str, Any]:
+        return self.db.get_all_settings()
+
+    def get_follows(self) -> list[str]:
+        return list(self.db.get_setting("follows") or [])  # type: ignore[arg-type]
+
+    def set_follows(self, follows: list[str]) -> dict[str, Any]:
+        return self.update_settings({"follows": list(follows)})
+
+    def book_episode(
+        self,
+        eid: str,
+        *,
+        cameras: Iterable[str] = ("main",),
+        mode: str = "live",
+        important: bool = False,
+        auto_replay: bool = True,
+        quality_override: str | None = None,
+        max_runtime_override: int | None = None,
+    ) -> list[dict[str, Any]]:
+        self._require_open()
+        if self.offline or self.orchestrator is None:
+            eid_clean = str(eid or "").strip()
+            if not eid_clean:
+                raise ValueError("eid must be non-empty")
+            jobs: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for raw_cam in cameras:
+                cam = str(raw_cam or "").strip().casefold()
+                if not cam or cam in seen:
+                    continue
+                seen.add(cam)
+                job = self.db.upsert_job(
+                    eid_clean,
+                    camera=cam,
+                    mode=mode,
+                    state="BOOKED",
+                    important=important,
+                    auto_replay=auto_replay,
+                    quality_override=quality_override,
+                    max_runtime_override=max_runtime_override,
+                )
+                jobs.append(job)
+            self._push_event({"event": "booked", "eid": eid_clean, "job_ids": [j["job_id"] for j in jobs]})
+            return jobs
+        return self.orchestrator.book_episode(
+            eid,
+            cameras=cameras,
+            mode=mode,
+            important=important,
+            auto_replay=auto_replay,
+            quality_override=quality_override,
+            max_runtime_override=max_runtime_override,
+        )
+
+    def update_episode_booking(
+        self,
+        eid: str,
+        *,
+        cameras: Iterable[str],
+        mode: str = "live",
+        important: bool = False,
+        auto_replay: bool = True,
+        quality_override: str | None = None,
+        max_runtime_override: int | None = None,
+    ) -> dict[str, Any]:
+        self._require_open()
+        eid_clean = str(eid or "").strip()
+        if not eid_clean:
+            raise ValueError("eid must be non-empty")
+        mode_clean = str(mode or "").strip().casefold()
+        if mode_clean not in ("live", "vod"):
+            raise ValueError(f"unsupported mode: {mode}")
+
+        selected_cams: list[str] = []
+        seen: set[str] = set()
+        for raw_cam in cameras:
+            cam = str(raw_cam or "").strip().casefold()
+            if not cam or cam in seen:
+                continue
+            seen.add(cam)
+            selected_cams.append(cam)
+        if not selected_cams:
+            raise ValueError("cameras must be non-empty")
+
+        active_states = {"BOOKED", "RUNNING", "HEALING_WAIT"}
+        active_jobs = [
+            job for job in self.jobs_for_episode(eid_clean) if str(job.get("state") or "") in active_states
+        ]
+        locked_jobs = [job for job in active_jobs if str(job.get("state") or "") in ("RUNNING", "HEALING_WAIT")]
+        booked_jobs = [job for job in active_jobs if str(job.get("state") or "") == "BOOKED"]
+        locked_cams = {str(job.get("camera") or "").strip().casefold() for job in locked_jobs}
+
+        if locked_jobs and not booked_jobs and set(selected_cams).issubset(locked_cams):
+            return {"updated": False, "reason": "LOCKED", "jobs": locked_jobs, "cancelled": []}
+
+        selected_set = set(selected_cams)
+        cancelled: list[str] = []
+        for job in booked_jobs:
+            cam = str(job.get("camera") or "").strip().casefold()
+            if cam not in selected_set:
+                job_id = str(job.get("job_id") or "")
+                if job_id and self.cancel_job(job_id):
+                    cancelled.append(job_id)
+
+        cams_to_book = [cam for cam in selected_cams if cam not in locked_cams]
+        updated_jobs: list[dict[str, Any]] = list(locked_jobs)
+        if cams_to_book:
+            updated_jobs.extend(
+                self.book_episode(
+                    eid_clean,
+                    cameras=cams_to_book,
+                    mode=mode_clean,
+                    important=important,
+                    auto_replay=auto_replay,
+                    quality_override=quality_override,
+                    max_runtime_override=max_runtime_override,
+                )
+            )
+        return {"updated": True, "jobs": updated_jobs, "cancelled": cancelled}
+
+    def cancel_job(self, job_id: str) -> bool:
+        self._require_open()
+        if self.offline or self.orchestrator is None:
+            ok = self.db.transition_job(job_id, ("BOOKED", "HEALING_WAIT", "INTERRUPTED"), "CANCELLED")
+            if ok:
+                self._push_event({"event": "cancelled", "job_id": job_id})
+            return ok
+        return self.orchestrator.cancel_job(job_id)
+
+    def add_episode_by_ref(
+        self,
+        raw_ref: str,
+        *,
+        cameras: Iterable[str] = ("main",),
+        mode: str = "auto",
+        important: bool = False,
+        auto_replay: bool = True,
+        quality_override: str | None = None,
+        max_runtime_override: int | None = None,
+    ) -> dict[str, Any]:
+        self._require_open()
+        self._require_online()
+        assert self.orchestrator is not None
+        return self.orchestrator.add_episode_by_ref(
+            raw_ref,
+            cameras=cameras,
+            mode=mode,
+            important=important,
+            auto_replay=auto_replay,
+            quality_override=quality_override,
+            max_runtime_override=max_runtime_override,
+        )
+
+    def update_settings(self, updates: dict[str, object]) -> dict[str, object]:
+        self._require_open()
+        normalized = dict(updates)
+        output_dir_changed = "output_dir" in normalized
+        prev_root = self.output_dir() if output_dir_changed else None
+        if output_dir_changed:
+            normalized["output_dir"] = _normalize_output_dir(normalized["output_dir"])
+        result = self.db.set_settings(normalized)
+        if output_dir_changed:
+            new_root = self.output_dir()
+            roots_to_remember = [new_root]
+            if prev_root is not None:
+                roots_to_remember.append(prev_root)
+            self._remember_output_root(*roots_to_remember)
+        self._push_event({"event": "settings_updated", "keys": sorted(normalized.keys())})
+        return result
+
+    def follow(self, name: str) -> list[str]:
+        self._require_open()
+        cleaned = str(name or "").strip()
+        if not cleaned:
+            return list(self.db.get_setting("follows") or [])  # type: ignore[arg-type]
+        current = list(self.db.get_setting("follows") or [])  # type: ignore[arg-type]
+        if cleaned not in current:
+            current.append(cleaned)
+            self.update_settings({"follows": current})
+        return current
+
+    def unfollow(self, name: str) -> list[str]:
+        self._require_open()
+        cleaned = str(name or "").strip()
+        current = list(self.db.get_setting("follows") or [])  # type: ignore[arg-type]
+        updated = [item for item in current if item != cleaned]
+        if len(updated) != len(current):
+            self.update_settings({"follows": updated})
+        return updated
+
+    def mark_all_notices_read(self) -> int:
+        self._require_open()
+        count = self.db.mark_all_notices_read()
+        if count > 0:
+            self._push_event({"event": "notices_read", "count": count})
+        return count
+
+    def set_custom_program_folder(self, program_id: str, custom_folder: str | None) -> dict[str, Any]:
+        self._require_open()
+        result = self.db.set_custom_program_folder(program_id, custom_folder)
+        self._push_event({"event": "program_folder_updated", "program_id": program_id})
+        return result
+
+    def save_auth(
+        self,
+        refresh_token: str,
+        api_key: str,
+        *,
+        verify: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        self._require_open()
+        self._require_online()
+        assert self.auth is not None
+        state = self.auth.save(
+            refresh_token=refresh_token,
+            api_key=api_key,
+            verify=verify,
+            force=force,
+        )
+        self._push_event({"event": "auth_updated"})
+        return {
+            "status": "saved",
+            "verified": bool(verify),
+            "id_token_exp": float(state.id_token_exp or 0.0),
+            "obtained_at": float(state.obtained_at or 0.0),
+        }
+
+    def auth_status(self) -> dict[str, Any]:
+        if self.offline or self.auth is None:
+            return {"exists": False, "file_broad": None, "dir_broad": None, "principals": []}
+        try:
+            return self.auth.acl_status()
+        except OSError:
+            return {"exists": self.auth.exists(), "file_broad": None, "dir_broad": None, "principals": []}
+
+    def run_diagnostics(self, *, probe_write: bool = True) -> dict[str, Any]:
+        if self.offline:
+            return {
+                "ok": True,
+                "summary": "preview",
+                "checks": [
+                    {
+                        "key": "preview",
+                        "label": "离线预览模式",
+                        "status": "ok",
+                        "summary": "当前为离线演示模式，未执行真实凭据或磁盘探测。",
+                        "hint": "正式启动应用后可运行完整环境自检。",
+                        "detail": "offline=True",
+                    }
+                ],
+                "technical": {"offline": True, "probe_write": bool(probe_write)},
+                "bundle": "Natslive Recorder V2 诊断报告（离线预览模式）\n未执行真实凭据、网络或磁盘探测。",
+            }
+        settings = self.db.get_all_settings()
+        report = run_v2_diagnostics(
+            self.data_dir,
+            self.output_dir(),
+            configured_ffmpeg=str(settings.get("ffmpeg_path") or ""),
+            repo_root=self.repo_root,
+            probe_write=probe_write,
+            auth_manager=self.auth,
+        )
+        payload = report.to_dict()
+        payload["bundle"] = format_diagnostic_bundle(report)
+        return payload

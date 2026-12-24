@@ -375,7 +375,7 @@ def _cmd_migrate_v1(args: argparse.Namespace, data_dir: Path) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="recorder.commands", description="NATSLIVE V2 极薄运维 CLI")
+    parser = argparse.ArgumentParser(prog="recorder.cli", description="NATSLIVE V2 极薄运维 CLI")
     parser.add_argument("--data-dir", default=None, help="数据目录（默认 .natslive-data）")
     parser.add_argument("--output-dir", default=None, help="临时覆盖成片输出目录")
     parser.add_argument("--json", action="store_true", help="输出纯 JSON 到 stdout")

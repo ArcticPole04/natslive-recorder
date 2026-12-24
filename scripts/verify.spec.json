@@ -24,9 +24,9 @@
       "expectExitCode": 0,
       "slow": true,
       "env": {
-        "NATSLIVE_TEST_TOOLS": "{projectRoot}/tools",
         "PYTHONUTF8": "1",
-        "NO_PROXY": "*"
+        "NO_PROXY": "*",
+        "QT_QPA_PLATFORM": "offscreen"
       }
     }
   ]

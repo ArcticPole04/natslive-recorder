@@ -5,5 +5,4 @@ psutil==7.2.2
 urllib3==2.8.0
 
 # External tools are not installed by pip; see README.md and docs/RELIABILITY.md:
-# Streamlink 8.6.3 (configured module directory), N_m3u8DL-RE 0.6.0 (executable),
-# and FFmpeg / FFprobe on PATH.
+# FFmpeg / FFprobe on PATH.

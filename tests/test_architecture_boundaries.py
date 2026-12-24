@@ -1,4 +1,4 @@
-"""AST-level architecture boundary and dependency hygiene tests (Wave A)."""
+"""AST-level architecture boundary and dependency hygiene tests for V2."""
 from __future__ import annotations
 
 import ast
@@ -154,7 +154,6 @@ def _find_recorder_attr_violations_in_source(
 ) -> tuple[list[str], list[str]]:
     """Return (private_attr_violations, cli_attr_violations) for a module's source."""
     tree = ast.parse(source)
-    # Map local alias -> resolved module prefix (e.g., {"recorder": "recorder", "svc": "recorder.service"})
     recorder_aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -190,12 +189,35 @@ def _find_recorder_attr_violations_in_source(
             if key not in seen_priv:
                 seen_priv.add(key)
                 priv_hits.append(f"{src_mod}:{node.lineno} -> {full_chain}")
-        if prefix == "recorder.cli" or (prefix == "recorder" and attrs and attrs[0] == "cli"):
+        if (
+            prefix in ("recorder.cli", "recorder.commands")
+            or (prefix == "recorder" and attrs and attrs[0] in ("cli", "commands"))
+        ):
             key = (node.lineno, full_chain)
             if key not in seen_cli:
                 seen_cli.add(key)
                 cli_hits.append(f"{src_mod}:{node.lineno} -> {full_chain}")
     return priv_hits, cli_hits
+
+
+def _find_backend_db_access_in_source(src_mod: str, source: str) -> list[str]:
+    """Return violations where code accesses `backend.db` or `*.backend.db` attributes."""
+    tree = ast.parse(source)
+    hits: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or node.attr != "db":
+            continue
+        val = node.value
+        if isinstance(val, ast.Attribute) and val.attr == "backend":
+            fallback = "*.backend.db"
+        elif isinstance(val, ast.Name) and val.id == "backend":
+            fallback = "backend.db"
+        else:
+            continue
+        unwound = _unwind_attribute_chain(node)
+        label = f"{unwound[0]}.{'.'.join(unwound[1])}" if unwound is not None else fallback
+        hits.add((node.lineno, label))
+    return [f"{src_mod}:{lineno} -> {label}" for lineno, label in sorted(hits)]
 
 
 class ArchitectureBoundaryTests(unittest.TestCase):
@@ -224,57 +246,82 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         ]
         self.assertEqual(violations, [], f"Function-local internal imports hide cycles: {violations}")
 
-    def test_leaf_modules_have_zero_internal_dependencies(self):
+    def test_l0_util_has_zero_internal_dependencies(self):
         edges = _collect_internal_imports()
-        leaf_modules = (
-            "recorder.util",
-            "recorder.child_job",
-            "recorder.policy",
-            "desktop.live_watch",
-            "desktop.theme",
-            "desktop.windows",
-        )
-        for mod in leaf_modules:
+        self.assertIn("recorder.util", edges)
+        self.assertEqual(edges["recorder.util"], [], "L0 leaf recorder.util must have zero internal imports")
+
+    def test_l1_pure_logic_layer_boundaries(self):
+        edges = _collect_internal_imports()
+        forbidden = {
+            "recorder.db",
+            "recorder.api",
+            "recorder.hls",
+            "recorder.remux",
+            "recorder.orchestrator",
+            "recorder.diagnostics",
+            "recorder.commands",
+            "recorder.cli",
+        }
+        for mod in ("recorder.naming", "recorder.retry", "recorder.metadata"):
             with self.subTest(module=mod):
                 self.assertIn(mod, edges)
-                self.assertEqual(edges[mod], [], f"Leaf module {mod} must have zero internal imports")
+                deps = {dst for dst, _, _, _ in edges[mod]}
+                self.assertEqual(deps & forbidden, set(), f"{mod} must not depend on {deps & forbidden}")
 
-    def test_ledger_does_not_depend_on_execution_or_cli_layers(self):
+    def test_db_does_not_depend_on_upper_layers(self):
         edges = _collect_internal_imports()
-        ledger_deps = {dst for dst, _, _, _ in edges["recorder.ledger"]}
-        forbidden = {"recorder.backend", "recorder.supervisor", "recorder.source", "recorder.service", "recorder.cli"}
-        self.assertEqual(ledger_deps & forbidden, set(), f"Ledger must not depend on {ledger_deps & forbidden}")
+        self.assertIn("recorder.db", edges)
+        db_deps = {dst for dst, _, _, _ in edges["recorder.db"]}
+        forbidden = {
+            "recorder.api",
+            "recorder.hls",
+            "recorder.remux",
+            "recorder.orchestrator",
+            "recorder.diagnostics",
+            "recorder.commands",
+            "recorder.cli",
+        }
+        self.assertEqual(db_deps & forbidden, set(), f"recorder.db must not depend on {db_deps & forbidden}")
 
-    def test_desktop_ui_presentation_layer_never_imports_recorder(self):
+    def test_desktop_presentation_layer_never_imports_recorder(self):
         edges = _collect_internal_imports()
-        ui_modules = (
-            "desktop.window",
-            "desktop.dialogs",
-            "desktop.watch_bridge",
-            "desktop.widgets",
-            "desktop.theme",
-            "desktop.icons",
+        desktop_modules = sorted(
+            mod for mod in edges if (mod == "desktop" or mod.startswith("desktop.")) and mod != "desktop.services"
         )
+        self.assertTrue(desktop_modules, "Expected desktop presentation modules to be discovered")
         violations: list[str] = []
-        for mod in ui_modules:
-            self.assertIn(mod, edges, f"Expected UI module {mod} to exist")
+        for mod in desktop_modules:
             for dst, _, ln, _ in edges[mod]:
                 if dst == "recorder" or dst.startswith("recorder."):
                     violations.append(f"{mod}:{ln} -> {dst}")
         self.assertEqual(
             violations,
             [],
-            f"Layer-5 UI modules must talk through desktop.services, never recorder.*: {violations}",
+            f"L5 desktop presentation modules must go through desktop.services, never recorder.*: {violations}",
         )
 
-    def test_desktop_and_recorder_internals_never_import_recorder_cli(self):
+    def test_desktop_ui_never_accesses_backend_db_directly(self):
+        violations: list[str] = []
+        for src_mod, path in _iter_module_files():
+            if not (src_mod == "desktop" or src_mod.startswith("desktop.")) or src_mod == "desktop.services":
+                continue
+            violations.extend(_find_backend_db_access_in_source(src_mod, path.read_text(encoding="utf-8")))
+        self.assertEqual(
+            violations,
+            [],
+            f"L5 desktop UI modules must go through desktop.services instead of accessing backend.db directly: {violations}",
+        )
+
+    def test_internals_never_import_cli_or_commands(self):
         edges = _collect_internal_imports()
+        forbidden = ("recorder.cli", "recorder.commands")
         violations = [
             f"{src}:{ln} -> {dst}"
             for src, lst in edges.items()
             if src != "recorder.cli"
             for dst, _, ln, _ in lst
-            if dst == "recorder.cli" or dst.startswith("recorder.cli.")
+            if any(dst == f or dst.startswith(f"{f}.") for f in forbidden)
         ]
         for src_mod, path in _iter_module_files():
             if src_mod == "recorder.cli":
@@ -284,7 +331,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                 src_mod, path.read_text(encoding="utf-8"), rel.parent.parts
             )
             violations.extend(cli_attrs)
-        self.assertEqual(violations, [], f"Modules must depend on recorder.service, not recorder.cli: {violations}")
+        self.assertEqual(violations, [], f"Modules must not import recorder.cli/recorder.commands: {violations}")
 
     def test_desktop_never_accesses_private_recorder_module_attributes(self):
         violations: list[str] = []
@@ -330,70 +377,43 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         priv_hits = _find_private_imports(edges_priv)
         self.assertEqual(len(priv_hits), 3, priv_hits)
 
-        # 4. Chained attribute access on recorder modules (e.g. recorder.service._x / recorder.cli._media_root) is caught.
+        # 4. Chained attribute access on recorder modules is caught.
         chained_src = (
-            "import recorder.service\n"
+            "import recorder.commands\n"
             "import recorder as rec\n"
-            "x = recorder.service._x\n"
+            "x = recorder.commands._x\n"
             "y = rec.cli._media_root({})\n"
-            "z = rec.cli.record()\n"
+            "z = rec.commands.main()\n"
         )
         priv_chained, cli_chained = _find_recorder_attr_violations_in_source(
             "desktop.probe", chained_src, ("desktop",)
         )
-        self.assertTrue(any("recorder.service._x" in h for h in priv_chained), priv_chained)
+        self.assertTrue(any("recorder.commands._x" in h for h in priv_chained), priv_chained)
         self.assertTrue(any("recorder.cli._media_root" in h for h in priv_chained), priv_chained)
-        self.assertTrue(any("recorder.cli.record" in h for h in cli_chained), cli_chained)
+        self.assertTrue(any("recorder.commands.main" in h for h in cli_chained), cli_chained)
 
-    def test_service_patch_intercepts_cli_subcommands_and_monitor_once(self):
-        import contextlib
-        import io
-        from types import SimpleNamespace
-        from unittest.mock import patch
+        # 5. Direct backend.db attribute access in UI code is caught.
+        db_src = (
+            "a = self.backend.db.list_jobs()\n"
+            "b = win.backend.db\n"
+            "c = backend.db.get_setting('k')\n"
+            "ok1 = self.db.list_jobs()\n"
+            "ok2 = services.db\n"
+        )
+        db_hits = _find_backend_db_access_in_source("desktop.probe", db_src)
+        self.assertEqual(
+            db_hits,
+            [
+                "desktop.probe:1 -> self.backend.db",
+                "desktop.probe:2 -> win.backend.db",
+                "desktop.probe:3 -> backend.db",
+            ],
+        )
 
-        from recorder import cli, service
+    def test_thin_cli_entrypoint(self):
+        from recorder import cli, commands
 
-        calls: list[tuple] = []
-
-        def fake_record(cfg, mode, episode, preferred="main", **kwargs):
-            calls.append((mode, episode, preferred, kwargs.get("automatic")))
-            return {"verify": {"exit_code": 0, "status": "VERIFIED"}}
-
-        fake_client = SimpleNamespace(list_on_air=lambda: [{"episode_id": "18326"}])
-        out = io.StringIO()
-        with patch.object(service, "record", side_effect=fake_record), contextlib.redirect_stdout(out):
-            rc = cli.cmd_record_live({}, 18326, "main")
-            payload, mon_rc = cli.monitor_once({}, [18326], client=fake_client)
-        self.assertEqual(rc, 0)
-        self.assertEqual(mon_rc, 0)
-        self.assertEqual(payload["status"], "CHECKED")
-        self.assertEqual(calls, [("live", 18326, "main", None), ("live", 18326, "main", True)])
-
-    def test_backward_compatible_reexports_preserved(self):
-        from desktop import runtime
-        from recorder import backend, cli, evidence, naming, policy, service, source, supervisor, util
-
-        self.assertIs(naming._FileLock, util.FileLock)
-        self.assertIs(source._clean_iso_timestamp, util.clean_iso_timestamp)
-        self.assertIs(evidence._clean_bound, util.clean_iso_timestamp)
-        self.assertIs(backend.clean_transient, util.clean_transient)
-        self.assertIs(supervisor.SupervisorConfig, policy.SupervisorConfig)
-        self.assertIs(supervisor.effective_streamlink_timeouts, policy.effective_streamlink_timeouts)
-        self.assertIs(supervisor.validate_segment_timeout, policy.validate_segment_timeout)
-        self.assertIs(supervisor.validate_thread_count, policy.validate_thread_count)
-        self.assertIs(runtime._AUTH_ERROR_MESSAGES, runtime.AUTH_ERROR_MESSAGES)
-        self.assertIs(cli.record, service.record)
-        self.assertIs(cli.monitor_once, service.monitor_once)
-        self.assertIs(cli.load_config, service.load_config)
-        self.assertIs(cli.tools_root, service.tools_root)
-        self.assertIs(cli.make_tokens, service.make_tokens)
-        self.assertIs(cli.make_source, service.make_source)
-        self.assertIs(cli.make_supervisor_cfg, service.make_supervisor_cfg)
-        self.assertIs(cli.numeric_episode, service.numeric_episode)
-        self.assertIs(cli._media_root, service.media_root)
-        self.assertIs(cli._auth_path, service.auth_path)
-        self.assertIs(cli._fmt_bytes, service.format_bytes)
-        self.assertIs(cli._request, service.build_request)
+        self.assertIs(cli.main, commands.main)
 
 
 if __name__ == "__main__":

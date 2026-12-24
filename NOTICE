@@ -20,13 +20,9 @@ Install or obtain them separately and comply with their respective licenses.
   License: BSD-3-Clause
   Home: https://github.com/giampaolo/psutil
 
-- Streamlink 8.6.3
-  License: BSD-2-Clause
-  Home: https://github.com/streamlink/streamlink
-
-- N_m3u8DL-RE 0.6.0
-  License: MIT (see the upstream repository for the exact license text)
-  Home: https://github.com/nilaoda/N_m3u8DL-RE
+- urllib3 2.8.0
+  License: MIT
+  Home: https://github.com/urllib3/urllib3
 
 - FFmpeg / FFprobe (external executables; not part of this repository)
   License: depends on the build (LGPL and/or GPL); see the license of the

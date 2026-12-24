@@ -27,7 +27,7 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("danger", "warning", False, "st-danger", "st-danger-tint"),
     ),
     (
-        ("未完成",),
+        ("未完成", "失败"),
         StatusSpec("danger", "dismiss_circle", False, "st-danger", "st-danger-tint"),
     ),
     (
@@ -43,11 +43,11 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("warning", "person_question", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("等待回放",),
+        ("等待回放", "等待补全"),
         StatusSpec("warning", "clock", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("部分完成",),
+        ("部分完成", "可用"),
         StatusSpec("warning", "circle_half", False, "st-warning", "st-warning-tint"),
     ),
     (
@@ -55,7 +55,7 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("live", "", True, "st-live", "st-live-tint", "st-live-dot"),
     ),
     (
-        ("已核验",),
+        ("已核验", "完整", "已补全", "已完成"),
         StatusSpec("success", "checkmark_circle", False, "st-success", "st-success-tint"),
     ),
     (

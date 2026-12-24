@@ -15,10 +15,6 @@ permissions:
   contents: read
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # Gate 1 — cheap checks that need no external engines and no Windows.
-  # These must always be green; they catch the majority of regressions.
-  # ---------------------------------------------------------------------------
   static:
     name: Static checks
     runs-on: ubuntu-latest
@@ -32,13 +28,9 @@ jobs:
       - name: Install lint tooling
         run: python -m pip install --upgrade pip ruff
 
-      # Blocking. pyproject.toml selects only rules that can produce a wrong
-      # result for the user (B, F, E7, E9); style and maintainability rules
-      # are deliberately not selected, so this gate cannot fail on taste.
       - name: Ruff lint
-        run: ruff check .
+        run: ruff check --no-cache .
 
-      # Advisory: formatting is a tool's job, not a merge gate.
       - name: Ruff format check (advisory)
         continue-on-error: true
         run: ruff format --check .
@@ -46,37 +38,9 @@ jobs:
       - name: Byte-compile all sources
         run: python -B -m compileall -q recorder desktop scripts tests
 
-      - name: Validate tools lock file
-        run: |
-          # tools.lock.json is the single source of truth for engine versions.
-          # Fail early if it is malformed or loses a pinned field, so a bad edit
-          # cannot silently weaken the Windows job's hash verification.
-          python -B - <<'PY'
-          import json, sys
-          lock = json.load(open("tools.lock.json", encoding="utf-8"))
-          nm = lock["tools"]["n_m3u8dl"]
-          required = ["version", "installDir", "entrypoint", "sha256", "source"]
-          missing = [k for k in required if k not in nm]
-          if missing:
-              sys.exit(f"tools.lock.json n_m3u8dl missing fields: {missing}")
-          src = nm["source"]
-          for k in ("repo", "tag", "assetPattern", "assetName", "assetSha256"):
-              if k not in src:
-                  sys.exit(f"tools.lock.json n_m3u8dl.source missing field: {k}")
-          if len(nm["sha256"]) != 64 or len(src["assetSha256"]) != 64:
-              sys.exit("tools.lock.json SHA-256 fields must be 64 hex chars")
-          sl = lock["tools"]["streamlink"]
-          for k in ("version", "installDir", "source"):
-              if k not in sl:
-                  sys.exit(f"tools.lock.json streamlink missing field: {k}")
-          print("tools.lock.json OK: n_m3u8dl", nm["version"], "streamlink", sl["version"])
-          PY
-
       - name: Verify tracked test helpers exist
         run: |
-          # tests/_tiers.py is imported by six tracked test modules.
-          # If it is ever untracked again, a clean clone breaks at import time.
-          for f in tests/_tiers.py tests/fixtures/SHA256SUMS; do
+          for f in tests/fixtures/SHA256SUMS; do
             if [ ! -f "$f" ]; then
               echo "::error::missing required file: $f"
               exit 1
@@ -87,25 +51,14 @@ jobs:
             }
           done
 
-  # ---------------------------------------------------------------------------
-  # Gate 2 — the offline suite on Windows.
-  #
-  # The suite has a hard dependency on the provisioned tool tree:
-  #   recorder/engine_worker.py imports streamlink at module top level, and
-  #   streamlink is intentionally NOT in requirements.txt (it ships as a
-  #   configured module directory under tools/).
-  #
-  # So this job provisions Streamlink + N_m3u8DL-RE + FFmpeg itself. Without
-  # them the suite fails at import time — this is expected, not a flake.
-  # ---------------------------------------------------------------------------
   offline-tests:
     name: Offline tests (Windows)
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
       NO_PROXY: "*"
-      NATSLIVE_FAST_TESTS: "0"
+      QT_QPA_PLATFORM: "offscreen"
     steps:
       - uses: actions/checkout@v7
 
@@ -120,77 +73,12 @@ jobs:
         run: choco install ffmpeg -y --no-progress
         shell: pwsh
 
-      - name: Provision Streamlink module directory
-        shell: pwsh
-        run: |
-          # Streamlink must live at <tools>/streamlink-8.6.3/streamlink so that
-          # tests can sys.path.insert() the parent and `import streamlink`.
-          # Version comes from tools.lock.json, not from this file.
-          $ErrorActionPreference = "Stop"
-          $lock = Get-Content "tools.lock.json" -Raw | ConvertFrom-Json
-          $sl = $lock.tools.streamlink
-          $target = Join-Path $PWD $sl.installDir
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          python -m pip install --target $target "$($sl.source.package)==$($sl.source.version)"
-          if (-not (Test-Path (Join-Path $target "streamlink"))) {
-            throw "streamlink package did not land in $target"
-          }
-
-      - name: Provision N_m3u8DL-RE
-        shell: pwsh
-        run: |
-          # Version, tag and expected hashes all come from tools.lock.json.
-          # The asset name carries a build-date suffix and upstream publishes
-          # only '-beta' tags, so resolve it through the API and then verify the
-          # bytes against the pinned digests.
-          $ErrorActionPreference = "Stop"
-          $lock = Get-Content "tools.lock.json" -Raw | ConvertFrom-Json
-          $nm = $lock.tools.n_m3u8dl
-          $src = $nm.source
-          $target = Join-Path $PWD $nm.installDir
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$($src.repo)/releases/tags/$($src.tag)"
-          $asset = $release.assets | Where-Object { $_.name -match $src.assetPattern } | Select-Object -First 1
-          if (-not $asset) {
-            $names = ($release.assets.name -join ", ")
-            throw "No asset matching '$($src.assetPattern)' for $($src.tag). Available: $names"
-          }
-          if ($asset.name -ne $src.assetName) {
-            throw "Asset name drifted: lock pins $($src.assetName), release offers $($asset.name). Update tools.lock.json after re-validating."
-          }
-          Write-Host "Downloading $($asset.name) ($($asset.size) bytes)"
-
-          $zip = Join-Path $env:RUNNER_TEMP "nm3u8dl.zip"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-
-          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          if ($zipHash -ne $src.assetSha256) {
-            throw "Archive SHA-256 mismatch: expected $($src.assetSha256), got $zipHash"
-          }
-          Write-Host "Archive SHA-256 verified: $zipHash"
-
-          Expand-Archive -Path $zip -DestinationPath $target -Force
-
-          $exe = Get-ChildItem -Path $target -Filter $nm.entrypoint -Recurse | Select-Object -First 1
-          if (-not $exe) { throw "$($nm.entrypoint) not found after extraction" }
-
-          $exeHash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          if ($exeHash -ne $nm.sha256) {
-            throw "Binary SHA-256 mismatch: expected $($nm.sha256), got $exeHash"
-          }
-          Write-Host "Binary SHA-256 verified: $exeHash"
-          Write-Host "Provisioned: $($exe.FullName)"
-
       - name: Report tool versions
         shell: pwsh
         run: |
           ffmpeg -version | Select-Object -First 1
           ffprobe -version | Select-Object -First 1
-          Get-ChildItem -Path (Join-Path $PWD "tools") -Recurse -Depth 1 | Select-Object FullName
 
       - name: Run offline suite
         shell: pwsh
-        run: |
-          $env:NATSLIVE_TEST_TOOLS = Join-Path $PWD "tools"
-          python -B -m unittest discover -s tests -v
+        run: python -B -m unittest discover -s tests -v
