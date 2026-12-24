@@ -61,15 +61,18 @@ PROGRAM_FALLBACK_TTL_S = 600.0
 _POSITIVE_ID_RE = re.compile(r"^[1-9][0-9]{0,14}$")
 _OPERATION_NAME_RE = re.compile(r"^\s*(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _READ_CHUNK_BYTES = 16 * 1024
-_PROGRAM_ERROR_KEYWORDS = (
-    "field",
-    "cannot query",
-    "unknown",
+_SCHEMA_FIELD_ERROR_PATTERNS = (
+    "cannot query field",
+    "unknown field",
     "doesn't exist",
     "does not exist",
-    "undefined",
+    "undefined field",
+    "has no field",
     "no field",
+    "not defined on type",
 )
+_DESC_STRIP_RE = re.compile(r"[\ud800-\udfff\u202a-\u202e\u2066-\u2069\u200e\u200f]")
+_DESC_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 JsonTransport = Callable[
     [str, str, dict[str, str], bytes | None, float],
@@ -215,18 +218,57 @@ def _gid_matches(node_id: object, canonical_gid: str) -> bool:
     return isinstance(node_id, str) and node_id in (canonical_gid, canonical_gid.rstrip("="))
 
 
-def _is_program_field_error(payload: object) -> bool:
+def _classify_schema_field_error(payload: object) -> str | None:
+    """Return 'program' or 'description' if GraphQL errors reject schema fields, else None."""
     if not isinstance(payload, dict):
-        return False
+        return None
     errors = payload.get("errors")
     if not isinstance(errors, list) or not errors:
-        return False
+        return None
+    has_program_err = False
+    has_desc_err = False
     for err in errors:
         msg = str(err.get("message") or "") if isinstance(err, dict) else str(err)
         low = msg.casefold()
-        if ("program" in low or "teacher" in low) and any(kw in low for kw in _PROGRAM_ERROR_KEYWORDS):
-            return True
-    return False
+        if any(pat in low for pat in _SCHEMA_FIELD_ERROR_PATTERNS):
+            if "program" in low or "teacher" in low:
+                has_program_err = True
+            if "description" in low:
+                has_desc_err = True
+    if has_program_err:
+        return "program"
+    if has_desc_err:
+        return "description"
+    return None
+
+
+def _is_program_field_error(payload: object) -> bool:
+    return _classify_schema_field_error(payload) is not None
+
+
+def _clean_description_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    sanitized = _DESC_STRIP_RE.sub("", value)
+    sanitized = (
+        sanitized.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    lines = [_DESC_CTRL_RE.sub(" ", line).strip() for line in sanitized.split("\n")]
+    cleaned = "\n".join(line for line in lines if line)
+    return cleaned[:2000].rstrip()
+
+
+def _extract_description(node: dict) -> str:
+    cleaned = _clean_description_text(node.get("description"))
+    if cleaned:
+        return cleaned
+    prog = node.get("program")
+    if isinstance(prog, dict):
+        return _clean_description_text(prog.get("description"))
+    return ""
 
 
 def _should_bypass_proxy(url: str) -> bool:
@@ -459,6 +501,18 @@ class SourceClient:
 
     RICH_SCHEDULE_QUERY_TEMPLATE = (
         "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
+        "edges {{ node {{ id title description startedAt startsAt program {{ id title description }} teachers {{ name }} "
+        "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
+        " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
+        "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
+        "edges {{ node {{ id title description startsAt program {{ id title description }} teachers {{ name }} }} }} }}\n"
+        " endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
+        "edges {{ node {{ id title description startsAt startedAt endedAt program {{ id title description }} teachers {{ name }} "
+        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
+    )
+    NO_DESC_SCHEDULE_QUERY_TEMPLATE = (
+        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
         "edges {{ node {{ id title startedAt startsAt program {{ id title }} teachers {{ name }} "
         "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
         " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
@@ -482,6 +536,12 @@ class SourceClient:
         "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
     )
     RICH_EPISODE_LOOKUP_QUERY = (
+        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
+        "... on Episode { id title description startsAt startedAt endedAt program { id title description } teachers { name } "
+        "liveStreamings { streamingType streamingUrl } "
+        "archiveStreamings { streamingType streamingUrl } } } }"
+    )
+    NO_DESC_EPISODE_LOOKUP_QUERY = (
         "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
         "... on Episode { id title startsAt startedAt endedAt program { id title } teachers { name } "
         "liveStreamings { streamingType streamingUrl } "
@@ -542,6 +602,7 @@ class SourceClient:
             cap_s=16.0,
         )
         self.log = logger or build_logger("recorder.api")
+        self._desc_fallback_until = 0.0
         self._program_fallback_until = 0.0
 
     def __enter__(self) -> SourceClient:
@@ -669,13 +730,45 @@ class SourceClient:
         basic_query: str,
         variables: dict | None = None,
         *,
+        no_desc_query: str | None = None,
         remember_fallback: bool = False,
     ) -> tuple[int, dict]:
         now = time.monotonic()
-        skip_rich = remember_fallback and now < self._program_fallback_until
-        if not skip_rich:
+        skip_program = remember_fallback and now < self._program_fallback_until
+        if skip_program:
+            return self._graphql(basic_query, variables)
+
+        skip_desc = remember_fallback and now < self._desc_fallback_until
+        if not skip_desc:
             status, payload = self._graphql(rich_query, variables, return_400_payload=True)
-            if status in (200, 400) and _is_program_field_error(payload):
+            err_tier = _classify_schema_field_error(payload) if status in (200, 400) else None
+            if err_tier == "program":
+                if remember_fallback:
+                    self._program_fallback_until = now + self.PROGRAM_FALLBACK_TTL_S
+                self.log.warning(
+                    "GraphQL program fields rejected (HTTP %d); falling back to basic query",
+                    status,
+                )
+                return self._graphql(basic_query, variables)
+            if err_tier == "description" and no_desc_query:
+                if remember_fallback:
+                    self._desc_fallback_until = now + self.PROGRAM_FALLBACK_TTL_S
+                self.log.warning(
+                    "GraphQL description field rejected (HTTP %d); falling back to program-only query",
+                    status,
+                )
+            elif err_tier == "description":
+                if remember_fallback:
+                    self._program_fallback_until = now + self.PROGRAM_FALLBACK_TTL_S
+                return self._graphql(basic_query, variables)
+            else:
+                if status == 400:
+                    raise RetryError("NOT_RETRYABLE", 1, 400, "HTTP 400")
+                return status, payload
+
+        if no_desc_query:
+            status, payload = self._graphql(no_desc_query, variables, return_400_payload=True)
+            if status in (200, 400) and _classify_schema_field_error(payload) == "program":
                 if remember_fallback:
                     self._program_fallback_until = now + self.PROGRAM_FALLBACK_TTL_S
                 self.log.warning(
@@ -686,6 +779,7 @@ class SourceClient:
             if status == 400:
                 raise RetryError("NOT_RETRYABLE", 1, 400, "HTTP 400")
             return status, payload
+
         return self._graphql(basic_query, variables)
 
     def fetch_schedule(
@@ -694,8 +788,13 @@ class SourceClient:
         scheduled_limit: int = 50,
         ended_limit: int = 40,
     ) -> tuple[list[EpisodeMeta], dict]:
-        """Fetch ENDED, SCHEDULED, and ON_AIR episodes with automatic program-field degradation."""
+        """Fetch ENDED, SCHEDULED, and ON_AIR episodes with automatic field degradation."""
         rich_query = self.RICH_SCHEDULE_QUERY_TEMPLATE.format(
+            on_air=int(on_air_limit),
+            scheduled=int(scheduled_limit),
+            ended=int(ended_limit),
+        )
+        no_desc_query = self.NO_DESC_SCHEDULE_QUERY_TEMPLATE.format(
             on_air=int(on_air_limit),
             scheduled=int(scheduled_limit),
             ended=int(ended_limit),
@@ -708,6 +807,7 @@ class SourceClient:
         status, payload = self._graphql_with_program_fallback(
             rich_query,
             basic_query,
+            no_desc_query=no_desc_query,
             remember_fallback=True,
         )
         if status != 200 or not isinstance(payload, dict) or payload.get("errors"):
@@ -746,6 +846,7 @@ class SourceClient:
                 if end_ts is None:
                     end_ts = start_ts + LIVE_ESTIMATE_SECONDS
                 program_id, series, cast = extract_program_fields(node)
+                description = _extract_description(node)
                 archive_cams = normalize_cameras(node.get("archiveStreamings"))
                 has_archive = bool(archive_cams)
                 if field_name == "endedEpisodes":
@@ -760,6 +861,7 @@ class SourceClient:
                     program_id=program_id,
                     series=series,
                     cast=cast,
+                    description=description,
                     start_ts=start_ts,
                     end_ts=end_ts,
                     is_live=is_live,
@@ -798,6 +900,7 @@ class SourceClient:
             self.RICH_EPISODE_LOOKUP_QUERY,
             self.BASIC_EPISODE_LOOKUP_QUERY,
             {"episodeId": gid},
+            no_desc_query=self.NO_DESC_EPISODE_LOOKUP_QUERY,
         )
         if status != 200 or not isinstance(payload, dict) or payload.get("errors"):
             raise RuntimeError("UNBOUND_EPISODE")
@@ -829,6 +932,7 @@ class SourceClient:
             end_ts = now_ts + LIVE_ESTIMATE_SECONDS
 
         program_id, series, cast = extract_program_fields(node)
+        description = _extract_description(node)
         episode = EpisodeMeta(
             eid=eid,
             gid=gid,
@@ -836,6 +940,7 @@ class SourceClient:
             program_id=program_id,
             series=series,
             cast=cast,
+            description=description,
             start_ts=start_ts,
             end_ts=end_ts,
             is_live=has_live,

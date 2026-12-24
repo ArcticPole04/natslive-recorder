@@ -343,7 +343,7 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("账号凭据", bundle)
             self.assertIn("FFmpeg 封装工具", bundle)
             self.assertIn("成片输出目录", bundle)
-            self.assertIn("本地数据库与排期同步", bundle)
+            self.assertIn("节目表与本地记录", bundle)
             self.assertIn("[技术信息]", bundle)
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL test")

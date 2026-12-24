@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1074,25 +1075,115 @@ class TestV2DesktopUI(unittest.TestCase):
                 parse_episode_ref(bad)
             self.assertNotIn(secret, str(ctx.exception))
 
-    def test_28_bug02_diagnostics_renders_four_cards_including_database(self) -> None:
+    def test_28_bug02_diagnostics_hides_healthy_db_card_and_surfaces_faults(self) -> None:
         win, backend, _orch = self._make_online_window()
-        fake_report = {
+        ok_report = {
             "ok": True,
-            "summary": "ok",
+            "summary": "ready",
             "checks": [
                 {"key": "auth", "label": "账号凭据", "status": "ok", "summary": "ok", "hint": ""},
                 {"key": "ffmpeg", "label": "FFmpeg 封装工具", "status": "ok", "summary": "ok", "hint": ""},
-                {"key": "output", "label": "成片输出目录", "status": "ok", "summary": "ok", "hint": ""},
-                {"key": "database", "label": "本地数据库与排期同步", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "output_dir", "label": "成片输出目录", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "database", "label": "节目表与本地记录", "status": "ok", "summary": "ok", "hint": ""},
             ],
-            "bundle": "diag bundle",
+            "bundle": "diag bundle with db_writable: True",
         }
-        with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
-            dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
-        self.assertEqual(len(dlg.check_cards), 4)
+        with mock.patch.object(backend, "run_diagnostics", return_value=ok_report):
+            dlg_ok = self._track(dialogs.build_diagnostics_dialog(win, win))
+        self.assertEqual(len(dlg_ok.check_cards), 3)
+        self.assertIn("db_writable", dlg_ok.tech_box.toPlainText())
+
+        warn_report = {
+            "ok": True,
+            "summary": "limited",
+            "checks": [
+                {"key": "auth", "label": "账号凭据", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "ffmpeg", "label": "FFmpeg 封装工具", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "output_dir", "label": "成片输出目录", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "database", "label": "节目表与本地记录", "status": "warn", "summary": "最近一次获取节目表失败", "hint": "稍后重试"},
+            ],
+            "bundle": "diag bundle warn",
+        }
+        with mock.patch.object(backend, "run_diagnostics", return_value=warn_report):
+            dlg_warn = self._track(dialogs.build_diagnostics_dialog(win, win))
+        self.assertEqual(len(dlg_warn.check_cards), 4)
         self.assertTrue(
-            any("数据库" in lbl.text() for lbl in dlg.check_cards[3].findChildren(W.QLabel))
+            any("节目表与本地记录" in lbl.text() for lbl in dlg_warn.check_cards[3].findChildren(W.QLabel))
         )
+
+    def test_28b_icon_visual_buttons_have_tooltips_and_clean_icons(self) -> None:
+        win, _backend = self._make_preview_window()
+        for btn, tip_kw in (
+            (win.custom_folder_btn, "自定义系列目录名"),
+            (win.diag_btn, "环境自检"),
+            (win.library_btn, "成片与存储"),
+            (win.settings_btn, "设置"),
+            (win.refresh_btn, "刷新节目表"),
+        ):
+            self.assertEqual(btn.text(), "")
+            self.assertIn(tip_kw, btn.toolTip())
+            self.assertFalse(btn.icon().isNull())
+
+    def test_28c_vod_replay_uses_replay_terminology_not_booking(self) -> None:
+        win, backend = self._make_preview_window()
+        win.set_tab("past")
+        self.app.processEvents()
+        # Select archived past episode 900004 (unbooked)
+        win.select_episode("900004")
+        self.app.processEvents()
+        self.assertEqual(win.booking_title_lbl.text(), "回放补录配置")
+        self.assertEqual(win.book_btn.text(), "开始补录回放")
+        self.assertTrue(win.auto_replay_chk.isHidden())
+        self.assertEqual(win.status_pill.text(), "可补录回放")
+
+        # Click to start VOD replay -> status becomes 等待补录, cancel button says 取消补录
+        win.book_btn.click()
+        self.app.processEvents()
+        self.assertIn("回放补录", win.status.text())
+        self.assertEqual(win.cancel_btn.text(), "取消补录")
+        self.assertEqual(win.status_pill.text(), "等待补录")
+
+        # Upcoming unbooked episode still says 预约录制
+        win.set_tab("schedule")
+        win.select_episode("900005")
+        self.app.processEvents()
+        self.assertEqual(win.booking_title_lbl.text(), "预约录制配置")
+        self.assertEqual(win.book_btn.text(), "预约录制")
+        self.assertFalse(win.auto_replay_chk.isHidden())
+
+        # Switching upcoming episode's mode_box to vod updates button immediately
+        win.mode_box.setCurrentIndex(win.mode_box.findData("vod"))
+        self.app.processEvents()
+        self.assertEqual(win.book_btn.text(), "开始补录回放")
+        self.assertTrue(win.auto_replay_chk.isHidden())
+
+        # Ended episode without archive does not say 预约录制
+        win_on, backend_on, _orch = self._make_online_window()
+        now_ts = int(time.time())
+        backend_on.db.upsert_episodes(
+            [
+                {
+                    "eid": "900100",
+                    "gid": "gid-900100",
+                    "title": "已结束无归档场次",
+                    "program_id": "prog-e1",
+                    "series": "过往系列",
+                    "cast": "出演E",
+                    "start_ts": now_ts - 7200,
+                    "end_ts": now_ts - 3600,
+                    "is_live": False,
+                    "cameras": [],
+                    "has_archive": False,
+                }
+            ]
+        )
+        win_on.set_tab("past")
+        win_on.select_episode("900100")
+        self.app.processEvents()
+        self.assertEqual(win_on.status_pill.text(), "已结束")
+        self.assertEqual(win_on.booking_title_lbl.text(), "录制配置")
+        self.assertEqual(win_on.book_btn.text(), "开始录制")
+        self.assertTrue(win_on.auto_replay_chk.isHidden())
 
     def test_29_bug07_bug08_notices_no_star_mark_read_local_time_and_jump(self) -> None:
         win, backend, _orch = self._make_online_window()

@@ -111,6 +111,7 @@ class FetchScheduleTests(unittest.TestCase):
                                 "node": {
                                     "id": gid_live,
                                     "title": "#32 サンラータン煮込みハンバーグ",
+                                    "description": "辛いもの好きのやぶちゃんがピリ辛料理に挑戦！",
                                     "startedAt": "2026-06-01T11:00:00Z",
                                     "startsAt": "2026-06-01T11:00:00Z",
                                     "program": {"id": _program_gid(10513), "title": "ピリッとやぶちゃん飯"},
@@ -129,7 +130,7 @@ class FetchScheduleTests(unittest.TestCase):
                                     "id": gid_sched,
                                     "title": "#3 coming soon",
                                     "startsAt": "2026-06-02T11:00:00Z",
-                                    "program": {"id": "10601", "title": "まいはぴキッチン"},
+                                    "program": {"id": "10601", "title": "まいはぴキッチン", "description": "番組公式紹介文"},
                                     "teachers": [{"name": "倉丸莉子"}],
                                 }
                             }
@@ -142,18 +143,20 @@ class FetchScheduleTests(unittest.TestCase):
         eps, meta = client.fetch_schedule(on_air_limit=30, scheduled_limit=50)
         self.assertEqual(len(queries_seen), 1)
         self.assertEqual(op_names_seen, ["TopPage"])
-        self.assertIn("program { id title }", queries_seen[0])
+        self.assertIn("program { id title description }", queries_seen[0])
         self.assertIn("teachers { name }", queries_seen[0])
         self.assertEqual(len(eps), 2)
         by_eid = {e.eid: e for e in eps}
         self.assertEqual(by_eid["18326"].program_id, "10513")
         self.assertEqual(by_eid["18326"].series, "ピリッとやぶちゃん飯")
         self.assertEqual(by_eid["18326"].cast, "薮島朱音")
+        self.assertEqual(by_eid["18326"].description, "辛いもの好きのやぶちゃんがピリ辛料理に挑戦！")
         self.assertTrue(by_eid["18326"].is_live)
         self.assertEqual(by_eid["18326"].cameras, ("main",))
         self.assertEqual(by_eid["18350"].program_id, "10601")
         self.assertEqual(by_eid["18350"].series, "まいはぴキッチン")
         self.assertEqual(by_eid["18350"].cast, "倉丸莉子")
+        self.assertEqual(by_eid["18350"].description, "番組公式紹介文")
         self.assertFalse(by_eid["18350"].is_live)
         self.assertEqual(meta["on_air_count"], 1)
         self.assertEqual(meta["scheduled_count"], 1)
@@ -267,7 +270,7 @@ class FetchScheduleTests(unittest.TestCase):
         def fake_json(method, url, headers, body, timeout):
             q = json.loads((body or b"{}").decode("utf-8"))["query"]
             queries_seen.append(q)
-            if "program { id title }" in q:
+            if "program { id title description }" in q:
                 return 200, {"errors": [{"message": "Cannot query field 'program' on type 'Episode'."}]}, {}
             return 200, {
                 "data": {
@@ -294,14 +297,14 @@ class FetchScheduleTests(unittest.TestCase):
         eps1, _ = client.fetch_schedule()
         self.assertEqual(len(eps1), 1)
         self.assertEqual(len(queries_seen), 2)
-        self.assertIn("program { id title }", queries_seen[0])
-        self.assertNotIn("program { id title }", queries_seen[1])
+        self.assertIn("program { id title description }", queries_seen[0])
+        self.assertNotIn("program { id title description }", queries_seen[1])
 
         # Second call skips rich query entirely
         eps2, _ = client.fetch_schedule()
         self.assertEqual(len(eps2), 1)
         self.assertEqual(len(queries_seen), 3)
-        self.assertNotIn("program { id title }", queries_seen[2])
+        self.assertNotIn("program { id title description }", queries_seen[2])
 
     def test_unrelated_graphql_error_does_not_degrade(self):
         queries_seen: list[str] = []
@@ -315,12 +318,12 @@ class FetchScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
             client.fetch_schedule()
         self.assertEqual(len(queries_seen), 1)
-        self.assertIn("program { id title }", queries_seen[0])
+        self.assertIn("program { id title description }", queries_seen[0])
         # Must not have remembered degradation
         with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
             client.fetch_schedule()
         self.assertEqual(len(queries_seen), 2)
-        self.assertIn("program { id title }", queries_seen[1])
+        self.assertIn("program { id title description }", queries_seen[1])
 
     def test_http_400_program_field_error_degrades_with_ttl(self):
         gid_live = episode_gid(18326)
@@ -330,7 +333,7 @@ class FetchScheduleTests(unittest.TestCase):
         def fake_json(method, url, headers, body, timeout):
             q = json.loads((body or b"{}").decode("utf-8"))["query"]
             queries_seen.append(q)
-            if "program { id title }" in q:
+            if "program { id title description }" in q:
                 return 400, {"errors": [{"message": "Unknown field 'program' on type 'Episode'"}]}, {}
             return 200, {
                 "data": {
@@ -360,14 +363,14 @@ class FetchScheduleTests(unittest.TestCase):
             fake_now[0] = 1200.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 3)
-            self.assertNotIn("program { id title }", queries_seen[2])
+            self.assertNotIn("program { id title description }", queries_seen[2])
 
             # After TTL (600s): retries rich query
             fake_now[0] = 1601.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 5)
-            self.assertIn("program { id title }", queries_seen[3])
-            self.assertNotIn("program { id title }", queries_seen[4])
+            self.assertIn("program { id title description }", queries_seen[3])
+            self.assertNotIn("program { id title description }", queries_seen[4])
 
     def test_http_400_unrelated_error_raises_retry_error(self):
         queries_seen: list[str] = []
@@ -391,7 +394,7 @@ class FetchScheduleTests(unittest.TestCase):
             payload = json.loads((body or b"{}").decode("utf-8"))
             q = payload["query"]
             if payload.get("operationName") == "EpisodeDetail":
-                if "program { id title }" in q:
+                if "program { id title description }" in q:
                     return 200, {"errors": [{"message": "Cannot query field 'program'"}]}, {}
                 return 200, {"data": {"node": {"id": gid, "title": "Ep", "liveStreamings": []}}}, {}
             schedule_queries.append(q)
@@ -401,7 +404,144 @@ class FetchScheduleTests(unittest.TestCase):
         client.lookup_episode("18326")
         client.fetch_schedule()
         self.assertEqual(len(schedule_queries), 1)
-        self.assertIn("program { id title }", schedule_queries[0])
+        self.assertIn("program { id title description }", schedule_queries[0])
+
+    def test_description_only_rejection_preserves_program_and_cast_with_ttl(self):
+        gid_live = episode_gid(18326)
+        queries_seen: list[str] = []
+        fake_now = [2000.0]
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            if "description" in q:
+                return 200, {
+                    "errors": [{"message": "Cannot query field 'description' on type 'Episode'."}]
+                }, {}
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "#32 テスト",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "program": {"id": _program_gid(10513), "title": "ピリッとやぶちゃん飯"},
+                                    "teachers": [{"name": "薮島朱音"}],
+                                    "liveStreamings": [],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {"edges": []},
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        with patch("recorder.api.time.monotonic", side_effect=lambda: fake_now[0]):
+            eps1, _ = client.fetch_schedule()
+            self.assertEqual(len(queries_seen), 2)
+            self.assertIn("description", queries_seen[0])
+            self.assertNotIn("description", queries_seen[1])
+            self.assertIn("program { id title }", queries_seen[1])
+            self.assertEqual(eps1[0].series, "ピリッとやぶちゃん飯")
+            self.assertEqual(eps1[0].cast, "薮島朱音")
+            self.assertEqual(eps1[0].description, "")
+
+            # Within TTL: goes straight to no-desc program-preserving query (1 request)
+            fake_now[0] = 2200.0
+            eps2, _ = client.fetch_schedule()
+            self.assertEqual(len(queries_seen), 3)
+            self.assertNotIn("description", queries_seen[2])
+            self.assertIn("program { id title }", queries_seen[2])
+            self.assertEqual(eps2[0].series, "ピリッとやぶちゃん飯")
+
+            # After TTL: retries full query with description
+            fake_now[0] = 2601.0
+            client.fetch_schedule()
+            self.assertEqual(len(queries_seen), 5)
+            self.assertIn("description", queries_seen[3])
+            self.assertNotIn("description", queries_seen[4])
+            self.assertIn("program { id title }", queries_seen[4])
+
+    def test_unrelated_error_mentioning_field_description_does_not_degrade(self):
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            return 200, {"errors": [{"message": "rate limit exceeded for field description"}]}, {}
+
+        client = _make_client(fake_json)
+        with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
+            client.fetch_schedule()
+        self.assertEqual(len(queries_seen), 1)
+        with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
+            client.fetch_schedule()
+        self.assertEqual(len(queries_seen), 2)
+        self.assertIn("description", queries_seen[1])
+
+    def test_description_strips_lone_surrogates_and_bidi_controls_for_db_insert(self):
+        import tempfile
+        from pathlib import Path
+        from recorder.db import AppDB
+
+        gid_live = episode_gid(18326)
+        gid_sched = episode_gid(18350)
+
+        def fake_json(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "Surrogate Ep",
+                                    "description": "ok\ud800bad\u202e\u2066line1\u2028line2\u2029line3",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "liveStreamings": [],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_sched,
+                                    "title": "Surrogate Fallback Ep",
+                                    "description": "\ud800\u202e   ",
+                                    "startsAt": "2026-06-02T11:00:00Z",
+                                    "program": {"id": "10601", "title": "Series", "description": "官方\udfff简介"},
+                                }
+                            }
+                        ]
+                    },
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        eps, _ = client.fetch_schedule()
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(by_eid["18326"].description, "okbadline1\nline2\nline3")
+        self.assertEqual(by_eid["18350"].description, "官方简介")
+
+        with tempfile.TemporaryDirectory() as td:
+            db = AppDB(Path(td) / "app.sqlite")
+            try:
+                db.upsert_schedule_batch(eps)
+                ep1 = db.get_episode("18326")
+                ep2 = db.get_episode("18350")
+                self.assertIsNotNone(ep1)
+                self.assertIsNotNone(ep2)
+                self.assertEqual(ep1["description"], "okbadline1\nline2\nline3")
+                self.assertEqual(ep2["description"], "官方简介")
+            finally:
+                db.close()
 
 
 class LookupEpisodeTests(unittest.TestCase):

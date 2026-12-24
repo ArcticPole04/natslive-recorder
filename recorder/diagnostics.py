@@ -451,10 +451,10 @@ def _check_database(
                 return (
                     CheckItem(
                         key="database",
-                        label="本地数据库与排期同步",
+                        label="节目表与本地记录",
                         status="fail",
-                        summary="本地数据库无法读取",
-                        hint="请检查数据目录权限或关闭占用数据库的进程后重试",
+                        summary="本地记录文件无法读取",
+                        hint="请检查数据目录权限或关闭占用程序后重试",
                         detail=redact(str(exc))[:160],
                     ),
                     tech,
@@ -463,9 +463,9 @@ def _check_database(
             return (
                 CheckItem(
                     key="database",
-                    label="本地数据库与排期同步",
+                    label="节目表与本地记录",
                     status="warn",
-                    summary="最近一次排期同步失败",
+                    summary="最近一次获取节目表失败",
                     hint="请检查网络或稍后重试刷新节目表",
                     detail=redacted_sync_err,
                 ),
@@ -474,9 +474,9 @@ def _check_database(
         return (
             CheckItem(
                 key="database",
-                label="本地数据库与排期同步",
+                label="节目表与本地记录",
                 status="ok",
-                summary="数据库可读（未执行写入探测）",
+                summary="本地记录可读（未执行写入探测）",
                 hint="",
                 detail="read_probe=ok,write_probe=skipped",
             ),
@@ -502,10 +502,10 @@ def _check_database(
             return (
                 CheckItem(
                     key="database",
-                    label="本地数据库与排期同步",
+                    label="节目表与本地记录",
                     status="fail",
-                    summary="本地数据库写入异常",
-                    hint="请检查数据目录权限或关闭占用数据库的进程后重试",
+                    summary="本地记录文件写入异常",
+                    hint="请检查数据目录权限或关闭占用程序后重试",
                     detail=redact(str(exc))[:160],
                 ),
                 tech,
@@ -521,21 +521,21 @@ def _check_database(
         return (
             CheckItem(
                 key="database",
-                label="本地数据库与排期同步",
+                label="节目表与本地记录",
                 status="warn",
-                summary="最近一次排期同步失败",
+                summary="最近一次获取节目表失败",
                 hint="请检查网络或稍后重试刷新节目表",
                 detail=redacted_sync_err,
             ),
             tech,
         )
 
-    summary = "数据库可写且状态正常" if tech["db_writable"] is True else "数据库尚未初始化，状态正常"
+    summary = "本地记录正常" if tech["db_writable"] is True else "本地记录尚未初始化，状态正常"
     detail = "writable=True" if tech["db_writable"] is True else "not_initialized"
     return (
         CheckItem(
             key="database",
-            label="本地数据库与排期同步",
+            label="节目表与本地记录",
             status="ok",
             summary=summary,
             hint="",

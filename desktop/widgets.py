@@ -43,7 +43,7 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("warning", "person_question", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("等待回放", "等待补全"),
+        ("等待回放", "等待补全", "等待补录"),
         StatusSpec("warning", "clock", False, "st-warning", "st-warning-tint"),
     ),
     (
@@ -59,11 +59,15 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("success", "checkmark_circle", False, "st-success", "st-success-tint"),
     ),
     (
+        ("可补录回放",),
+        StatusSpec("info", "film", False, "st-info", "st-info-tint"),
+    ),
+    (
         ("已预约", "待开播"),
         StatusSpec("info", "calendar", False, "st-info", "st-info-tint"),
     ),
     (
-        ("已取消",),
+        ("已取消", "已结束"),
         StatusSpec("neutral", "subtract_circle", False, "st-neutral", "st-neutral-tint"),
     ),
     (

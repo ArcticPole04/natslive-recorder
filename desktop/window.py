@@ -99,7 +99,8 @@ def _format_notice_local_time(value: object, *, short: bool = False) -> str:
 def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> str:
     states = {str(j.get("state") or "") for j in jobs}
     if "RUNNING" in states:
-        return "录制中"
+        running_modes = {str(j.get("mode") or "") for j in jobs if j.get("state") == "RUNNING"}
+        return "补录中" if running_modes == {"vod"} else "录制中"
     if ep.get("is_live") and "BOOKED" in states:
         return "直播中 · 已预约"
     if ep.get("is_live"):
@@ -107,7 +108,8 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
     if "HEALING_WAIT" in states:
         return "等待回放补全"
     if "BOOKED" in states:
-        return "已预约"
+        booked_modes = {str(j.get("mode") or "") for j in jobs if j.get("state") == "BOOKED"}
+        return "等待补录" if booked_modes == {"vod"} else "已预约"
     if "INTERRUPTED" in states:
         return "待确认"
     if artifacts:
@@ -121,6 +123,8 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
         return "失败"
     if "CANCELLED" in states:
         return "已取消"
+    if _is_past_episode(ep, int(time.time())):
+        return "可补录回放" if ep.get("has_archive") else "已结束"
     return "待开播"
 
 
@@ -236,13 +240,31 @@ class Window(W.QMainWindow):
         self.auth_btn = widgets.button("待接入账号", self._open_auth_dialog, "auth_pill")
         ab_lay.addWidget(self.auth_btn)
 
-        self.diag_btn = widgets.button("环境自检", self._open_diagnostics_dialog)
+        self.diag_btn = W.QPushButton()
+        self.diag_btn.setObjectName("icon_btn")
+        self.diag_btn.setFixedSize(32, 32)
+        self.diag_btn.setToolTip("环境自检")
+        self.diag_btn.setAccessibleName("环境自检")
+        self.diag_btn.setCursor(C.Qt.PointingHandCursor)
+        self.diag_btn.clicked.connect(self._open_diagnostics_dialog)
         ab_lay.addWidget(self.diag_btn)
 
-        self.library_btn = widgets.button("成片与存储", self._open_library_dialog)
+        self.library_btn = W.QPushButton()
+        self.library_btn.setObjectName("icon_btn")
+        self.library_btn.setFixedSize(32, 32)
+        self.library_btn.setToolTip("成片与存储")
+        self.library_btn.setAccessibleName("成片与存储")
+        self.library_btn.setCursor(C.Qt.PointingHandCursor)
+        self.library_btn.clicked.connect(self._open_library_dialog)
         ab_lay.addWidget(self.library_btn)
 
-        self.settings_btn = widgets.button("设置", self._open_settings_dialog)
+        self.settings_btn = W.QPushButton()
+        self.settings_btn.setObjectName("icon_btn")
+        self.settings_btn.setFixedSize(32, 32)
+        self.settings_btn.setToolTip("设置")
+        self.settings_btn.setAccessibleName("设置")
+        self.settings_btn.setCursor(C.Qt.PointingHandCursor)
+        self.settings_btn.clicked.connect(self._open_settings_dialog)
         ab_lay.addWidget(self.settings_btn)
 
         self.theme_btn = W.QPushButton()
@@ -288,19 +310,28 @@ class Window(W.QMainWindow):
         self.only_follows_chk.toggled.connect(lambda _c: self.render())
         tb_lay.addWidget(self.only_follows_chk)
 
-        self.follow_btn = widgets.button("关注出演者", self._follow_current)
+        self.follow_btn = widgets.button("关注", self._follow_current)
+        self.follow_btn.setToolTip("关注当前节目出演者")
         tb_lay.addWidget(self.follow_btn)
 
         self.unfollow_btn = widgets.button("取消关注", self._unfollow_current)
+        self.unfollow_btn.setToolTip("取消关注当前节目出演者")
         tb_lay.addWidget(self.unfollow_btn)
 
         self.mark_read_btn = widgets.button("全部已读", self._mark_all_read)
         tb_lay.addWidget(self.mark_read_btn)
 
-        self.refresh_btn = widgets.button("刷新节目表", self._refresh_schedule)
+        self.refresh_btn = W.QPushButton()
+        self.refresh_btn.setObjectName("icon_btn")
+        self.refresh_btn.setFixedSize(32, 32)
+        self.refresh_btn.setToolTip("刷新节目表")
+        self.refresh_btn.setAccessibleName("刷新节目表")
+        self.refresh_btn.setCursor(C.Qt.PointingHandCursor)
+        self.refresh_btn.clicked.connect(self._refresh_schedule)
         tb_lay.addWidget(self.refresh_btn)
 
-        self.add_btn = widgets.button("按场次号添加…", self._open_add_episode_dialog, "primary")
+        self.add_btn = widgets.button("添加", self._open_add_episode_dialog, "primary")
+        self.add_btn.setToolTip("按场次号 / 链接 / GID 添加场次")
         tb_lay.addWidget(self.add_btn)
         outer.addWidget(toolbar)
 
@@ -367,11 +398,16 @@ class Window(W.QMainWindow):
         s_lay.addWidget(self.status_pill)
 
         series_row = W.QHBoxLayout()
-        self.series_lbl = widgets.label("", "section_title")
+        series_row.setSpacing(6)
+        self.series_lbl = widgets.label("", "section_title", wrap=True)
         series_row.addWidget(self.series_lbl, 1)
-        self.custom_folder_btn = widgets.button(
-            "自定义系列目录名…", self._edit_custom_program_folder, "subtle"
-        )
+        self.custom_folder_btn = W.QPushButton()
+        self.custom_folder_btn.setObjectName("icon_btn")
+        self.custom_folder_btn.setFixedSize(28, 28)
+        self.custom_folder_btn.setToolTip("自定义系列目录名")
+        self.custom_folder_btn.setAccessibleName("自定义系列目录名")
+        self.custom_folder_btn.setCursor(C.Qt.PointingHandCursor)
+        self.custom_folder_btn.clicked.connect(self._edit_custom_program_folder)
         series_row.addWidget(self.custom_folder_btn)
         s_lay.addLayout(series_row)
 
@@ -399,7 +435,8 @@ class Window(W.QMainWindow):
         bg_lay.setContentsMargins(0, 0, 0, 0)
         bg_lay.setSpacing(8)
         bg_lay.addWidget(widgets.Divider())
-        bg_lay.addWidget(widgets.label("预约配置", "section_title"))
+        self.booking_title_lbl = widgets.label("录制配置", "section_title")
+        bg_lay.addWidget(self.booking_title_lbl)
 
         mode_row = W.QHBoxLayout()
         mode_row.addWidget(widgets.label("录制模式", "muted"))
@@ -413,6 +450,7 @@ class Window(W.QMainWindow):
         ):
             self.mode_box.addItem(text, val)
         self.mode_box.setMinimumWidth(160)
+        self.mode_box.currentIndexChanged.connect(lambda _idx: self._sync_booking_action_labels())
         mode_row.addWidget(self.mode_box)
         bg_lay.addLayout(mode_row)
 
@@ -573,14 +611,20 @@ class Window(W.QMainWindow):
         self.monitor_bar.refresh_icons()
         self.empty_state.refresh_icons()
         self.refresh_btn.setIcon(
-            icons.icon("arrow_clockwise", 14, color="text-secondary", mode=mode)
+            icons.icon("arrow_clockwise", 16, color="text-secondary", mode=mode)
+        )
+        self.add_btn.setIcon(
+            icons.icon("add", 14, color="text-on-brand", mode=mode)
         )
         self.settings_btn.setIcon(
-            icons.icon("settings", 14, color="text-secondary", mode=mode)
+            icons.icon("settings", 16, color="text-secondary", mode=mode)
         )
-        self.diag_btn.setIcon(icons.icon("wrench", 14, color="text-secondary", mode=mode))
+        self.diag_btn.setIcon(icons.icon("wrench", 16, color="text-secondary", mode=mode))
         self.library_btn.setIcon(
-            icons.icon("film", 14, color="text-secondary", mode=mode)
+            icons.icon("film", 16, color="text-secondary", mode=mode)
+        )
+        self.custom_folder_btn.setIcon(
+            icons.icon("edit", 15, color="text-secondary", mode=mode)
         )
 
     def _toggle_theme(self, _checked: bool = False) -> None:
@@ -1150,12 +1194,19 @@ class Window(W.QMainWindow):
             r_ov = ref_job.get("max_runtime_override")
             ri = self.runtime_override_combo.findData(r_ov)
             self.runtime_override_combo.setCurrentIndex(ri if ri >= 0 else 0)
-            self.cancel_btn.setText(
-                "停止录制" if any(j.get("state") == "RUNNING" for j in active_jobs) else "取消预约"
-            )
+            is_running = any(j.get("state") == "RUNNING" for j in active_jobs)
+            all_vod = all(str(j.get("mode") or "") == "vod" for j in active_jobs)
+            if is_running:
+                self.cancel_btn.setText("停止录制")
+            elif all_vod:
+                self.cancel_btn.setText("取消补录")
+            else:
+                self.cancel_btn.setText("取消预约")
             self.cancel_btn.setVisible(True)
         else:
+            self.mode_box.blockSignals(True)
             self.mode_box.setCurrentIndex(0)
+            self.mode_box.blockSignals(False)
             self.cancel_btn.setVisible(False)
 
         controls_enabled = not fully_locked
@@ -1165,15 +1216,7 @@ class Window(W.QMainWindow):
         self.quality_override_combo.setEnabled(controls_enabled)
         self.runtime_override_combo.setEnabled(controls_enabled)
         self.book_btn.setEnabled(controls_enabled)
-        if fully_locked:
-            has_running = any(j.get("state") == "RUNNING" for j in locked_jobs)
-            self.book_btn.setText(
-                "录制进行中（不可修改）" if has_running else "等待回放补全（不可修改）"
-            )
-        elif active_jobs:
-            self.book_btn.setText("保存设置")
-        else:
-            self.book_btn.setText("预约录制")
+        self._sync_booking_action_labels(ep=ep, active_jobs=active_jobs, locked_jobs=locked_jobs, fully_locked=fully_locked)
         self.book_btn.setVisible(True)
 
         # Live watch button
@@ -1218,6 +1261,62 @@ class Window(W.QMainWindow):
             return "vod"
         return "live"
 
+    def _sync_booking_action_labels(
+        self,
+        *,
+        ep: dict | None = None,
+        active_jobs: list[dict] | None = None,
+        locked_jobs: list[dict] | None = None,
+        fully_locked: bool | None = None,
+    ) -> None:
+        if ep is None:
+            ep = self.backend.get_episode(self.key) if self.key else None
+        if ep is None:
+            return
+        if active_jobs is None:
+            ep_jobs = self.backend.jobs_for_episode(self.key)
+            active_jobs = [
+                j for j in ep_jobs if j.get("state") in ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
+            ]
+        if locked_jobs is None:
+            locked_jobs = [j for j in active_jobs if j.get("state") in ("RUNNING", "HEALING_WAIT")]
+        if fully_locked is None:
+            booked_jobs = [j for j in active_jobs if j.get("state") == "BOOKED"]
+            fully_locked = bool(locked_jobs) and not booked_jobs
+
+        eff_mode = self._resolve_booking_mode(ep)
+        is_vod = eff_mode == "vod"
+        is_ended_no_archive = (
+            not is_vod
+            and not ep.get("is_live")
+            and _is_past_episode(ep, int(time.time()))
+        )
+        self.auto_replay_chk.setVisible(not is_vod and not is_ended_no_archive)
+        if is_vod:
+            self.booking_title_lbl.setText("回放补录配置")
+        elif is_ended_no_archive:
+            self.booking_title_lbl.setText("录制配置")
+        elif ep.get("is_live"):
+            self.booking_title_lbl.setText("直播录制配置")
+        else:
+            self.booking_title_lbl.setText("预约录制配置")
+
+        if fully_locked:
+            has_running = any(j.get("state") == "RUNNING" for j in locked_jobs)
+            self.book_btn.setText(
+                "录制进行中（不可修改）" if has_running else "等待回放补全（不可修改）"
+            )
+        elif active_jobs:
+            self.book_btn.setText("保存设置")
+        elif is_vod:
+            self.book_btn.setText("开始补录回放")
+        elif is_ended_no_archive:
+            self.book_btn.setText("开始录制")
+        elif ep.get("is_live"):
+            self.book_btn.setText("立即录制直播")
+        else:
+            self.book_btn.setText("预约录制")
+
     def _book_selected(self, _checked: bool = False) -> None:
         if not self.key:
             return
@@ -1240,18 +1339,24 @@ class Window(W.QMainWindow):
                 max_runtime_override=self.runtime_override_combo.currentData(),
             )
         except Exception as exc:
-            self.status.setText(f"预约失败：{exc}")
+            err_prefix = "发起补录失败" if mode == "vod" else "预约失败"
+            self.status.setText(f"{err_prefix}：{exc}")
             return
         if isinstance(res, dict) and res.get("updated") is False:
-            self.status.setText("任务已进入录制或补全阶段，无法修改预约设置。")
+            self.status.setText("任务已进入录制或补全阶段，无法修改录制设置。")
             self.render()
             return
         cancelled = list(res.get("cancelled") or []) if isinstance(res, dict) else []
         if cancelled:
-            self.status.setText(f"已更新预约设置，并取消 {len(cancelled)} 项旧机位预约。")
+            self.status.setText(f"已更新录制设置，并取消 {len(cancelled)} 项旧机位任务。")
+        elif mode == "vod":
+            self.status.setText("已加入回放补录队列。")
+        elif ep.get("is_live"):
+            self.status.setText("已加入直播录制队列。")
+        elif _is_past_episode(ep, int(time.time())):
+            self.status.setText("已加入录制队列。")
         else:
-            mode_lbl = "回放补录" if mode == "vod" else "直播录制"
-            self.status.setText(f"已保存预约设置（{mode_lbl}）。")
+            self.status.setText("已保存预约设置（直播录制）。")
         self.render()
 
     def _cancel_selected(self, _checked: bool = False) -> None:

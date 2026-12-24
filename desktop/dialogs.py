@@ -691,6 +691,14 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     bundle = str(report.get("bundle") or "")
     has_fail = any(str(c.get("status") or "").lower() == "fail" for c in checks)
     has_warn = any(str(c.get("status") or "").lower() == "warn" for c in checks)
+    # Hide internal technical runtime check ("database") from primary cards when healthy;
+    # full technical metrics always remain inside the collapsed technical details & bundle.
+    visible_checks = [
+        c
+        for c in checks
+        if str(c.get("key") or "") != "database"
+        or str(c.get("status") or "").lower() != "ok"
+    ]
 
     if has_fail:
         verdict = "存在必选问题"
@@ -724,7 +732,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     content_lay.addWidget(banner)
 
     cards: list[W.QFrame] = []
-    for item in checks:
+    for item in visible_checks:
         card = _make_check_card(item)
         card.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
         cards.append(card)
