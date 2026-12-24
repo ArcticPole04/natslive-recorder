@@ -76,7 +76,7 @@ class AuthManager:
     def exists(self) -> bool:
         return self.auth_path.is_file()
 
-    def load(self, *, reload: bool = False) -> TokenManager:
+    def load(self, *, reload: bool = False, harden_acl: bool = True) -> TokenManager:
         with self._lock:
             if self._manager is None or reload:
                 self._manager = TokenManager.from_file(
@@ -84,6 +84,7 @@ class AuthManager:
                     self.securetoken_url,
                     refresh_margin_s=self.refresh_margin_s,
                     transport=self._transport,
+                    harden_acl=harden_acl,
                 )
             return self._manager
 

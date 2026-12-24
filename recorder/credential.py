@@ -135,7 +135,7 @@ class TokenManager:
     def from_file(cls, path: str | Path, securetoken_url: str,
                   refresh_margin_s: int = 600, transport: Transport | None = None,
                   logger=None, max_refresh_attempts: int = 5, backoff_base_s: float = 1.0,
-                  backoff_cap_s: float = 8.0) -> "TokenManager":
+                  backoff_cap_s: float = 8.0, *, harden_acl: bool = True) -> "TokenManager":
         p = Path(path)
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
@@ -161,7 +161,8 @@ class TokenManager:
                       max_refresh_attempts=max_refresh_attempts, backoff_base_s=backoff_base_s,
                       backoff_cap_s=backoff_cap_s)
         manager._file_backed = True
-        manager._harden_existing_acl()
+        if harden_acl:
+            manager._harden_existing_acl()
         return manager
 
     def _harden_existing_acl(self) -> None:

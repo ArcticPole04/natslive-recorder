@@ -35,6 +35,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_STAGING_DIR_NAME = ".natslive_staging"
+_STAGING_FILE_RE = re.compile(r"^[0-9a-f]{32}\.ts$")
 _ATTEMPT_RE = re.compile(r"^a\d{3}$")
 _STREAM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
 _RUN_GEN_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -73,6 +75,9 @@ class WatchStream:
     run_dir: Path
     media_root: Path
     active: bool = True
+    staging_file: Path | None = None
+    segment_index: object | None = None
+    run_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,156 @@ def _is_link_or_reparse(path: Path) -> bool:
     except OSError:
         return True
     return False
+
+
+def _safe_staging_file(media_root: Path, staging_file: Path) -> Path | None:
+    """Re-verify the complete anchor chain media_root -> .natslive_staging -> <32hex>.ts."""
+    if not isinstance(staging_file, Path):
+        return None
+    if not _STAGING_FILE_RE.fullmatch(staging_file.name):
+        return None
+    try:
+        if _is_link_or_reparse(media_root) or not media_root.is_dir():
+            return None
+        root_res = media_root.resolve()
+        staging_dir = media_root / _STAGING_DIR_NAME
+        if _is_link_or_reparse(staging_dir) or not staging_dir.is_dir():
+            return None
+        if staging_dir.resolve() != root_res / _STAGING_DIR_NAME:
+            return None
+        if _is_link_or_reparse(staging_file) or not staging_file.is_file():
+            return None
+        expected = root_res / _STAGING_DIR_NAME / staging_file.name
+        resolved = staging_file.resolve()
+        if resolved != expected:
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _is_v2_stream(stream: WatchStream) -> bool:
+    return stream.staging_file is not None and stream.segment_index is not None
+
+
+def _staging_run_gen(
+    anchored_staging: Path,
+    *,
+    run_token: str = "",
+    segment_index: object | None = None,
+) -> str:
+    if run_token:
+        material = f"{anchored_staging}|{run_token}"
+    else:
+        try:
+            st = anchored_staging.stat()
+            ino = st.st_ino
+            ctime_ns = st.st_ctime_ns
+        except OSError:
+            ino = 0
+            ctime_ns = 0
+        idx_id = id(segment_index) if segment_index is not None else 0
+        material = f"{anchored_staging}|{idx_id}|{ino}|{ctime_ns}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
+
+
+def _seg_to_entry(idx: int, seg: object, fallback_dur: float) -> SegmentEntry | None:
+    seq = getattr(seg, "seq", None)
+    byte_offset = getattr(seg, "byte_offset", None)
+    byte_len = getattr(seg, "byte_len", None)
+    duration = getattr(seg, "duration", None)
+    discontinuity = bool(getattr(seg, "discontinuity", False))
+    if type(seq) is not int or seq < 0:
+        return None
+    if type(byte_offset) is not int or byte_offset < 0:
+        return None
+    if type(byte_len) is not int or byte_len <= 0:
+        return None
+    if (
+        isinstance(duration, (int, float))
+        and not isinstance(duration, bool)
+        and math.isfinite(duration)
+        and duration > 0
+    ):
+        dur = float(duration)
+    else:
+        dur = fallback_dur
+    return SegmentEntry(
+        attempt="v2",
+        index=idx,
+        seq=seq,
+        start=byte_offset,
+        size=byte_len,
+        duration=dur,
+        epoch=0,
+        discontinuity=discontinuity,
+        pdt=None,
+    )
+
+
+def _snapshot_v2_index(
+    stream: WatchStream,
+    staging_path: Path,
+) -> tuple[list[SegmentEntry], bool, float, int]:
+    """Read a V2 duck-typed segment_index snapshot without touching events.jsonl."""
+    seg_index = stream.segment_index
+    if seg_index is None:
+        return [], True, _DEFAULT_SEG_DURATION_S, 0
+    try:
+        ts_size = staging_path.stat().st_size
+    except OSError:
+        ts_size = 0
+    try:
+        raw_segs, ended, target_dur = seg_index.snapshot()  # type: ignore[union-attr]
+    except Exception:
+        return [], False, _DEFAULT_SEG_DURATION_S, ts_size
+    eff_target = (
+        float(target_dur)
+        if isinstance(target_dur, (int, float))
+        and not isinstance(target_dur, bool)
+        and math.isfinite(target_dur)
+        and target_dur > 0
+        else _DEFAULT_SEG_DURATION_S
+    )
+    entries: list[SegmentEntry] = []
+    for idx, seg in enumerate(raw_segs):
+        entry = _seg_to_entry(idx, seg, eff_target)
+        if entry is None:
+            continue
+        if entry.start + entry.size <= ts_size:
+            entries.append(entry)
+    return entries, bool(ended), eff_target, ts_size
+
+
+def _get_v2_segment(
+    stream: WatchStream,
+    staging_path: Path,
+    index: int,
+) -> SegmentEntry | None:
+    if index < 0 or stream.segment_index is None:
+        return None
+    try:
+        ts_size = staging_path.stat().st_size
+    except OSError:
+        return None
+    try:
+        raw_segs, _ended, target_dur = stream.segment_index.snapshot()  # type: ignore[union-attr]
+    except Exception:
+        return None
+    if index >= len(raw_segs):
+        return None
+    eff_target = (
+        float(target_dur)
+        if isinstance(target_dur, (int, float))
+        and not isinstance(target_dur, bool)
+        and math.isfinite(target_dur)
+        and target_dur > 0
+        else _DEFAULT_SEG_DURATION_S
+    )
+    entry = _seg_to_entry(index, raw_segs[index], eff_target)
+    if entry is None or entry.start + entry.size > ts_size:
+        return None
+    return entry
 
 
 def _safe_run_dir(media_root: Path, run_dir: Path) -> Path | None:
@@ -742,6 +897,9 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
         if stream is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b"Stream Not Found", "text/plain; charset=utf-8", head_only=head_only)
             return
+        if _is_v2_stream(stream):
+            self._dispatch_v2_stream(owner, sid, stream, parts, query, head_only=head_only)
+            return
         run_dir = _safe_run_dir(stream.media_root, stream.run_dir)
         if run_dir is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b"Run Unavailable", "text/plain; charset=utf-8", head_only=head_only)
@@ -786,10 +944,15 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
             if not (_RUN_GEN_RE.fullmatch(req_gen) and hmac.compare_digest(req_gen, run_gen)):
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"Stale Run Generation", "text/plain; charset=utf-8", head_only=head_only)
                 return
-            if not idx_str.isdigit():
+            if not (idx_str.isascii() and idx_str.isdigit()) or len(idx_str) > 10:
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"Invalid Segment", "text/plain; charset=utf-8", head_only=head_only)
                 return
-            found = owner.cache.get_segment(stream.media_root, run_dir, attempt, int(idx_str))
+            try:
+                idx = int(idx_str)
+            except ValueError:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Invalid Segment", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            found = owner.cache.get_segment(stream.media_root, run_dir, attempt, idx)
             if found is None:
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"Segment Not Found", "text/plain; charset=utf-8", head_only=head_only)
                 return
@@ -808,26 +971,115 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
 
         self._send_bytes(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
 
-    def _serve_segment_slice(
+    def _dispatch_v2_stream(
         self,
-        media_root: Path,
-        run_dir: Path,
-        attempt: str,
+        owner: LiveWatchServer,
+        sid: str,
+        stream: WatchStream,
+        parts: list[str],
+        query: dict[str, list[str]],
+        *,
+        head_only: bool,
+    ) -> None:
+        assert stream.staging_file is not None
+        staging_path = _safe_staging_file(stream.media_root, stream.staging_file)
+        if staging_path is None:
+            self._send_bytes(HTTPStatus.NOT_FOUND, b"Staging Unavailable", "text/plain; charset=utf-8", head_only=head_only)
+            return
+        run_gen = _staging_run_gen(
+            staging_path,
+            run_token=stream.run_token,
+            segment_index=stream.segment_index,
+        )
+
+        if len(parts) == 3 and parts[2] == "live.m3u8":
+            segments, ended, target_dur, _total_bytes = _snapshot_v2_index(stream, staging_path)
+            is_active = bool(stream.active and not ended)
+            if not segments:
+                if is_active:
+                    self._send_bytes(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        b"Waiting for first segment",
+                        "text/plain; charset=utf-8",
+                        extra={"Retry-After": "1"},
+                        head_only=head_only,
+                    )
+                else:
+                    self._send_bytes(
+                        HTTPStatus.NOT_FOUND,
+                        b"No HLS segments",
+                        "text/plain; charset=utf-8",
+                        head_only=head_only,
+                    )
+                return
+            m3u8 = render_hls_playlist(
+                segments, target_dur, active=is_active, run_gen=run_gen
+            ).encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                m3u8,
+                "application/vnd.apple.mpegurl; charset=utf-8",
+                cache_control="no-store",
+                head_only=head_only,
+            )
+            return
+
+        if len(parts) == 6 and parts[2] == "seg" and parts[5].endswith(".ts"):
+            req_gen = parts[3]
+            attempt = parts[4]
+            idx_str = parts[5][:-3]
+            if not (_RUN_GEN_RE.fullmatch(req_gen) and hmac.compare_digest(req_gen, run_gen)):
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Stale Run Generation", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            if attempt != "v2" or not (idx_str.isascii() and idx_str.isdigit()) or len(idx_str) > 10:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Invalid Segment", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            try:
+                idx = int(idx_str)
+            except ValueError:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Invalid Segment", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            seg = _get_v2_segment(stream, staging_path, idx)
+            if seg is None:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Segment Not Found", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            self._serve_file_slice(
+                lambda: _safe_staging_file(stream.media_root, stream.staging_file),  # type: ignore[arg-type]
+                seg.start,
+                seg.size,
+                head_only=head_only,
+                cache_control="no-store",
+            )
+            return
+
+        if len(parts) == 3 and parts[2] == "live.ts":
+            from_mode = (query.get("from") or ["live"])[0].strip().lower()
+            if from_mode not in ("live", "start"):
+                from_mode = "live"
+            self._serve_v2_live_ts(owner, sid, stream, staging_path, from_mode=from_mode, head_only=head_only)
+            return
+
+        self._send_bytes(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
+
+    def _serve_file_slice(
+        self,
+        path_resolver: Callable[[], Path | None],
         start: int,
         size: int,
         *,
         head_only: bool,
+        cache_control: str = "private, max-age=3600",
     ) -> None:
-        """Read segment bytes into memory and close capture.ts BEFORE sending HTTP 200."""
-        if size <= 0 or size > _MAX_SEGMENT_BYTES:
+        """Read segment bytes into memory and close the file handle BEFORE sending HTTP 200."""
+        if start < 0 or size <= 0 or size > _MAX_SEGMENT_BYTES:
             self._send_bytes(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                b"Segment Too Large",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE if size > _MAX_SEGMENT_BYTES else HTTPStatus.BAD_REQUEST,
+                b"Segment Too Large" if size > _MAX_SEGMENT_BYTES else b"Invalid Segment Range",
                 "text/plain; charset=utf-8",
                 head_only=head_only,
             )
             return
-        ts_path = _resolve_anchored_attempt_file(media_root, run_dir, attempt, "capture.ts")
+        ts_path = path_resolver()
         if ts_path is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b"Segment Unavailable", "text/plain; charset=utf-8", head_only=head_only)
             return
@@ -843,7 +1095,7 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
             self._send_common_headers(
                 "video/mp2t",
                 content_length=size,
-                cache_control="private, max-age=3600",
+                cache_control=cache_control,
             )
             return
 
@@ -880,10 +1132,157 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 data,
                 "video/mp2t",
-                cache_control="private, max-age=3600",
+                cache_control=cache_control,
             )
         finally:
             owner._segment_sem.release()
+
+    def _serve_segment_slice(
+        self,
+        media_root: Path,
+        run_dir: Path,
+        attempt: str,
+        start: int,
+        size: int,
+        *,
+        head_only: bool,
+    ) -> None:
+        self._serve_file_slice(
+            lambda: _resolve_anchored_attempt_file(media_root, run_dir, attempt, "capture.ts"),
+            start,
+            size,
+            head_only=head_only,
+        )
+
+    def _pick_v2_initial_cursor(
+        self,
+        stream: WatchStream,
+        staging_path: Path,
+        from_mode: str,
+    ) -> int | None:
+        try:
+            st_size = staging_path.stat().st_size
+        except OSError:
+            return None
+        if st_size <= 0:
+            return None
+        if from_mode == "start":
+            return 0
+        segments, _ended, _td, _tb = _snapshot_v2_index(stream, staging_path)
+        if segments:
+            anchor = segments[-2] if len(segments) >= 2 else segments[-1]
+            return anchor.start
+        approx = max(0, st_size - _LIVE_TAIL_FALLBACK_BYTES)
+        return find_ts_sync_offset(staging_path, approx)
+
+    def _serve_v2_live_ts(
+        self,
+        owner: LiveWatchServer,
+        sid: str,
+        stream: WatchStream,
+        staging_path: Path,
+        *,
+        from_mode: str,
+        head_only: bool,
+    ) -> None:
+        cur_media = stream.media_root
+        assert stream.staging_file is not None
+        cur_staging_req = stream.staging_file
+        cur_staging = staging_path
+        pos = self._pick_v2_initial_cursor(stream, cur_staging, from_mode)
+        if pos is None and not head_only:
+            wait_until = time.monotonic() + 3.0
+            while pos is None and not owner.stop_event.is_set() and time.monotonic() < wait_until:
+                live_s = owner.get_stream(sid)
+                if not live_s:
+                    break
+                if _is_v2_stream(live_s):
+                    assert live_s.staging_file is not None
+                    next_p = _safe_staging_file(live_s.media_root, live_s.staging_file)
+                    if next_p is not None:
+                        cur_media, cur_staging_req, cur_staging = live_s.media_root, live_s.staging_file, next_p
+                    _segs, ended, _td, _tb = _snapshot_v2_index(live_s, cur_staging)
+                    if not (live_s.active and not ended):
+                        break
+                    pos = self._pick_v2_initial_cursor(live_s, cur_staging, from_mode)
+                elif not live_s.active:
+                    break
+                if pos is None:
+                    owner.stop_event.wait(0.15)
+        if pos is None:
+            live_s = owner.get_stream(sid)
+            still_active = False
+            if live_s and _is_v2_stream(live_s):
+                _segs, ended, _td, _tb = _snapshot_v2_index(live_s, cur_staging)
+                still_active = bool(live_s.active and not ended)
+            if still_active:
+                self._send_bytes(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    b"Waiting for staging ts",
+                    "text/plain; charset=utf-8",
+                    extra={"Retry-After": "1"},
+                    head_only=head_only,
+                )
+            else:
+                self._send_bytes(
+                    HTTPStatus.NOT_FOUND,
+                    b"No staging ts",
+                    "text/plain; charset=utf-8",
+                    head_only=head_only,
+                )
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self._send_common_headers("video/mp2t", content_length=None, cache_control="no-store")
+        if head_only:
+            return
+
+        idle_since: float | None = None
+        while not owner.stop_event.is_set():
+            ts_path = _safe_staging_file(cur_media, cur_staging_req)
+            chunk = b""
+            if ts_path is not None:
+                try:
+                    with ts_path.open("rb") as fh:
+                        fh.seek(pos)
+                        chunk = fh.read(_STREAM_CHUNK_BYTES)
+                except OSError:
+                    chunk = b""
+            if chunk:
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except OSError:
+                    break
+                pos += len(chunk)
+                idle_since = None
+                continue
+
+            cur_stream = owner.get_stream(sid)
+            ended = False
+            if cur_stream is not None and _is_v2_stream(cur_stream):
+                assert cur_stream.staging_file is not None
+                next_p = _safe_staging_file(cur_stream.media_root, cur_stream.staging_file)
+                if next_p is not None and next_p != cur_staging:
+                    cur_media = cur_stream.media_root
+                    cur_staging_req = cur_stream.staging_file
+                    cur_staging = next_p
+                    pos = 0
+                    idle_since = None
+                    continue
+                if cur_stream.segment_index is not None:
+                    try:
+                        _segs, ended, _td = cur_stream.segment_index.snapshot()  # type: ignore[union-attr]
+                    except Exception:
+                        ended = False
+
+            is_active = bool(cur_stream and cur_stream.active and not ended)
+            if not is_active:
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since >= 0.4:
+                    break
+            owner.stop_event.wait(0.15)
 
     def _pick_initial_ts_cursor(
         self,
@@ -1133,6 +1532,37 @@ class LiveWatchServer:
         out = []
         valid_runs: set[str] = set()
         for s in self._current_streams():
+            if _is_v2_stream(s):
+                assert s.staging_file is not None
+                staging_path = _safe_staging_file(s.media_root, s.staging_file)
+                if staging_path is None:
+                    continue
+                run_gen = _staging_run_gen(
+                    staging_path,
+                    run_token=s.run_token,
+                    segment_index=s.segment_index,
+                )
+                segments, ended, _td, total_bytes = _snapshot_v2_index(s, staging_path)
+                duration_s = round(sum(seg.duration for seg in segments), 2)
+                out.append(
+                    {
+                        "stream_id": s.stream_id,
+                        "run_gen": run_gen,
+                        "episode_id": s.episode_id,
+                        "title": s.title[:160],
+                        "camera": s.camera,
+                        "camera_label": s.camera_label,
+                        "active": bool(s.active and not ended),
+                        "segment_count": len(segments),
+                        "duration_s": duration_s,
+                        "live_bytes": total_bytes,
+                        "has_hls": len(segments) > 0,
+                        "has_ts": total_bytes > 0,
+                        "hls_url": f"streams/{s.stream_id}/live.m3u8",
+                        "ts_url": f"streams/{s.stream_id}/live.ts?from=live",
+                    }
+                )
+                continue
             run_dir = _safe_run_dir(s.media_root, s.run_dir)
             if run_dir is None:
                 continue

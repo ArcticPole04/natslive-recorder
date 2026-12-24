@@ -42,7 +42,9 @@ _HEADER_SECRET_RE = re.compile(
     r"(?i)\b((?:cookie|set-cookie|authorization|x-authorization|proxy-authorization|x-goog-api-key|x-api-key)"
     r"\s*[:=]\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(access_token|id_token|refresh_token|token|signature|sig|api_key|apikey|key)\s*([=:])\s*[A-Za-z0-9_\-\.%]{8,}")
+    r"(?i)\b(access_token|id_token|refresh_token|token|signature|sig|api_key|apikey|key)"
+    r"[\"']?\s*([=:])\s*[\"']?[A-Za-z0-9_\-\.%]{8,}[\"']?"
+)
 
 
 class StorageError(RuntimeError):
@@ -488,7 +490,68 @@ class FileLock:
             self._active_tlock = None
             if active is not None:
                 active.release()
-        return False
+
+
+def move_to_recycle_bin(path: str | Path) -> None:
+    """Move a file or directory to Windows Recycle Bin via SHFileOperationW.
+
+    Never falls back to permanent deletion (unlink/rmtree). Refuses symlinks
+    and Windows junctions.
+    """
+    import ctypes
+    import sys
+
+    target = Path(path)
+    if sys.platform != "win32":
+        raise OSError("recycle bin not supported on non-Windows platform")
+    if target.is_symlink():
+        raise OSError(f"refusing to recycle symlink: {target}")
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc) and is_junc(target):
+        raise OSError(f"refusing to recycle junction: {target}")
+    try:
+        lst = os.lstat(target)
+    except FileNotFoundError:
+        raise FileNotFoundError(str(target)) from None
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if getattr(lst, "st_file_attributes", 0) & reparse_attr:
+        raise OSError(f"refusing to recycle reparse point: {target}")
+
+    import ctypes.wintypes as wt
+
+    class _SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+
+    drive = target.resolve(strict=False).anchor
+    if not drive:
+        raise OSError(f"cannot determine volume anchor for: {target}")
+    info = _SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SHQueryRecycleBinW.argtypes = [wt.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
+    shell32.SHQueryRecycleBinW.restype = wt.LONG
+    if shell32.SHQueryRecycleBinW(drive, ctypes.byref(info)) != 0:
+        raise OSError(f"recycle bin unavailable on target volume: {drive}")
+
+    class _SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("wFunc", ctypes.c_uint),
+            ("pFrom", ctypes.c_wchar_p),
+            ("pTo", ctypes.c_wchar_p),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", ctypes.c_int),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", ctypes.c_wchar_p),
+        ]
+
+    op = _SHFILEOPSTRUCTW()
+    op.wFunc = 3  # FO_DELETE
+    op.pFrom = str(target.resolve()) + "\0\0"
+    op.fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    rc = shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"SHFileOperationW failed rc={rc} aborted={op.fAnyOperationsAborted}")
 
 
 def clean_iso_timestamp(value: object) -> str | None:
