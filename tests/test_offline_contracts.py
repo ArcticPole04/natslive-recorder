@@ -17,7 +17,7 @@ from recorder.ledger import Ledger
 from recorder.naming import TitleMap, build_media_dir, ensure_within, sanitize_component, unique_name
 from recorder.retry import RetryPolicy, request_json
 from recorder.source import SourceClient, SourceConfig
-from recorder.util import StorageError, append_jsonl, write_json_atomic
+from recorder.util import FileLock, StorageError, _file_lock_key, append_jsonl, write_json_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -391,6 +391,95 @@ class WindowsNamingTests(unittest.TestCase):
         self.assertEqual(tm.find("ep-3", "live"), "dir-3")
         tm.register("ep-3", "live", "title-3", "dir-3")
         self.assertEqual(len(tm.load()["entries"]), 6)
+
+
+class ConcurrencyRegressionTests(unittest.TestCase):
+    def test_file_lock_key_normalization_and_missing_vs_existing(self):
+        root = _tempdir(self)
+        lock_path = root / "fresh" / "target.lock"
+        key_missing = _file_lock_key(lock_path)
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_bytes(b"0")
+        key_existing = _file_lock_key(lock_path)
+        self.assertEqual(key_missing, key_existing)
+
+        if os.name == "nt":
+            abs_str = str(lock_path.resolve())
+            extended = Path("\\\\?\\" + abs_str)
+            self.assertEqual(_file_lock_key(extended), key_existing)
+            self.assertEqual(_file_lock_key(Path(abs_str.upper())), key_existing)
+            self.assertEqual(_file_lock_key(Path(abs_str.lower())), key_existing)
+
+    def test_file_lock_concurrent_first_create_is_mutually_exclusive(self):
+        root = _tempdir(self)
+        lock_path = root / "brand_new_dir" / "mutex.lock"
+        state_guard = threading.Lock()
+        barrier = threading.Barrier(8)
+        active = 0
+        max_active = 0
+
+        def worker(_):
+            nonlocal active, max_active
+            barrier.wait()
+            with FileLock(lock_path, timeout=15.0):
+                with state_guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    time.sleep(0.02)
+                finally:
+                    with state_guard:
+                        active -= 1
+            return True
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(worker, range(8)))
+
+        self.assertEqual(results, [True] * 8)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(active, 0)
+
+    def test_ledger_concurrent_cold_init(self):
+        expected_tables = {"runs", "monitored", "monitor_retry", "attempts", "artifacts"}
+        for i in range(5):
+            media = _tempdir(self) / f"cold_{i}"
+            barrier = threading.Barrier(8)
+
+            def init_and_query(worker_id, barrier=barrier, media=media):
+                barrier.wait()
+                ledger = Ledger(media)
+                request = {"mode": "live", "episode": f"{1000 + worker_id}", "camera": "main", "quality": "best"}
+                with ledger.lease(request, 8) as (rid, _work):
+                    ledger.finish(rid, {"status": "PARTIAL", "exit_code": 2, "reasons": ["TEST"],
+                                        "coverage": "PARTIAL", "attempts": []})
+                with ledger.connection() as conn:
+                    tables = {
+                        row[0]
+                        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                return tables
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                table_sets = list(pool.map(init_and_query, range(8)))
+
+            for tables in table_sets:
+                self.assertTrue(expected_tables.issubset(tables))
+            with Ledger(media).connection() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            self.assertEqual(count, 8)
+
+    def test_ledger_existing_schema_skips_schema_lock(self):
+        media = _tempdir(self) / "existing"
+        first = Ledger(media)
+        lock_file = first.base / ".schema.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        # Re-opening an already-initialized ledger must not require creating .schema.lock.
+        second = Ledger(media)
+        self.assertFalse(lock_file.exists())
+        with second.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

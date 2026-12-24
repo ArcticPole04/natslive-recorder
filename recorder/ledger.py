@@ -58,6 +58,17 @@ def matches(path, report):
             and sha256_file(path) == report["product_sha256"])
 
 
+_REQUIRED_SCHEMA = frozenset({
+    ("table", "runs"),
+    ("table", "monitored"),
+    ("table", "monitor_retry"),
+    ("table", "attempts"),
+    ("table", "artifacts"),
+    ("index", "single_active"),
+    ("index", "results"),
+})
+
+
 class Ledger:
     def __init__(self, root):
         # Create before resolving: on Windows concurrent first creation could otherwise
@@ -67,33 +78,52 @@ class Ledger:
         self.base = ensure_within(self.root, self.root / ".natslive")
         self.base.mkdir(exist_ok=True)
         self.db = self.base / "recorder.sqlite"
-        with self.connection() as db:
-            db.executescript("""
-            CREATE TABLE IF NOT EXISTS runs(
-                run_id TEXT PRIMARY KEY, target TEXT NOT NULL, mode TEXT NOT NULL,
-                request TEXT NOT NULL, started TEXT NOT NULL, state TEXT NOT NULL,
-                report TEXT, changed TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS single_active ON runs(target)
-                WHERE state IN ('RUNNING','PUBLISHING');
-            CREATE INDEX IF NOT EXISTS results ON runs(target,state);
-            CREATE TABLE IF NOT EXISTS monitored(
-                target TEXT PRIMARY KEY, first_run TEXT NOT NULL REFERENCES runs(run_id)
-            );
-            CREATE TABLE IF NOT EXISTS monitor_retry(
-                target TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
-                last_run TEXT NOT NULL REFERENCES runs(run_id)
-            );
-            CREATE TABLE IF NOT EXISTS attempts(
-                run_id TEXT NOT NULL REFERENCES runs(run_id), ordinal INTEGER NOT NULL,
-                details TEXT NOT NULL, PRIMARY KEY(run_id, ordinal)
-            );
-            CREATE TABLE IF NOT EXISTS artifacts(
-                run_id TEXT NOT NULL REFERENCES runs(run_id), ordinal INTEGER NOT NULL,
-                path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
-                PRIMARY KEY(run_id, ordinal)
-            );
-            """)
+        if not self._schema_ready():
+            with FileLock(self.base / ".schema.lock", timeout=15.0):
+                if not self._schema_ready():
+                    with self.connection() as db:
+                        db.executescript("""
+                        CREATE TABLE IF NOT EXISTS runs(
+                            run_id TEXT PRIMARY KEY, target TEXT NOT NULL, mode TEXT NOT NULL,
+                            request TEXT NOT NULL, started TEXT NOT NULL, state TEXT NOT NULL,
+                            report TEXT, changed TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1
+                        );
+                        CREATE UNIQUE INDEX IF NOT EXISTS single_active ON runs(target)
+                            WHERE state IN ('RUNNING','PUBLISHING');
+                        CREATE INDEX IF NOT EXISTS results ON runs(target,state);
+                        CREATE TABLE IF NOT EXISTS monitored(
+                            target TEXT PRIMARY KEY, first_run TEXT NOT NULL REFERENCES runs(run_id)
+                        );
+                        CREATE TABLE IF NOT EXISTS monitor_retry(
+                            target TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
+                            last_run TEXT NOT NULL REFERENCES runs(run_id)
+                        );
+                        CREATE TABLE IF NOT EXISTS attempts(
+                            run_id TEXT NOT NULL REFERENCES runs(run_id), ordinal INTEGER NOT NULL,
+                            details TEXT NOT NULL, PRIMARY KEY(run_id, ordinal)
+                        );
+                        CREATE TABLE IF NOT EXISTS artifacts(
+                            run_id TEXT NOT NULL REFERENCES runs(run_id), ordinal INTEGER NOT NULL,
+                            path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+                            PRIMARY KEY(run_id, ordinal)
+                        );
+                        """)
+
+    def _schema_ready(self) -> bool:
+        if not self.db.is_file():
+            return False
+        try:
+            conn = sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True, timeout=5)
+            try:
+                found = {
+                    (row[0], row[1])
+                    for row in conn.execute("SELECT type, name FROM sqlite_master")
+                }
+            finally:
+                conn.close()
+            return _REQUIRED_SCHEMA.issubset(found)
+        except sqlite3.Error:
+            return False
 
     @contextmanager
     def connection(self):

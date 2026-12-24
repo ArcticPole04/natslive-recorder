@@ -402,6 +402,18 @@ def token_fingerprint(token: str | None) -> str:
     return f"len={len(token)},sha8={hashlib.sha256(token.encode()).hexdigest()[:8]}"
 
 
+def _file_lock_key(path: Path) -> str:
+    """Return a canonical intra-process lock key independent of target existence."""
+    parent_real = os.path.realpath(os.path.abspath(str(path.parent)))
+    if os.name == "nt":
+        if parent_real.startswith("\\\\?\\UNC\\"):
+            parent_real = "\\\\" + parent_real[8:]
+        elif parent_real.startswith("\\\\?\\"):
+            parent_real = parent_real[4:]
+    joined = os.path.join(parent_real, path.name) if path.name else parent_real
+    return os.path.normcase(joined)
+
+
 class FileLock:
     """Cross-process + intra-process lock (msvcrt on Windows, flock elsewhere)."""
 
@@ -409,16 +421,21 @@ class FileLock:
         self.path = path
         self.timeout = timeout
         self._fd = None
-        self._tlock = None
-
-    def __enter__(self):
-        key = str(self.path.resolve())
+        self._active_tlock: threading.Lock | None = None
+        key = _file_lock_key(self.path)
         with _THREAD_LOCKS_GUARD:
             self._tlock = _THREAD_LOCKS.setdefault(key, threading.Lock())
-        if not self._tlock.acquire(timeout=self.timeout):
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = _file_lock_key(self.path)
+        with _THREAD_LOCKS_GUARD:
+            tlock = _THREAD_LOCKS.setdefault(key, threading.Lock())
+        self._tlock = tlock
+        if not tlock.acquire(timeout=self.timeout):
             raise TimeoutError(f"lock timeout: {self.path}")
+        self._active_tlock = tlock
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             self._fd = open(self.path, "a+b")
             if self.path.stat().st_size == 0:
                 self._fd.write(b"0")
@@ -438,25 +455,39 @@ class FileLock:
                     time.sleep(0.05)
         except BaseException:
             if self._fd is not None:
-                self._fd.close()
-            self._tlock.release()
+                try:
+                    self._fd.close()
+                except Exception:
+                    pass
+                self._fd = None
+            active = self._active_tlock
+            self._active_tlock = None
+            if active is not None:
+                active.release()
             raise
 
     def __exit__(self, exc_type, exc, tb):
+        fd = self._fd
+        self._fd = None
         try:
-            self._fd.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(self._fd.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
+            if fd is not None:
+                fd.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
         except Exception:
             pass
         finally:
-            try:
-                self._fd.close()
-            except Exception:
-                pass
-            self._tlock.release()
+            if fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
+            active = self._active_tlock
+            self._active_tlock = None
+            if active is not None:
+                active.release()
         return False
 
 
