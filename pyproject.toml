@@ -12,6 +12,7 @@ keywords = ["natslive", "recorder", "livestream", "vod", "windows", "pyside6", "
 dependencies = [
   "PySide6-Essentials==6.12.0",
   "psutil==7.2.2",
+  "urllib3>=2.0,<3",
 ]
 
 [project.urls]

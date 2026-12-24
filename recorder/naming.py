@@ -4,6 +4,7 @@ Deterministic: the same input (and same existing set) always yields the same nam
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import re
@@ -15,7 +16,15 @@ from .util import FileLock, utc_stamp, write_json_atomic
 ILLEGAL = '<>:"/\\|?*'
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_WHITESPACE = re.compile(r"\s+")
 _KIND_DIR = {"live": "直播", "vod": "回放"}
+DEFAULT_UNCLASSIFIED_SERIES = "单期节目"
+_CAMERA_LABELS = {
+    "main": "主机位",
+    "sub": "副机位",
+    "second": "副机位",
+    "secondary": "副机位",
+}
 _FileLock = FileLock
 
 
@@ -143,3 +152,92 @@ def build_media_dir(media_root: str | Path, raw_title: str, kind: str,
         target.mkdir(parents=True, exist_ok=True)
         tm.register(episode_id, kind, raw_title, chosen, _locked=True)
         return target
+
+
+def normalize_series_folder(name: str, max_len: int = 60) -> str:
+    """Normalize a series/program name into a Windows-safe folder component.
+
+    Returns an empty string when input contains no meaningful characters so
+    callers can fall back to cast name or DEFAULT_UNCLASSIFIED_SERIES.
+    """
+    raw = unicodedata.normalize("NFKC", name or "")
+    # Strip invisible format/bidi controls (e.g. ZWSP \u200b, RLO \u202e) and lone surrogates.
+    filtered = "".join(
+        ch for ch in raw
+        if unicodedata.category(ch) not in ("Cf", "Cs", "Co")
+    )
+    cleaned = _CONTROL.sub(" ", filtered)
+    cleaned = _WHITESPACE.sub(" ", cleaned).strip(" .")
+    if not cleaned:
+        return ""
+    for ch in ILLEGAL:
+        cleaned = cleaned.replace(ch, "_")
+    cleaned = cleaned.strip(" .")
+    if not cleaned or set(cleaned) <= {"_"}:
+        return ""
+    return sanitize_component(cleaned, max_len=max_len)
+
+
+def camera_filename_tag(camera: str) -> str:
+    cam = (camera or "main").strip().casefold()
+    if cam in _CAMERA_LABELS:
+        return _CAMERA_LABELS[cam]
+    return sanitize_component(cam, max_len=24)
+
+
+def build_series_output_path(
+    output_dir: str | Path,
+    series_folder: str,
+    start_ts: int | float | None,
+    title: str,
+    *,
+    camera: str = "main",
+    include_camera_suffix: bool = False,
+    container: str = "mp4",
+    suffix: str = "",
+    existing: set[str] | None = None,
+) -> Path:
+    """Compute a deterministic, human-readable output path under `<output_dir>/<series>/`.
+
+    Pure path planner (never mutates disk). Deduplicates against existing file
+    names in the target series folder (case-insensitively on Windows).
+    """
+    ext = (container or "mp4").strip().lower().lstrip(".")
+    if ext not in ("mp4", "ts"):
+        raise ValueError(f"unsupported container: {container}")
+    root = Path(output_dir)
+    folder = normalize_series_folder(series_folder) or DEFAULT_UNCLASSIFIED_SERIES
+    series_dir = ensure_within(root, root / folder)
+
+    if start_ts is not None:
+        if isinstance(start_ts, bool) or not isinstance(start_ts, (int, float)):
+            raise ValueError(f"invalid start_ts: {start_ts!r}")
+        try:
+            date_prefix = datetime.datetime.fromtimestamp(
+                start_ts, datetime.timezone.utc
+            ).astimezone().strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError) as exc:
+            raise ValueError(f"out-of-range start_ts: {start_ts!r}") from exc
+    else:
+        date_prefix = "undated"
+
+    clean_title = sanitize_component(title or "untitled", max_len=70)
+    parts = [date_prefix, clean_title]
+    cam_norm = (camera or "main").strip().casefold()
+    if include_camera_suffix or (cam_norm and cam_norm != "main"):
+        parts.append(camera_filename_tag(cam_norm))
+    if suffix and suffix.strip():
+        parts.append(sanitize_component(suffix.strip(), max_len=24))
+    stem = "_".join(parts)
+
+    taken_stems: set[str] = set()
+    if existing:
+        for name in existing:
+            taken_stems.add(Path(name).stem)
+    if series_dir.is_dir():
+        for child in series_dir.iterdir():
+            if child.is_file() and child.suffix.lower() == f".{ext}":
+                taken_stems.add(child.stem)
+
+    chosen_stem = unique_name(stem, taken_stems)
+    return ensure_within(root, series_dir / f"{chosen_stem}.{ext}")

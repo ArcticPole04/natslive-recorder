@@ -1,0 +1,978 @@
+"""Offline unit tests for M1 unified urllib3 API client (`recorder.api`)."""
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+import os
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import urllib3
+
+from recorder.api import (
+    MAX_JSON_BYTES,
+    ApiConfig,
+    ProxyConfigError,
+    SourceClient,
+    Urllib3Transport,
+    build_api_headers,
+)
+from recorder.auth import CredentialError, CredentialErrorKind
+from recorder.metadata import episode_gid
+from recorder.retry import RetryError, RetryPolicy
+
+SAMPLE_18326_HTML = """<!doctype html>
+<html lang="ja">
+<head>
+  <title>薮島朱音「#32 サンラータン煮込みハンバーグ」ピリッとやぶちゃん飯 | ライブ配信型ファンメディアNATSLIVE</title>
+</head>
+<body>
+  <h1 class="text-xl font-bold">
+    #32 サンラータン煮込みハンバーグ
+  </h1>
+  <a href="/programs/10513">
+    <div class="flex items-center gap-2">
+      <div class="w-[50px] h-[50px]"><img src="/icon.png" alt="" /></div>
+      <div>
+        <div class="font-bold text-md">薮島朱音</div>
+        <div class="font-medium text-sm">ピリッとやぶちゃん飯</div>
+      </div>
+    </div>
+    <div class="text-sm mt-2 text-justify">
+      薮島朱音のレギュラー配信🎉辛いもの好きのやぶちゃんがピリ辛料理に挑戦🌶️
+    </div>
+  </a>
+</body>
+</html>
+"""
+
+
+class FakeTokens:
+    def __init__(self, initial: str = "tok-1", refreshed: str = "tok-2") -> None:
+        self.initial = initial
+        self.refreshed = refreshed
+        self.current = initial
+        self.get_calls = 0
+        self.refresh_calls: list[str | None] = []
+
+    def get_valid_id_token(self) -> str:
+        self.get_calls += 1
+        return self.current
+
+    def force_refresh(self, *, stale_token: str | None = None) -> str:
+        self.refresh_calls.append(stale_token)
+        self.current = self.refreshed
+        return self.refreshed
+
+
+def _fast_retry() -> RetryPolicy:
+    return RetryPolicy(max_attempts=2, base_s=0.0, factor=1.0, cap_s=0.0)
+
+
+def _program_gid(pid: int) -> str:
+    return base64.b64encode(f"Program-{pid}".encode("ascii")).decode("ascii")
+
+
+def _make_client(
+    json_transport,
+    *,
+    tokens=None,
+    public_html_transport=None,
+    cfg: ApiConfig | None = None,
+) -> SourceClient:
+    return SourceClient(
+        cfg or ApiConfig(),
+        tokens=tokens,
+        json_transport=json_transport,
+        public_html_transport=public_html_transport or (lambda url, timeout, max_bytes: (404, "")),
+        retry_policy=_fast_retry(),
+    )
+
+
+class FetchScheduleTests(unittest.TestCase):
+    def test_rich_schedule_populates_program_fields(self):
+        gid_live = episode_gid(18326)
+        gid_sched = episode_gid(18350)
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            queries_seen.append(payload["query"])
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "#32 サンラータン煮込みハンバーグ",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "program": {"id": _program_gid(10513), "name": "ピリッとやぶちゃん飯"},
+                                    "liveStreamings": [
+                                        {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/main.m3u8"}
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_sched,
+                                    "title": "#3 coming soon",
+                                    "startsAt": "2026-06-02T11:00:00Z",
+                                    "program": {"id": "10601", "name": "まいはぴキッチン"},
+                                }
+                            }
+                        ]
+                    },
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        eps, meta = client.fetch_schedule(on_air_limit=30, scheduled_limit=50)
+        self.assertEqual(len(queries_seen), 1)
+        self.assertIn("program { id name }", queries_seen[0])
+        self.assertEqual(len(eps), 2)
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(by_eid["18326"].program_id, "10513")
+        self.assertEqual(by_eid["18326"].series, "ピリッとやぶちゃん飯")
+        self.assertTrue(by_eid["18326"].is_live)
+        self.assertEqual(by_eid["18326"].cameras, ("main",))
+        self.assertEqual(by_eid["18350"].program_id, "10601")
+        self.assertEqual(by_eid["18350"].series, "まいはぴキッチン")
+        self.assertFalse(by_eid["18350"].is_live)
+        self.assertEqual(meta["on_air_count"], 1)
+        self.assertEqual(meta["scheduled_count"], 1)
+        self.assertFalse(meta["on_air_truncated"])
+        self.assertFalse(meta["scheduled_truncated"])
+
+    def test_rich_schedule_degrades_to_basic_and_remembers(self):
+        gid_live = episode_gid(18326)
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            if "program { id name }" in q:
+                return 200, {"errors": [{"message": "Cannot query field 'program' on type 'Episode'."}]}, {}
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "サンラータン煮込みハンバーグ",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "liveStreamings": [
+                                        {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/main.m3u8"}
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {"edges": []},
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        eps1, _ = client.fetch_schedule()
+        self.assertEqual(len(eps1), 1)
+        self.assertEqual(len(queries_seen), 2)
+        self.assertIn("program { id name }", queries_seen[0])
+        self.assertNotIn("program { id name }", queries_seen[1])
+
+        # Second call skips rich query entirely
+        eps2, _ = client.fetch_schedule()
+        self.assertEqual(len(eps2), 1)
+        self.assertEqual(len(queries_seen), 3)
+        self.assertNotIn("program { id name }", queries_seen[2])
+
+    def test_unrelated_graphql_error_does_not_degrade(self):
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            return 200, {"errors": [{"message": "node not found"}]}, {}
+
+        client = _make_client(fake_json)
+        with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
+            client.fetch_schedule()
+        self.assertEqual(len(queries_seen), 1)
+        self.assertIn("program { id name }", queries_seen[0])
+        # Must not have remembered degradation
+        with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
+            client.fetch_schedule()
+        self.assertEqual(len(queries_seen), 2)
+        self.assertIn("program { id name }", queries_seen[1])
+
+    def test_http_400_program_field_error_degrades_with_ttl(self):
+        gid_live = episode_gid(18326)
+        queries_seen: list[str] = []
+        fake_now = [1000.0]
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            if "program { id name }" in q:
+                return 400, {"errors": [{"message": "Unknown field 'program' on type 'Episode'"}]}, {}
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "Ep",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "liveStreamings": [],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {"edges": []},
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        with patch("recorder.api.time.monotonic", side_effect=lambda: fake_now[0]):
+            eps1, _ = client.fetch_schedule()
+            self.assertEqual(len(eps1), 1)
+            self.assertEqual(len(queries_seen), 2)
+
+            # Within TTL: skips rich query
+            fake_now[0] = 1200.0
+            client.fetch_schedule()
+            self.assertEqual(len(queries_seen), 3)
+            self.assertNotIn("program { id name }", queries_seen[2])
+
+            # After TTL (600s): retries rich query
+            fake_now[0] = 1601.0
+            client.fetch_schedule()
+            self.assertEqual(len(queries_seen), 5)
+            self.assertIn("program { id name }", queries_seen[3])
+            self.assertNotIn("program { id name }", queries_seen[4])
+
+    def test_http_400_unrelated_error_raises_retry_error(self):
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            queries_seen.append(q)
+            return 400, {"errors": [{"message": "syntax error near '}'"}]}, {}
+
+        client = _make_client(fake_json)
+        with self.assertRaises(RetryError) as ctx:
+            client.fetch_schedule()
+        self.assertEqual(ctx.exception.last_status, 400)
+        self.assertEqual(len(queries_seen), 1)
+
+    def test_lookup_program_fallback_does_not_poison_schedule(self):
+        gid = episode_gid(18326)
+        schedule_queries: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            q = json.loads((body or b"{}").decode("utf-8"))["query"]
+            if "EpisodeLookup" in q:
+                if "program { id name }" in q:
+                    return 200, {"errors": [{"message": "Cannot query field 'program'"}]}, {}
+                return 200, {"data": {"node": {"id": gid, "title": "Ep", "liveStreamings": []}}}, {}
+            schedule_queries.append(q)
+            return 200, {"data": {"onAirEpisodes": {"edges": []}, "scheduledEpisodes": {"edges": []}}}, {}
+
+        client = _make_client(fake_json)
+        client.lookup_episode("18326")
+        client.fetch_schedule()
+        self.assertEqual(len(schedule_queries), 1)
+        self.assertIn("program { id name }", schedule_queries[0])
+
+
+class LookupEpisodeTests(unittest.TestCase):
+    def test_ended_episode_with_stale_live_streams_is_not_live(self):
+        gid = episode_gid(18326)
+        past_end = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) - 3600))
+        past_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) - 7200))
+
+        def fake_json(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "サンラータン煮込みハンバーグ",
+                        "startedAt": past_start,
+                        "endedAt": past_end,
+                        "liveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/stale.m3u8"}
+                        ],
+                        "archiveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/vod.m3u8"}
+                        ],
+                    }
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        result = client.lookup_episode("18326")
+        self.assertFalse(result["has_live"])
+        self.assertFalse(result["episode"].is_live)
+        self.assertTrue(result["has_archive"])
+        self.assertEqual(result["live_cameras"], ["main"])
+        self.assertEqual(result["archive_cameras"], ["main"])
+        self.assertEqual(result["episode"].cameras, ("main",))
+
+    def test_enrich_public_merges_real_dom_and_survives_public_failure(self):
+        gid = episode_gid(18326)
+        future_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time()) + 3600))
+
+        def fake_json(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "サンラータン煮込みハンバーグ",
+                        "startsAt": future_start,
+                        "liveStreamings": [],
+                        "archiveStreamings": [],
+                    }
+                }
+            }, {}
+
+        client_ok = _make_client(
+            fake_json,
+            public_html_transport=lambda url, timeout, max_bytes: (200, SAMPLE_18326_HTML),
+        )
+        res = client_ok.lookup_episode("https://natslive.jp/episodes/18326", enrich_public=True)
+        ep = res["episode"]
+        self.assertEqual(ep.program_id, "10513")
+        self.assertEqual(ep.series, "ピリッとやぶちゃん飯")
+        self.assertEqual(ep.cast, "薮島朱音")
+        self.assertEqual(ep.title, "#32 サンラータン煮込みハンバーグ")
+
+        # Public page failure must not block return
+        def failing_html(url, timeout, max_bytes):
+            raise RuntimeError("public page unreachable")
+
+        client_fail = _make_client(fake_json, public_html_transport=failing_html)
+        res2 = client_fail.lookup_episode("18326", enrich_public=True)
+        self.assertEqual(res2["episode"].eid, "18326")
+        self.assertEqual(res2["episode"].series, "")
+
+    def test_lookup_rejects_mismatched_node_id(self):
+        wrong_gid = episode_gid(99999)
+
+        def fake_json(method, url, headers, body, timeout):
+            return 200, {"data": {"node": {"id": wrong_gid, "title": "Wrong"}}}, {}
+
+        client = _make_client(fake_json)
+        with self.assertRaisesRegex(RuntimeError, "UNBOUND_EPISODE"):
+            client.lookup_episode("18326")
+
+
+class ResolveAndBoundsTests(unittest.TestCase):
+    def test_resolve_live_rest_primary_and_graphql_fallback(self):
+        gid = episode_gid(18326)
+        expected_rest = f"/live_episodes/18326?fields={SourceClient.LIVE_REST_FIELDS}"
+
+        def fake_rest_ok(method, url, headers, body, timeout):
+            if method == "GET" and url.endswith(expected_rest):
+                return 200, {
+                    "episode": {
+                        "id": 18326,
+                        "title": "Live Ep",
+                        "started_at": "2026-06-01T11:00:00Z",
+                        "ended_at": "2026-06-01T12:00:00Z",
+                        "program_id": 10513,
+                        "program_name": "ピリッとやぶちゃん飯",
+                        "teacher_name": "薮島朱音",
+                        "live_streamings": [
+                            {"streaming_type": "main", "streaming_url": "https://cdn.example/live-main.m3u8"}
+                        ],
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        target = _make_client(fake_rest_ok).resolve_live(18326, "main")
+        self.assertEqual(target.url, "https://cdn.example/live-main.m3u8")
+        self.assertEqual(target.mode, "live")
+        self.assertEqual(target.episode_id, "18326")
+        self.assertEqual(target.camera, "main")
+        self.assertEqual(target.started_at, "2026-06-01T11:00:00Z")
+        self.assertEqual(target.ended_at, "2026-06-01T12:00:00Z")
+        self.assertEqual(target.program_id, "10513")
+        self.assertEqual(target.series, "ピリッとやぶちゃん飯")
+        self.assertEqual(target.cast, "薮島朱音")
+
+        # Empty REST live_streamings falls back to GraphQL EPISODE_DETAIL
+        def fake_rest_empty(method, url, headers, body, timeout):
+            if method == "GET":
+                return 200, {"episode": {"id": 18326, "live_streamings": []}}, {}
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "Fallback Live",
+                        "liveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/gql-main.m3u8"}
+                        ],
+                    }
+                }
+            }, {}
+
+        target_fb = _make_client(fake_rest_empty).resolve_live(18326, "main")
+        self.assertEqual(target_fb.url, "https://cdn.example/gql-main.m3u8")
+        self.assertEqual(target_fb.title, "Fallback Live")
+
+    def test_list_live_cameras_rest_path_and_graphql_fallback(self):
+        gid = episode_gid(18326)
+        expected_rest = f"/live_episodes/18326?fields={SourceClient.LIVE_REST_FIELDS}"
+        seen_urls: list[str] = []
+
+        # REST 404 falls back to GraphQL EPISODE_DETAIL
+        def fake_404_then_gql(method, url, headers, body, timeout):
+            seen_urls.append(url)
+            if method == "GET":
+                return 404, {}, {}
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "liveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/main.m3u8"},
+                            {"streamingType": "SUB_CAM", "streamingUrl": "https://cdn.example/sub.m3u8"},
+                        ],
+                    }
+                }
+            }, {}
+
+        cams = _make_client(fake_404_then_gql).list_live_cameras(18326)
+        self.assertEqual(cams, ["main", "sub-cam"])
+        self.assertTrue(seen_urls[0].endswith(expected_rest))
+
+        # REST explicit ownership conflict must NOT be masked by GraphQL fallback
+        def fake_rest_conflict(method, url, headers, body, timeout):
+            if method == "GET":
+                return 200, {
+                    "episode": {
+                        "id": 99999,
+                        "live_streamings": [{"streaming_type": "main", "streaming_url": "https://x/a.m3u8"}],
+                    }
+                }, {}
+            raise AssertionError("GraphQL fallback must not run on REST ownership conflict")
+
+        with self.assertRaisesRegex(RuntimeError, "UNBOUND_EPISODE"):
+            _make_client(fake_rest_conflict).list_live_cameras(18326)
+
+        # REST CredentialError must pass through
+        def fake_rest_cred(method, url, headers, body, timeout):
+            raise CredentialError(CredentialErrorKind.NEEDS_REAUTH, "revoked")
+
+        with self.assertRaises(CredentialError):
+            _make_client(fake_rest_cred).list_live_cameras(18326)
+
+    def test_resolve_live_unbound_and_ambiguous(self):
+        def fake_unbound(method, url, headers, body, timeout):
+            return 200, {
+                "episode": {
+                    "id": 99999,
+                    "live_streamings": [{"streaming_type": "main", "streaming_url": "https://x/a.m3u8"}],
+                }
+            }, {}
+
+        with self.assertRaisesRegex(RuntimeError, "UNBOUND_EPISODE"):
+            _make_client(fake_unbound).resolve_live(18326, "main")
+
+        def fake_ambiguous(method, url, headers, body, timeout):
+            return 200, {
+                "episode": {
+                    "id": 18326,
+                    "live_streamings": [
+                        {"streaming_type": "main", "streaming_url": "https://x/a.m3u8"},
+                        {"streaming_type": "main", "streaming_url": "https://x/b.m3u8"},
+                    ],
+                }
+            }, {}
+
+        with self.assertRaisesRegex(RuntimeError, "AMBIGUOUS_STREAM_TARGET"):
+            _make_client(fake_ambiguous).resolve_live(18326, "main")
+
+    def test_resolve_archive_and_list_archive_cameras_contracts(self):
+        gid = episode_gid(18326)
+
+        def fake_not_ready(method, url, headers, body, timeout):
+            return 200, {"data": {"node": {"id": gid, "title": "Vod", "archiveStreamings": []}}}, {}
+
+        client_nr = _make_client(fake_not_ready)
+        self.assertEqual(client_nr.list_archive_cameras(18326), [])
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_NOT_READY"):
+            client_nr.resolve_archive(18326, "main")
+
+        def fake_null_url(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "Vod",
+                        "archiveStreamings": [{"streamingType": "MAIN", "streamingUrl": None}],
+                    }
+                }
+            }, {}
+
+        client_null = _make_client(fake_null_url)
+        with self.assertRaisesRegex(RuntimeError, "STREAM_TARGET_NOT_FOUND"):
+            client_null.list_archive_cameras(18326)
+        with self.assertRaisesRegex(RuntimeError, "STREAM_TARGET_NOT_FOUND"):
+            client_null.resolve_archive(18326, "main")
+
+        def fake_single_main(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "Vod",
+                        "archiveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/vod-main.m3u8"}
+                        ],
+                    }
+                }
+            }, {}
+
+        client_main = _make_client(fake_single_main)
+        self.assertEqual(client_main.list_archive_cameras(gid), ["main"])
+        vod = client_main.resolve_archive(18326, "main")
+        self.assertEqual(vod.url, "https://cdn.example/vod-main.m3u8")
+        self.assertEqual(vod.mode, "vod")
+        self.assertEqual(vod.episode_id, "18326")
+        with self.assertRaisesRegex(RuntimeError, "STREAM_TARGET_NOT_FOUND"):
+            client_main.resolve_archive(18326, "sub")
+
+        def fake_ambiguous(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "title": "Vod",
+                        "archiveStreamings": [
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/vod-1.m3u8"},
+                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/vod-2.m3u8"},
+                        ],
+                    }
+                }
+            }, {}
+
+        with self.assertRaisesRegex(RuntimeError, "AMBIGUOUS_STREAM_TARGET"):
+            _make_client(fake_ambiguous).resolve_archive(18326, "main")
+
+        def fake_unbound(method, url, headers, body, timeout):
+            return 200, {"data": {"node": {"id": episode_gid(1), "archiveStreamings": []}}}, {}
+
+        with self.assertRaisesRegex(RuntimeError, "UNBOUND_EPISODE"):
+            _make_client(fake_unbound).resolve_archive(18326, "main")
+
+    def test_live_bounds_merges_rest_and_graphql_and_rethrows_rest_error(self):
+        gid = episode_gid(18326)
+
+        def fake_merge(method, url, headers, body, timeout):
+            if method == "GET":
+                return 200, {
+                    "episode": {
+                        "id": 18326,
+                        "started_at": "2026-06-01T11:00:00Z",
+                        "ended_at": None,
+                        "live_streamings": [],
+                    }
+                }, {}
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "startedAt": None,
+                        "endedAt": "2026-06-01T12:00:00Z",
+                    }
+                }
+            }, {}
+
+        self.assertEqual(
+            _make_client(fake_merge).live_bounds(18326),
+            ("2026-06-01T11:00:00Z", "2026-06-01T12:00:00Z"),
+        )
+
+        # REST raises OSError and GraphQL is incomplete -> re-raise REST OSError
+        def fake_rest_fail_gql_partial(method, url, headers, body, timeout):
+            if method == "GET":
+                raise OSError("rest down")
+            return 200, {
+                "data": {
+                    "node": {
+                        "id": gid,
+                        "startedAt": "2026-06-01T11:00:00Z",
+                        "endedAt": None,
+                    }
+                }
+            }, {}
+
+        with self.assertRaises(RetryError) as ctx:
+            _make_client(fake_rest_fail_gql_partial).live_bounds(18326)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+
+
+class AuthAndTransportTests(unittest.TestCase):
+    def test_401_triggers_single_refresh_and_credential_error_passes_through(self):
+        tokens = FakeTokens(initial="stale-tok", refreshed="fresh-tok")
+        seen_auth: list[str] = []
+
+        def fake_401_then_ok(method, url, headers, body, timeout):
+            seen_auth.append(headers.get("X-Authorization", ""))
+            if len(seen_auth) == 1:
+                return 401, {}, {}
+            return 200, {"data": {"node": {"id": episode_gid(18326), "liveStreamings": []}}}, {}
+
+        client = _make_client(fake_401_then_ok, tokens=tokens)
+        state = client.probe_episode_live(episode_gid(18326))
+        self.assertEqual(state, "not_live")
+        self.assertEqual(tokens.refresh_calls, ["stale-tok"])
+        self.assertEqual(seen_auth, ["Bearer stale-tok", "Bearer fresh-tok"])
+
+        # CredentialError raised by transport must NOT be swallowed by retry
+        attempts = 0
+
+        def fake_cred_err(method, url, headers, body, timeout):
+            nonlocal attempts
+            attempts += 1
+            raise CredentialError(CredentialErrorKind.NEEDS_REAUTH, "token revoked")
+
+        client_err = _make_client(fake_cred_err, tokens=tokens)
+        with self.assertRaises(CredentialError) as ctx:
+            client_err.resolve_archive(18326)
+        self.assertEqual(ctx.exception.kind, CredentialErrorKind.NEEDS_REAUTH)
+        self.assertEqual(attempts, 1)
+
+        # probe_episode_live must also propagate CredentialError instead of returning None
+        attempts = 0
+        with self.assertRaises(CredentialError):
+            client_err.probe_episode_live(episode_gid(18326))
+        self.assertEqual(attempts, 1)
+
+    def test_fetch_public_metadata_passes_expected_eid(self):
+        client = _make_client(
+            lambda *a: (200, {}, {}),
+            public_html_transport=lambda url, timeout, max_bytes: (200, SAMPLE_18326_HTML),
+        )
+        with patch("recorder.api.extract_public_episode_html") as mock_extract:
+            mock_extract.return_value = MagicMock()
+            client.fetch_public_metadata(18326)
+            mock_extract.assert_called_once_with(SAMPLE_18326_HTML, expected_eid="18326")
+
+    def test_build_api_headers_contract(self):
+        headers = build_api_headers("my-token", ApiConfig())
+        self.assertEqual(headers["X-Authorization"], "Bearer my-token")
+        self.assertEqual(headers["X-COOKPAD-TV-APP-VERSION"], "261104")
+        self.assertIn("com.cookpad.android.cookpad_tv/", headers["User-Agent"])
+
+    def test_invalid_endpoint_url_rejected(self):
+        client = _make_client(
+            lambda *a: (200, {}, {}),
+            cfg=ApiConfig(graphql_url="ftp://invalid.example/graphql", rest_base="not-a-url"),
+        )
+        with self.assertRaises(ValueError):
+            client.fetch_schedule()
+        with self.assertRaises(ValueError):
+            client.list_live_cameras(18326)
+
+    def test_urllib3_transport_no_proxy_and_proxy_routing(self):
+        def make_resp(body_bytes: bytes = b'{"ok": true}'):
+            resp = MagicMock()
+            resp.status = 200
+            resp.headers = {"Content-Type": "application/json"}
+            pos = [0]
+
+            def fake_read(n):
+                chunk = body_bytes[pos[0] : pos[0] + n]
+                pos[0] += len(chunk)
+                return chunk
+
+            resp.read.side_effect = fake_read
+            return resp
+
+        direct_resp = make_resp()
+        direct_pool = MagicMock()
+        direct_pool.request.return_value = direct_resp
+
+        proxy_resp = make_resp()
+        proxy_pool = MagicMock()
+        proxy_pool.request.return_value = proxy_resp
+
+        with (
+            patch("recorder.api.urllib3.PoolManager", return_value=direct_pool) as mock_pool,
+            patch("recorder.api.urllib3.ProxyManager", return_value=proxy_pool) as mock_proxy,
+            patch("recorder.api.urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7890"}),
+        ):
+            # NO_PROXY=* -> proxy_bypass returns True -> must use direct PoolManager
+            with patch("recorder.api.urllib.request.proxy_bypass", return_value=True):
+                with Urllib3Transport() as transport:
+                    status, payload, _ = transport.request_json(
+                        "POST", "https://api.natslive.jp/api/graphql", {"Accept": "application/json"}, b"{}"
+                    )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload, {"ok": True})
+                mock_pool.assert_called_once()
+                mock_proxy.assert_not_called()
+                call_kwargs = direct_pool.request.call_args.kwargs
+                self.assertIs(call_kwargs["retries"], False)
+                self.assertIs(call_kwargs["redirect"], False)
+                self.assertIs(call_kwargs["preload_content"], False)
+                direct_resp.release_conn.assert_called_once()
+
+            mock_pool.reset_mock()
+            mock_proxy.reset_mock()
+
+            # Not bypassed -> must use ProxyManager
+            with (
+                patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+                patch.dict(os.environ, {"NO_PROXY": "", "no_proxy": ""}, clear=False),
+            ):
+                with Urllib3Transport() as transport:
+                    status, payload, _ = transport.request_json(
+                        "GET", "https://api.natslive.jp/api/v2/episodes/18326", {}
+                    )
+                self.assertEqual(status, 200)
+                mock_proxy.assert_called_once_with("http://127.0.0.1:7890")
+                mock_pool.assert_not_called()
+                proxy_resp.release_conn.assert_called_once()
+
+    def test_urllib3_transport_proxy_normalization_auth_socks_and_no_proxy_port(self):
+        def make_resp(body_bytes: bytes = b'{"ok": true}'):
+            resp = MagicMock()
+            resp.status = 200
+            resp.headers = {}
+            pos = [0]
+
+            def fake_read(n):
+                chunk = body_bytes[pos[0] : pos[0] + n]
+                pos[0] += len(chunk)
+                return chunk
+
+            resp.read.side_effect = fake_read
+            return resp
+
+        pool = MagicMock()
+        pool.request.side_effect = lambda *a, **kw: make_resp()
+
+        # 1. Schemeless proxy normalized to http://
+        with (
+            patch("recorder.api.urllib3.ProxyManager", return_value=pool) as mock_proxy,
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+            patch("recorder.api.urllib.request.getproxies", return_value={"https": "127.0.0.1:7890"}),
+            patch.dict(os.environ, {"NO_PROXY": "", "no_proxy": ""}, clear=False),
+        ):
+            with Urllib3Transport() as transport:
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+            mock_proxy.assert_called_once_with("http://127.0.0.1:7890")
+
+        # 2. Credentialed proxy emits Proxy-Authorization and sanitized URL
+        with (
+            patch("recorder.api.urllib3.ProxyManager", return_value=pool) as mock_proxy,
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+            patch(
+                "recorder.api.urllib.request.getproxies",
+                return_value={"https": "http://alice:p%40ss@127.0.0.1:7890"},
+            ),
+            patch.dict(os.environ, {"NO_PROXY": "", "no_proxy": ""}, clear=False),
+        ):
+            with Urllib3Transport() as transport:
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+            expected_headers = urllib3.make_headers(proxy_basic_auth="alice:p@ss")
+            mock_proxy.assert_called_once_with("http://127.0.0.1:7890", proxy_headers=expected_headers)
+
+        # 3. Unsupported socks5:// scheme raises ProxyConfigError immediately with zero retries
+        attempts = 0
+        with (
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+            patch("recorder.api.urllib.request.getproxies", return_value={"https": "socks5://127.0.0.1:1080"}),
+            patch.dict(os.environ, {"NO_PROXY": "", "no_proxy": ""}, clear=False),
+        ):
+            with Urllib3Transport() as transport:
+                def counting_transport(method, url, headers, body, timeout):
+                    nonlocal attempts
+                    attempts += 1
+                    return transport.request_json(method, url, headers, body, timeout)
+
+                client = SourceClient(
+                    ApiConfig(),
+                    json_transport=counting_transport,
+                    public_html_transport=lambda u, t, m: (404, ""),
+                    retry_policy=RetryPolicy(max_attempts=6, base_s=0.0, factor=1.0, cap_s=0.0),
+                )
+                with self.assertRaisesRegex(ProxyConfigError, "UNSUPPORTED_PROXY_SCHEME"):
+                    client.fetch_schedule()
+                self.assertEqual(attempts, 1)
+
+        # 4. NO_PROXY=host:port matches exact port
+        direct_pool = MagicMock()
+        direct_pool.request.side_effect = lambda *a, **kw: make_resp()
+        proxy_pool = MagicMock()
+        proxy_pool.request.side_effect = lambda *a, **kw: make_resp()
+        with (
+            patch("recorder.api.urllib3.PoolManager", return_value=direct_pool) as mock_pool,
+            patch("recorder.api.urllib3.ProxyManager", return_value=proxy_pool) as mock_proxy,
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+            patch("recorder.api.urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7890"}),
+            patch.dict(os.environ, {"NO_PROXY": "api.natslive.jp:443"}, clear=False),
+        ):
+            with Urllib3Transport() as transport:
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+                transport.request_json("GET", "https://api.natslive.jp:8443/api/v2/test", {})
+            mock_pool.assert_called_once()
+            mock_proxy.assert_called_once_with("http://127.0.0.1:7890")
+
+    def test_urllib3_transport_thread_safe_close_and_json_size_limit(self):
+        created_pools = []
+
+        def make_pool():
+            def fake_request(*a, **kw):
+                resp = MagicMock()
+                resp.status = 200
+                resp.headers = {}
+                resp.read.side_effect = [b'{"ok": true}', b""]
+                return resp
+
+            pool = MagicMock()
+            pool.request.side_effect = fake_request
+            created_pools.append(pool)
+            return pool
+
+        barrier = threading.Barrier(6)
+        errors: list[BaseException] = []
+
+        with (
+            patch("recorder.api.urllib3.PoolManager", side_effect=make_pool),
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=True),
+        ):
+            transport = Urllib3Transport()
+
+            def worker():
+                try:
+                    barrier.wait()
+                    transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(created_pools), 1)
+
+            # After close(), transport must refuse to rebuild pools
+            transport.close()
+            with self.assertRaisesRegex(RuntimeError, "TRANSPORT_CLOSED"):
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+            with self.assertRaisesRegex(RuntimeError, "TRANSPORT_CLOSED"):
+                transport.fetch_public_html("https://natslive.jp/episodes/18326")
+            self.assertEqual(len(created_pools), 1)
+
+        # request_json enforces MAX_JSON_BYTES and closes dirty connection
+        big_resp = MagicMock()
+        big_resp.status = 200
+        big_resp.headers = {}
+        big_resp.read.side_effect = [b"x" * (MAX_JSON_BYTES + 1)]
+        big_pool = MagicMock()
+        big_pool.request.return_value = big_resp
+        with (
+            patch("recorder.api.urllib3.PoolManager", return_value=big_pool),
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=True),
+        ):
+            with Urllib3Transport() as transport:
+                with self.assertRaisesRegex(ValueError, "RESPONSE_TOO_LARGE"):
+                    transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+            big_resp.close.assert_called_once()
+            big_resp.release_conn.assert_not_called()
+
+    def test_urllib3_transport_public_html_truncation_closes_conn_loopback(self):
+        large_body = (b"A" * 64) + b"TAIL_MARKER"
+        small_body = b"<html>ok-second</html>"
+        req_count = [0]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                req_count[0] += 1
+                body = large_body if req_count[0] == 1 else small_body
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with (
+                patch("recorder.api.urllib.request.proxy_bypass", return_value=True),
+                Urllib3Transport() as transport,
+            ):
+                status1, html1 = transport.fetch_public_html(
+                    f"http://127.0.0.1:{port}/episodes/1", max_bytes=32
+                )
+                self.assertEqual(status1, 200)
+                self.assertEqual(html1, "A" * 32)
+                status2, html2 = transport.fetch_public_html(
+                    f"http://127.0.0.1:{port}/episodes/2", max_bytes=1024
+                )
+                self.assertEqual(status2, 200)
+                self.assertEqual(html2, "<html>ok-second</html>")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_urllib3_transport_public_html_bounded_no_redirect_no_credentials(self):
+        stream = b"<html><body>ok</body></html>"
+        pos = 0
+
+        def fake_read(n):
+            nonlocal pos
+            chunk = stream[pos : pos + n]
+            pos += len(chunk)
+            return chunk
+
+        resp = MagicMock()
+        resp.status = 200
+        resp.read.side_effect = fake_read
+        pool = MagicMock()
+        pool.request.return_value = resp
+
+        with (
+            patch("recorder.api.urllib3.PoolManager", return_value=pool),
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=True),
+        ):
+            with Urllib3Transport() as transport:
+                status, html = transport.fetch_public_html("https://natslive.jp/episodes/18326", max_bytes=12)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(html.encode("utf-8")), 12)
+            call_kwargs = pool.request.call_args.kwargs
+            self.assertEqual(call_kwargs["headers"], {})
+            self.assertIs(call_kwargs["retries"], False)
+            self.assertIs(call_kwargs["redirect"], False)
+            self.assertIs(call_kwargs["preload_content"], False)
+            resp.close.assert_called_once()
+            resp.release_conn.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

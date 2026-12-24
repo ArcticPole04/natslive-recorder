@@ -274,7 +274,7 @@ def is_dedicated_private_dir(parent: str | Path, *, created_now: bool = False) -
             return False
     except OSError:
         pass
-    return created_now or p.name.lower() == "private_inputs"
+    return created_now or p.name.lower() in {"private_inputs", ".natslive-data"}
 
 
 def write_json_atomic(path: str | Path, data: dict, *, compact=False, restrict_acl: bool = False) -> None:
@@ -437,9 +437,6 @@ class FileLock:
         self._active_tlock = tlock
         try:
             self._fd = open(self.path, "a+b")
-            if self.path.stat().st_size == 0:
-                self._fd.write(b"0")
-                self._fd.flush()
             deadline = time.monotonic() + self.timeout
             while True:
                 try:
@@ -448,6 +445,9 @@ class FileLock:
                         msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)
                     else:
                         fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if os.fstat(self._fd.fileno()).st_size == 0:
+                        self._fd.write(b"0")
+                        self._fd.flush()
                     return self
                 except OSError as exc:
                     if time.monotonic() >= deadline:

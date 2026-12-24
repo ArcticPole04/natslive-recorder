@@ -3,6 +3,8 @@
 docs/local/
 
 # 原始输入、私有凭据与个人数据（不提交）
+.natslive-data/
+.natslive_staging/
 private_inputs/
 auth_state*.json
 *.key
