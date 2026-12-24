@@ -412,7 +412,8 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
             cp = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(junc_staging), str(real_target)],
                 capture_output=True,
-                text=True,
+                encoding="mbcs",
+                errors="replace",
                 check=False,
             )
             created_link = cp.returncode == 0

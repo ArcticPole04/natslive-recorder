@@ -158,7 +158,7 @@ class CommandsTests(unittest.TestCase):
             )
             payload = json.loads(stdout_ro)
             self.assertEqual(rc_ro, 0 if payload["ok"] else 1)
-            self.assertEqual(len(payload["checks"]), 3)
+            self.assertEqual(len(payload["checks"]), 4)
             self.assertFalse(payload["technical"]["output_write_probed"])
             self.assertNotIn(_FAKE_RT, stdout_ro + stderr_ro)
             self.assertNotIn(_FAKE_KEY, stdout_ro + stderr_ro)

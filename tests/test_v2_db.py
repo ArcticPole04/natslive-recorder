@@ -733,6 +733,150 @@ class AppDBTests(unittest.TestCase):
                 self.assertEqual(p.exitcode, 0)
             self.assertEqual(results, [("ok", SCHEMA_VERSION)] * 5)
 
+    def test_multithreaded_wal_read_write_stress_no_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "stress_data"
+            db = AppDB(data_dir)
+            db.pin_connection()
+            errors: list[BaseException] = []
+            stop = threading.Event()
+            err_lock = threading.Lock()
+
+            def record_err(exc: BaseException) -> None:
+                with err_lock:
+                    errors.append(exc)
+
+            def writer(worker_id: int) -> None:
+                try:
+                    for i in range(60):
+                        ep_batch = [
+                            {
+                                "eid": f"{worker_id}_{i}_{j}",
+                                "gid": f"g-{worker_id}-{i}-{j}",
+                                "title": f"Ep {worker_id}-{i}-{j}",
+                                "program_id": f"p-{worker_id}",
+                                "series": f"Series {worker_id}",
+                                "cast_name": "Host",
+                            }
+                            for j in range(3)
+                        ]
+                        db.upsert_schedule_batch(ep_batch)
+                        db.add_notice("info", f"w{worker_id}-{i}", "ok")
+                except BaseException as exc:
+                    record_err(exc)
+
+            def reader() -> None:
+                try:
+                    while not stop.is_set():
+                        _ = db.list_episodes()
+                        _ = db.list_jobs()
+                        _ = db.list_notices(limit=20)
+                except BaseException as exc:
+                    record_err(exc)
+
+            try:
+                readers = [threading.Thread(target=reader) for _ in range(3)]
+                writers = [threading.Thread(target=writer, args=(wid,)) for wid in range(2)]
+                for t in readers + writers:
+                    t.start()
+                for t in writers:
+                    t.join(timeout=20)
+                stop.set()
+                for t in readers:
+                    t.join(timeout=10)
+            finally:
+                db.close()
+
+            self.assertEqual(errors, [], f"unexpected SQLite errors: {errors!r}")
+            self.assertEqual(len(db.list_episodes()), 2 * 60 * 3)
+
+    def test_upsert_schedule_batch_atomicity_and_mark_notice_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AppDB(Path(tmp) / "data")
+            # Invalid entry midway must roll back the entire batch atomically.
+            with self.assertRaises(ValueError):
+                db.upsert_schedule_batch([
+                    {
+                        "eid": "b1",
+                        "gid": "g1",
+                        "title": "Valid Ep",
+                        "program_id": "bp1",
+                        "series": "Batch Series",
+                    },
+                    {
+                        "eid": "b2",
+                        "gid": "g2",
+                        "title": "Bad Surrogate \ud800",
+                        "program_id": "bp2",
+                        "series": "Should Roll Back",
+                    },
+                ])
+            self.assertEqual(db.list_episodes(), [])
+            self.assertIsNone(db.get_program("bp1"))
+
+            count = db.upsert_schedule_batch([
+                {
+                    "eid": "b1",
+                    "gid": "g1",
+                    "title": "Valid Ep",
+                    "program_id": "bp1",
+                    "series": "Batch Series",
+                    "cast_name": "Cast A",
+                },
+                {
+                    "eid": "b2",
+                    "gid": "g2",
+                    "title": "Valid Ep 2",
+                    "program_id": "bp1",
+                    "series": "Batch Series",
+                    "cast_name": "Cast A",
+                },
+            ])
+            self.assertEqual(count, 2)
+            self.assertEqual(len(db.list_episodes()), 2)
+            self.assertIsNotNone(db.get_program("bp1"))
+
+            n1 = db.add_notice("info", "N1", "B1")
+            n2 = db.add_notice("info", "N2", "B2")
+            self.assertTrue(db.mark_notice_read(n1))
+            self.assertFalse(db.mark_notice_read(n1))
+            self.assertFalse(db.mark_notice_read(999999))
+            unread = db.list_notices(unread_only=True)
+            self.assertEqual([n["id"] for n in unread], [n2])
+            with self.assertRaises(ValueError):
+                db.mark_notice_read(True)  # type: ignore[arg-type]
+
+    def test_nested_connection_transactions_preserve_isolation_and_savepoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for pinned in (False, True):
+                data_dir = Path(tmp) / f"nested_{'pin' if pinned else 'unpin'}"
+                db = AppDB(data_dir)
+                if pinned:
+                    db.pin_connection()
+                try:
+                    # 1. Outer read + inner write upgrades to transaction and rolls back if outer fails.
+                    with self.assertRaisesRegex(RuntimeError, "outer fail"):
+                        with db.connection(write=False):
+                            with db.connection(write=True) as inner:
+                                self.assertTrue(inner.in_transaction)
+                                db.add_notice("info", "T1", "should rollback")
+                            raise RuntimeError("outer fail")
+                    self.assertEqual(db.list_notices(), [])
+
+                    # 2. Outer write + inner write fails & caught by outer -> inner rolled back via savepoint, outer survives.
+                    with db.connection(write=True):
+                        db.add_notice("info", "OuterOk", "kept")
+                        try:
+                            with db.connection(write=True):
+                                db.add_notice("info", "InnerFail", "rolled back")
+                                raise ValueError("inner boom")
+                        except ValueError:
+                            pass
+                    titles = [n["title"] for n in db.list_notices()]
+                    self.assertEqual(titles, ["OuterOk"])
+                finally:
+                    db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

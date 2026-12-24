@@ -48,16 +48,37 @@ def _ask(parent: W.QWidget | None, title: str, text: str) -> bool:
     return btn == W.QMessageBox.Yes
 
 
-def _open_local_path(win, path: Path, label: str) -> bool:
+def _open_local_path(
+    win,
+    path: Path,
+    label: str,
+    *,
+    dialog_parent: W.QWidget | None = None,
+    ensure_dir: bool = False,
+) -> bool:
     target = Path(path)
     if not target.exists():
-        msg = f"未找到{label}，文件可能已被移动或清理。"
-        win.status.setText(msg)
-        return False
-    ok = G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(target)))
+        if ensure_dir:
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                msg = f"无法创建{label}：{exc}"
+                win.status.setText(msg)
+                if dialog_parent is not None:
+                    _warn(dialog_parent, f"无法打开{label}", msg)
+                return False
+        else:
+            msg = f"未找到{label}，文件可能已被移动或清理。"
+            win.status.setText(msg)
+            if dialog_parent is not None:
+                _warn(dialog_parent, f"无法打开{label}", msg)
+            return False
+    ok = G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(target.resolve())))
     if ok is False:
         msg = f"无法打开{label}，请检查系统默认程序设置。"
         win.status.setText(msg)
+        if dialog_parent is not None:
+            _warn(dialog_parent, f"无法打开{label}", msg)
         return False
     return True
 
@@ -456,6 +477,9 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     save_btn = widgets.button("保存", _save, "primary")
     save_btn.setObjectName("primary")
     save_btn.setProperty("action_id", "settings_save")
+    save_btn.setDefault(True)
+    out_dir_edit.returnPressed.connect(_save)
+    ffmpeg_edit.returnPressed.connect(_save)
     footer_lay.addWidget(save_btn)
 
     # Expose key widgets for tests and callers
@@ -525,7 +549,9 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     sc_lay.addLayout(sc_text_col, 1)
     open_root_btn = widgets.button(
         "打开成片目录",
-        lambda _checked=False: _open_local_path(win, out_dir, "成片目录"),
+        lambda _checked=False: _open_local_path(
+            win, out_dir, "成片目录", dialog_parent=dlg, ensure_dir=True
+        ),
     )
     sc_lay.addWidget(open_root_btn)
     body_lay.addWidget(summary_card)
@@ -578,7 +604,7 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             return
         fp = str(item.get("file_path") or "")
         if fp:
-            _open_local_path(win, Path(fp), "视频文件")
+            _open_local_path(win, Path(fp), "视频文件", dialog_parent=dlg)
 
     def _open_selected_folder(_checked: bool = False) -> None:
         item = _selected_item()
@@ -586,7 +612,7 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             return
         fp = str(item.get("file_path") or "")
         if fp:
-            _open_local_path(win, Path(fp).parent, "所在文件夹")
+            _open_local_path(win, Path(fp).parent, "所在文件夹", dialog_parent=dlg)
 
     def _recycle_selected(_checked: bool = False) -> None:
         item = _selected_item()
@@ -649,7 +675,7 @@ def library_dialog(win, parent=None) -> bool:
     return _exec_dialog(dlg)
 
 
-# ── 3. Diagnostics Dialog (3 cards + collapsed tech drawer) ───────────────
+# ── 3. Diagnostics Dialog (cards + collapsed tech drawer) ─────────────────
 
 
 def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
@@ -661,7 +687,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     )
 
     report = win.backend.run_diagnostics(probe_write=True)
-    checks = list(report.get("checks") or [])[:3]
+    checks = list(report.get("checks") or [])
     bundle = str(report.get("bundle") or "")
     has_fail = any(str(c.get("status") or "").lower() == "fail" for c in checks)
     has_warn = any(str(c.get("status") or "").lower() == "warn" for c in checks)
@@ -676,8 +702,18 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         verdict = "就绪"
         verdict_desc = "所有核心组件状态正常，可以开始录制。"
 
+    scroll = W.QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(W.QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
+    content = W.QWidget()
+    content_lay = W.QVBoxLayout(content)
+    content_lay.setContentsMargins(0, 0, 4, 0)
+    content_lay.setSpacing(12)
+
     banner = W.QFrame()
     banner.setObjectName("info_banner")
+    banner.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
     if not has_fail and not has_warn:
         banner.setProperty("accent", "brand")
     b_lay = W.QVBoxLayout(banner)
@@ -685,34 +721,47 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     b_lay.setSpacing(2)
     b_lay.addWidget(widgets.label(f"自检结论：{verdict}", "subtitle"))
     b_lay.addWidget(widgets.label(verdict_desc, "muted"))
-    body_lay.addWidget(banner)
+    content_lay.addWidget(banner)
 
     cards: list[W.QFrame] = []
     for item in checks:
         card = _make_check_card(item)
+        card.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
         cards.append(card)
-        body_lay.addWidget(card)
+        content_lay.addWidget(card)
 
     tech_toggle = W.QPushButton("展开技术详情 ▸")
     tech_toggle.setObjectName("advanced_toggle")
     tech_toggle.setCursor(C.Qt.PointingHandCursor)
-    body_lay.addWidget(tech_toggle)
+    content_lay.addWidget(tech_toggle)
 
     tech_box = W.QPlainTextEdit()
     tech_box.setObjectName("diag_tech_box")
     tech_box.setReadOnly(True)
     tech_box.setPlainText(bundle)
     tech_box.setVisible(False)
-    tech_box.setMinimumHeight(140)
-    body_lay.addWidget(tech_box)
+    tech_box.setMinimumHeight(180)
+    content_lay.addWidget(tech_box)
+
+    content_lay.addStretch()
+    scroll.setWidget(content)
+    body_lay.addWidget(scroll, 1)
+
+    collapsed_h = [dlg.height()]
 
     def _toggle_tech(_checked: bool = False) -> None:
         show = not tech_box.isVisible()
-        tech_box.setVisible(show)
-        tech_toggle.setText("收起技术详情 ▾" if show else "展开技术详情 ▸")
+        if show:
+            collapsed_h[0] = dlg.height()
+            tech_box.setVisible(True)
+            tech_toggle.setText("收起技术详情 ▾")
+            dlg.resize(dlg.width(), max(dlg.height(), 640))
+        else:
+            tech_box.setVisible(False)
+            tech_toggle.setText("展开技术详情 ▸")
+            dlg.resize(dlg.width(), collapsed_h[0])
 
     tech_toggle.clicked.connect(_toggle_tech)
-    body_lay.addStretch()
 
     copy_status_lbl = widgets.label("", "tertiary")
 
@@ -732,6 +781,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     footer_lay.addWidget(widgets.button("关闭", dlg.accept, "primary"))
 
     dlg.check_cards = cards  # type: ignore[attr-defined]
+    dlg.scroll_area = scroll  # type: ignore[attr-defined]
     dlg.tech_toggle = tech_toggle  # type: ignore[attr-defined]
     dlg.tech_box = tech_box  # type: ignore[attr-defined]
     dlg.report = report  # type: ignore[attr-defined]
@@ -796,16 +846,15 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     msg_lbl = widgets.label("", "tertiary", wrap=True)
 
-    def _parse_paste(_checked: bool = False) -> None:
-        raw = paste_edit.toPlainText().strip()
-        if not raw:
-            msg_lbl.setText("请先粘贴凭据内容。")
-            return
+    def _apply_parsed_auth(raw: str) -> bool:
         try:
             parsed = services.parse_auth_input(raw)
         except Exception as exc:
-            msg_lbl.setText(f"解析失败：{exc}")
-            return
+            safe_err = services.redact_error(exc)
+            short_err = (safe_err[:140] + "…") if len(safe_err) > 140 else safe_err
+            msg_lbl.setText(f"解析失败：{short_err}")
+            msg_lbl.setToolTip(safe_err[:500])
+            return False
         if isinstance(parsed, tuple) and len(parsed) >= 2:
             rt, ak = parsed[0], parsed[1]
         elif isinstance(parsed, dict):
@@ -813,12 +862,27 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             ak = str(parsed.get("api_key") or "")
         else:
             msg_lbl.setText("未能识别凭据格式，请手动填写。")
-            return
+            msg_lbl.setToolTip("")
+            return False
         if rt:
             refresh_edit.setText(str(rt))
         if ak:
             api_key_edit.setText(str(ak))
-        msg_lbl.setText("已解析并填入上方字段（已隐藏明文）。")
+        paste_edit.clear()
+        msg_lbl.setText("已解析并填入下方密文字段，粘贴区已自动清空。")
+        msg_lbl.setToolTip("")
+        return True
+
+    def _parse_paste(_checked: bool = False) -> None:
+        raw = paste_edit.toPlainText().strip()
+        if not raw:
+            msg_lbl.setText("请先粘贴凭据内容。")
+            msg_lbl.setToolTip("")
+            return
+        try:
+            _apply_parsed_auth(raw)
+        finally:
+            paste_edit.clear()
 
     def _choose_json_file(_checked: bool = False) -> None:
         chosen, _ = W.QFileDialog.getOpenFileName(
@@ -829,20 +893,27 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         )
         if not chosen:
             return
+        paste_edit.clear()
         file_path = Path(chosen)
         try:
             if not file_path.is_file():
                 msg_lbl.setText("所选路径不是有效文件。")
+                msg_lbl.setToolTip("")
                 return
             if file_path.stat().st_size > 1024 * 1024:
                 msg_lbl.setText("凭据文件过大（超过 1 MB），请确认选择了正确的 JSON 文件。")
+                msg_lbl.setToolTip("")
                 return
             content = file_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            msg_lbl.setText("读取文件失败：文件不是有效的 UTF-8 编码。")
+            msg_lbl.setToolTip("")
+            return
         except Exception as exc:
             msg_lbl.setText(f"读取文件失败：{type(exc).__name__}")
+            msg_lbl.setToolTip("")
             return
-        paste_edit.setPlainText(content)
-        _parse_paste()
+        _apply_parsed_auth(content.strip())
 
     choose_file_btn = widgets.button("选择 JSON 文件…", _choose_json_file)
     choose_file_btn.setObjectName("auth_choose_file_btn")
@@ -892,6 +963,9 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     footer_lay.addStretch()
     footer_lay.addWidget(widgets.button("取消", dlg.reject))
     save_btn = widgets.button("保存凭据", _save, "primary")
+    save_btn.setDefault(True)
+    refresh_edit.returnPressed.connect(_save)
+    api_key_edit.returnPressed.connect(_save)
     footer_lay.addWidget(save_btn)
 
     dlg.paste_edit = paste_edit  # type: ignore[attr-defined]
@@ -950,6 +1024,13 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     form.addRow("录制机位", cam_combo)
     body_lay.addLayout(form)
 
+    hint_lbl = widgets.label(
+        "提示：若该场次正在直播或已有可录回放，添加后将立即开始录制。",
+        "tertiary",
+        wrap=True,
+    )
+    body_lay.addWidget(hint_lbl)
+
     important_chk = widgets.SwitchCheckBox("标为重要")
     body_lay.addWidget(important_chk)
 
@@ -961,6 +1042,7 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         raw = ref_edit.text().strip()
         if not raw:
             msg_lbl.setText("请输入场次号、链接或 GID。")
+            msg_lbl.setToolTip("")
             return
         cam_val = str(cam_combo.currentData() or "main")
         cameras = ("main", "secondary") if cam_val == "both" else (cam_val,)
@@ -972,8 +1054,12 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
                 important=important_chk.isChecked(),
             )
         except Exception as exc:
-            msg_lbl.setText(f"添加失败：{exc}")
+            safe_err = services.redact_error(exc)
+            short_err = (safe_err[:140] + "…") if len(safe_err) > 140 else safe_err
+            msg_lbl.setText(f"添加失败：{short_err}")
+            msg_lbl.setToolTip(safe_err[:500])
             return
+        msg_lbl.setToolTip("")
         ep_obj = result.get("episode") if isinstance(result, dict) else None
         eid = str(
             (result.get("eid") if isinstance(result, dict) else "")
@@ -989,11 +1075,21 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     footer_lay.addStretch()
     footer_lay.addWidget(widgets.button("取消", dlg.reject))
     submit_btn = widgets.button("添加并预约", _submit, "primary")
+    submit_btn.setDefault(True)
+    ref_edit.returnPressed.connect(_submit)
+
+    def _sync_submit_label(_index: int = 0) -> None:
+        is_vod = str(mode_combo.currentData() or "") == "vod"
+        submit_btn.setText("添加并开始补录" if is_vod else "添加并预约")
+
+    mode_combo.currentIndexChanged.connect(_sync_submit_label)
+    _sync_submit_label()
     footer_lay.addWidget(submit_btn)
 
     dlg.ref_edit = ref_edit  # type: ignore[attr-defined]
     dlg.mode_combo = mode_combo  # type: ignore[attr-defined]
     dlg.cam_combo = cam_combo  # type: ignore[attr-defined]
+    dlg.hint_lbl = hint_lbl  # type: ignore[attr-defined]
     dlg.important_chk = important_chk  # type: ignore[attr-defined]
     dlg.msg_lbl = msg_lbl  # type: ignore[attr-defined]
     dlg.submit_btn = submit_btn  # type: ignore[attr-defined]

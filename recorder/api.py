@@ -59,6 +59,7 @@ LIVE_ESTIMATE_SECONDS = 3600
 MAX_JSON_BYTES = 16 * 1024 * 1024
 PROGRAM_FALLBACK_TTL_S = 600.0
 _POSITIVE_ID_RE = re.compile(r"^[1-9][0-9]{0,14}$")
+_OPERATION_NAME_RE = re.compile(r"^\s*(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _READ_CHUNK_BYTES = 16 * 1024
 _PROGRAM_ERROR_KEYWORDS = (
     "field",
@@ -223,7 +224,7 @@ def _is_program_field_error(payload: object) -> bool:
     for err in errors:
         msg = str(err.get("message") or "") if isinstance(err, dict) else str(err)
         low = msg.casefold()
-        if "program" in low and any(kw in low for kw in _PROGRAM_ERROR_KEYWORDS):
+        if ("program" in low or "teacher" in low) and any(kw in low for kw in _PROGRAM_ERROR_KEYWORDS):
             return True
     return False
 
@@ -457,35 +458,43 @@ class SourceClient:
     PROGRAM_FALLBACK_TTL_S = PROGRAM_FALLBACK_TTL_S
 
     RICH_SCHEDULE_QUERY_TEMPLATE = (
-        "{{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
-        "edges {{ node {{ id title startedAt startsAt program {{ id name }} "
+        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
+        "edges {{ node {{ id title startedAt startsAt program {{ id title }} teachers {{ name }} "
         "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
         " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
         "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
-        "edges {{ node {{ id title startsAt program {{ id name }} }} }} }} }}"
+        "edges {{ node {{ id title startsAt program {{ id title }} teachers {{ name }} }} }} }}\n"
+        " endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
+        "edges {{ node {{ id title startsAt startedAt endedAt program {{ id title }} teachers {{ name }} "
+        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
     )
     BASIC_SCHEDULE_QUERY_TEMPLATE = (
-        "{{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
+        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
         "edges {{ node {{ id title startedAt startsAt "
         "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
         " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
         "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
-        "edges {{ node {{ id title startsAt }} }} }} }}"
+        "edges {{ node {{ id title startsAt }} }} }}\n"
+        " endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
+        "edges {{ node {{ id title startsAt startedAt endedAt "
+        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
     )
     RICH_EPISODE_LOOKUP_QUERY = (
-        "query EpisodeLookup($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title startsAt startedAt endedAt program { id name } "
+        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
+        "... on Episode { id title startsAt startedAt endedAt program { id title } teachers { name } "
         "liveStreamings { streamingType streamingUrl } "
         "archiveStreamings { streamingType streamingUrl } } } }"
     )
     BASIC_EPISODE_LOOKUP_QUERY = (
-        "query EpisodeLookup($episodeId: ID!) { node(id: $episodeId) { "
+        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
         "... on Episode { id title startsAt startedAt endedAt "
         "liveStreamings { streamingType streamingUrl } "
         "archiveStreamings { streamingType streamingUrl } } } }"
     )
     EPISODE_STATE_QUERY = (
-        "query EpisodeState($episodeId: ID!) { node(id: $episodeId) { "
+        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
         "... on Episode { id liveStreamings { streamingUrl } } } }"
     )
     ARCHIVE_DETAIL = (
@@ -499,7 +508,7 @@ class SourceClient:
         "archiveStreamings { id streamingType streamingUrl } } } }"
     )
     EPISODE_BOUNDS = (
-        "query EpisodeBounds($episodeId: ID!) { node(id: $episodeId) { "
+        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
         "... on Episode { id startedAt endedAt } } }"
     )
 
@@ -605,10 +614,19 @@ class SourceClient:
         variables: dict | None = None,
         *,
         return_400_payload: bool = False,
+        operation_name: str | None = None,
     ) -> tuple[int, dict]:
         url = _validate_http_url(self.cfg.graphql_url, label="GraphQL endpoint")
         token = self._token()
-        body = json.dumps({"query": query, "variables": variables or {}}, ensure_ascii=False).encode("utf-8")
+        op_name = operation_name
+        if not op_name:
+            match = _OPERATION_NAME_RE.match(query)
+            if match:
+                op_name = match.group(1)
+        payload_dict: dict[str, Any] = {"query": query, "variables": variables or {}}
+        if op_name:
+            payload_dict["operationName"] = op_name
+        body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         status, payload = self._request(
             "POST",
             url,
@@ -674,15 +692,18 @@ class SourceClient:
         self,
         on_air_limit: int = 30,
         scheduled_limit: int = 50,
+        ended_limit: int = 40,
     ) -> tuple[list[EpisodeMeta], dict]:
-        """Fetch ON_AIR and SCHEDULED episodes with automatic program-field degradation."""
+        """Fetch ENDED, SCHEDULED, and ON_AIR episodes with automatic program-field degradation."""
         rich_query = self.RICH_SCHEDULE_QUERY_TEMPLATE.format(
             on_air=int(on_air_limit),
             scheduled=int(scheduled_limit),
+            ended=int(ended_limit),
         )
         basic_query = self.BASIC_SCHEDULE_QUERY_TEMPLATE.format(
             on_air=int(on_air_limit),
             scheduled=int(scheduled_limit),
+            ended=int(ended_limit),
         )
         status, payload = self._graphql_with_program_fallback(
             rich_query,
@@ -696,8 +717,14 @@ class SourceClient:
             raise RuntimeError("SCHEDULE_DATA_INVALID")
 
         by_eid: dict[str, EpisodeMeta] = {}
-        counts = {"onAirEpisodes": 0, "scheduledEpisodes": 0}
-        for field_name, is_live in (("scheduledEpisodes", False), ("onAirEpisodes", True)):
+        counts = {"onAirEpisodes": 0, "scheduledEpisodes": 0, "endedEpisodes": 0}
+        for field_name, is_live in (
+            ("endedEpisodes", False),
+            ("scheduledEpisodes", False),
+            ("onAirEpisodes", True),
+        ):
+            if field_name == "endedEpisodes" and field_name not in data:
+                continue
             page = data.get(field_name)
             edges = page.get("edges") if isinstance(page, dict) else None
             if not isinstance(edges, list):
@@ -719,7 +746,12 @@ class SourceClient:
                 if end_ts is None:
                     end_ts = start_ts + LIVE_ESTIMATE_SECONDS
                 program_id, series, cast = extract_program_fields(node)
-                cameras = normalize_cameras(node.get("liveStreamings"))
+                archive_cams = normalize_cameras(node.get("archiveStreamings"))
+                has_archive = bool(archive_cams)
+                if field_name == "endedEpisodes":
+                    cameras = archive_cams
+                else:
+                    cameras = normalize_cameras(node.get("liveStreamings"))
                 title = str(node.get("title") or "标题待公布")[:250]
                 by_eid[eid] = EpisodeMeta(
                     eid=eid,
@@ -732,14 +764,16 @@ class SourceClient:
                     end_ts=end_ts,
                     is_live=is_live,
                     cameras=cameras,
-                    has_archive=bool(normalize_cameras(node.get("archiveStreamings"))),
+                    has_archive=has_archive,
                 )
 
         meta = {
             "on_air_count": counts["onAirEpisodes"],
             "scheduled_count": counts["scheduledEpisodes"],
+            "ended_count": counts["endedEpisodes"],
             "on_air_truncated": counts["onAirEpisodes"] >= int(on_air_limit),
             "scheduled_truncated": counts["scheduledEpisodes"] >= int(scheduled_limit),
+            "ended_truncated": counts["endedEpisodes"] >= int(ended_limit),
         }
         return list(by_eid.values()), meta
 

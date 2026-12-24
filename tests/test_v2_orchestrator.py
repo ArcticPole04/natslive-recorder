@@ -1342,6 +1342,36 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(self.db.get_job(job2["job_id"])["state"], "CANCELLED")
         self.assertEqual(hls_calls, [])
 
+    def test_pre_running_thread_crash_transitions_booked_to_failed(self) -> None:
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9701",
+                gid=episode_gid("9701"),
+                title="启动期崩溃兜底测试",
+                program_id="516",
+                series="崩溃兜底系列",
+                start_ts=1_750_160_000,
+                end_ts=1_750_163_600,
+                is_live=True,
+                cameras=("main",),
+            ),
+        ])
+        orch = self._make_orch(
+            hls_runner=lambda *a, **kw: None,
+            deliver_fn=_make_deliver_fn([_make_metrics()]),
+        )
+        job = orch.book_episode("9701", cameras=("main",), mode="live")[0]
+        self.assertEqual(job["state"], "BOOKED")
+
+        # Simulate crash inside run_job before the job transitions out of BOOKED.
+        orch.run_job = lambda _jid: (_ for _ in ()).throw(RuntimeError("sqlite readonly before claim"))  # type: ignore[method-assign]
+        orch._run_job_thread(job["job_id"])
+
+        after = self.db.get_job(job["job_id"])
+        self.assertIsNotNone(after)
+        self.assertEqual(after["state"], "FAILED")
+        self.assertIn("sqlite readonly before claim", after["last_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

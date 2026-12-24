@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -136,7 +137,13 @@ class DesktopBackendTests(unittest.TestCase):
                 backend.seed_preview(now=1_700_000_000)
                 snap = backend.snapshot()
                 self.assertTrue(snap["offline"])
-                self.assertEqual(len(snap["episodes"]), 6)
+                self.assertEqual(len(snap["episodes"]), 7)
+                self.assertEqual(backend.get_starred_eids(), ["900002"])
+                ended_archives = [
+                    ep for ep in snap["episodes"]
+                    if not ep["is_live"] and ep["has_archive"] and (ep["end_ts"] or 0) < 1_700_000_000
+                ]
+                self.assertGreaterEqual(len(ended_archives), 2)
                 self.assertFalse(snap["auth_exists"])
                 self.assertEqual(snap["active_streams"], [])
                 self.assertFalse(backend.refresh_schedule_async())
@@ -552,6 +559,206 @@ class DesktopBackendTests(unittest.TestCase):
             res = backend.orchestrator.sync_schedule()
             self.assertEqual(res.get("aborted"), True)
             self.assertEqual(backend.drain_events(), [])
+
+    def test_sync_error_persists_deduplicated_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            fake_orch = mock.Mock()
+            fake_orch.output_dir.return_value = Path(tmp) / "out"
+            fake_orch.active_watch_streams.return_value = []
+            fake_orch.startup_recovery.return_value = {}
+            fake_orch.sync_schedule.side_effect = RuntimeError("HTTP 400 test failure")
+
+            backend = DesktopBackend(data_dir, offline=False, orchestrator=fake_orch)
+            try:
+                self.assertTrue(backend.refresh_schedule_async())
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and backend.snapshot()["syncing"]:
+                    time.sleep(0.02)
+                snap = backend.snapshot()
+                self.assertIn("HTTP 400 test failure", snap["sync_error"])
+                notices = snap["notices"]
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0]["title"], "刷新节目表失败")
+                self.assertIn("HTTP 400 test failure", notices[0]["body"])
+
+                # Second identical error should not duplicate unread notice.
+                self.assertTrue(backend.refresh_schedule_async())
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and backend.snapshot()["syncing"]:
+                    time.sleep(0.02)
+                self.assertEqual(len(backend.snapshot()["notices"]), 1)
+            finally:
+                backend.shutdown()
+
+    def test_toggle_star_episode_persistence_sync_and_closed_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            backend = DesktopBackend(data_dir, offline=True)
+            try:
+                backend.db.upsert_episodes([
+                    {"eid": "7001", "gid": "g1", "title": "Booked Star Ep"},
+                    {"eid": "7002", "gid": "g2", "title": "Running Star Ep"},
+                ])
+                booked_job = backend.db.upsert_job(
+                    "7001",
+                    camera="main",
+                    mode="live",
+                    state="BOOKED",
+                    important=False,
+                    auto_replay=False,
+                    quality_override="720p",
+                    max_runtime_override=3600,
+                )
+                running_job = backend.db.upsert_job(
+                    "7002",
+                    camera="main",
+                    mode="live",
+                    state="RUNNING",
+                    important=False,
+                )
+
+                self.assertEqual(backend.get_starred_eids(), [])
+                self.assertTrue(backend.toggle_star_episode("7001"))
+                self.assertEqual(backend.get_starred_eids(), ["7001"])
+
+                # BOOKED job must sync important=True while preserving overrides.
+                updated_booked = backend.db.get_job(booked_job["job_id"])
+                self.assertTrue(updated_booked["important"])
+                self.assertFalse(updated_booked["auto_replay"])
+                self.assertEqual(updated_booked["quality_override"], "720p")
+                self.assertEqual(updated_booked["max_runtime_override"], 3600)
+
+                # Toggle off syncs important=False.
+                self.assertFalse(backend.toggle_star_episode("7001"))
+                self.assertEqual(backend.get_starred_eids(), [])
+                self.assertFalse(backend.db.get_job(booked_job["job_id"])["important"])
+
+                # RUNNING job must NOT be modified.
+                self.assertTrue(backend.toggle_star_episode("7002"))
+                self.assertEqual(backend.get_starred_eids(), ["7002"])
+                still_running = backend.db.get_job(running_job["job_id"])
+                self.assertEqual(still_running["state"], "RUNNING")
+                self.assertFalse(still_running["important"])
+
+                with self.assertRaises(ValueError):
+                    backend.toggle_star_episode("   ")
+
+                # Validate DB setting rejects invalid types and deduplicates tuples.
+                backend.db.set_settings({"starred_eids": ("7003", " 7003 ", "", "7004")})
+                self.assertEqual(backend.get_starred_eids(), ["7003", "7004"])
+                with self.assertRaises(ValueError):
+                    backend.db.set_settings({"starred_eids": "7003"})
+                with self.assertRaises(ValueError):
+                    backend.db.set_settings({"starred_eids": [123]})
+            finally:
+                backend.shutdown()
+
+            with self.assertRaisesRegex(RuntimeError, "BACKEND_CLOSED"):
+                backend.toggle_star_episode("7001")
+
+    def test_rotating_redacted_file_logging_and_shutdown_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            backend = DesktopBackend(data_dir, offline=False, source=_FakeSource())
+            try:
+                log_path = data_dir / "logs" / "desktop.log"
+                self.assertTrue(log_path.is_file())
+                backend.log.warning(
+                    "test secret leak check url=https://cdn.example/a.m3u8?token=SUPER_SECRET_TOKEN_XYZ123"
+                )
+            finally:
+                backend.shutdown()
+
+            content = (data_dir / "logs" / "desktop.log").read_text(encoding="utf-8")
+            self.assertNotIn("SUPER_SECRET_TOKEN_XYZ123", content)
+            self.assertIn("[URL_REDACTED]", content)
+
+    def test_mark_notice_read_and_notice_eid_enrichment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            backend = DesktopBackend(data_dir, offline=True)
+            try:
+                backend.db.upsert_episodes([{"eid": "8001", "gid": "g1", "title": "Notice Ep"}])
+                job = backend.db.upsert_job("8001", camera="main", mode="live", state="BOOKED")
+                n1 = backend.db.add_notice("info", "Linked", "Body 1", job_id=job["job_id"])
+                n2 = backend.db.add_notice("info", "Plain", "Body 2")
+
+                snap = backend.snapshot()
+                by_id = {n["id"]: n for n in snap["notices"]}
+                self.assertEqual(by_id[n1]["eid"], "8001")
+                self.assertEqual(by_id[n2]["eid"], "")
+                self.assertEqual(snap["unread_notices"], 2)
+
+                self.assertTrue(backend.mark_notice_read(n1))
+                self.assertFalse(backend.mark_notice_read(n1))
+                self.assertEqual(backend.snapshot()["unread_notices"], 1)
+            finally:
+                backend.shutdown()
+
+            with self.assertRaisesRegex(RuntimeError, "BACKEND_CLOSED"):
+                backend.mark_notice_read(n2)
+
+    def test_power_schedule_state_far_future_imminent_and_running(self):
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            backend = DesktopBackend(data_dir, offline=True, clock=lambda: now)
+            try:
+                # 1. No active jobs -> (False, None)
+                self.assertEqual(backend.power_schedule_state(), (False, None))
+
+                # 2. Far future (26 days away) -> keep_awake=False, wake_ts=start-180
+                far_ts = int(now + 26 * 86400)
+                backend.db.upsert_episodes([
+                    {"eid": "9001", "gid": "g1", "title": "Far Future", "start_ts": far_ts, "is_live": False},
+                    {"eid": "9002", "gid": "g2", "title": "Soon Live", "start_ts": int(now + 600), "is_live": False},
+                    {"eid": "9003", "gid": "g3", "title": "Running Ep", "start_ts": far_ts, "is_live": True},
+                ])
+                j_far = backend.db.upsert_job("9001", camera="main", mode="live", state="BOOKED")
+                keep, wake = backend.power_schedule_state(imminent_window_s=900, wake_lead_s=180)
+                self.assertFalse(keep)
+                self.assertEqual(wake, far_ts - 180)
+
+                # 3. Imminent (10 minutes away) -> keep_awake=True
+                j_soon = backend.db.upsert_job("9002", camera="main", mode="live", state="BOOKED")
+                keep, wake = backend.power_schedule_state(imminent_window_s=900, wake_lead_s=180)
+                self.assertTrue(keep)
+                self.assertEqual(wake, far_ts - 180)
+
+                # 4. Cancel imminent, add RUNNING -> keep_awake=True
+                backend.cancel_job(j_soon["job_id"])
+                backend.cancel_job(j_far["job_id"])
+                backend.db.upsert_job("9003", camera="main", mode="live", state="RUNNING")
+                keep, wake = backend.power_schedule_state()
+                self.assertTrue(keep)
+                self.assertIsNone(wake)
+            finally:
+                backend.shutdown()
+
+    def test_multi_backend_log_lifecycle_and_password_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            be_a = DesktopBackend(root / "data_a", offline=False)
+            be_b = DesktopBackend(root / "data_b", offline=False)
+            try:
+                be_a.shutdown()
+                # Closing backend A must NOT stop backend B's rotating file logger.
+                be_b.log.warning(
+                    "db auth failed password=SuperSecretPass999 token=short12 "
+                    "hosts=h1,alice:Secret99@db.example.com postgres://bob:PgPass88@db.example.com/app"
+                )
+                log_b = root / "data_b" / "logs" / "desktop.log"
+                self.assertTrue(log_b.is_file())
+                content = log_b.read_text(encoding="utf-8")
+                self.assertIn("db auth failed", content)
+                self.assertNotIn("SuperSecretPass999", content)
+                self.assertNotIn("short12", content)
+                self.assertNotIn("Secret99", content)
+                self.assertNotIn("PgPass88", content)
+                self.assertIn("[USERINFO_REDACTED]@db.example.com", content)
+            finally:
+                be_b.shutdown()
 
 
 if __name__ == "__main__":

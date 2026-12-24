@@ -34,6 +34,8 @@ from recorder.orchestrator import JobOrchestrator
 from recorder.util import (
     StorageError,
     build_logger,
+    close_file_logging,
+    configure_rotating_file_logging,
     move_to_recycle_bin,
     redact_error,
     write_json_atomic,
@@ -90,6 +92,7 @@ __all__ = [
     "grade_display_label",
     "move_to_recycle_bin",
     "parse_auth_input",
+    "redact_error",
 ]
 
 
@@ -186,36 +189,49 @@ class DesktopBackend:
         self._sync_thread: threading.Thread | None = None
 
         self.db = AppDB(self.data_dir)
-        self._output_roots_path = self.data_dir / _OUTPUT_ROOTS_FILENAME
-        self._known_output_roots: list[str] = self._load_output_roots()
-        self.auth: AuthManager | None = None
-        self.source: SourceClient | None = None
-        self.orchestrator: JobOrchestrator | None = None
+        try:
+            self.db.pin_connection()
+            self._output_roots_path = self.data_dir / _OUTPUT_ROOTS_FILENAME
+            self._known_output_roots: list[str] = self._load_output_roots()
+            self.auth: AuthManager | None = None
+            self.source: SourceClient | None = None
+            self.orchestrator: JobOrchestrator | None = None
 
-        if not self.offline:
-            self.auth = auth if auth is not None else AuthManager(self.data_dir)
-            self.source = source if source is not None else SourceClient(tokens=self.auth)
-            self.orchestrator = (
-                orchestrator
-                if orchestrator is not None
-                else JobOrchestrator(
-                    self.db,
-                    self.source,
-                    repo_root=self.repo_root,
-                    recycle_fn=recycle_fn,
-                    clock=clock,
-                    on_update=self._on_orchestrator_event,
+            if not self.offline:
+                self.auth = auth if auth is not None else AuthManager(self.data_dir)
+                self.source = source if source is not None else SourceClient(tokens=self.auth)
+                self.orchestrator = (
+                    orchestrator
+                    if orchestrator is not None
+                    else JobOrchestrator(
+                        self.db,
+                        self.source,
+                        repo_root=self.repo_root,
+                        recycle_fn=recycle_fn,
+                        clock=clock,
+                        on_update=self._on_orchestrator_event,
+                    )
                 )
-            )
-            try:
-                self.db.migrate_from_v1(self.repo_root)
-            except Exception as exc:
-                self.log.warning("V1 migration skipped due to error: %s", redact_error(exc))
-            try:
-                self.orchestrator.startup_recovery()
-            except Exception as exc:
-                self.log.warning("startup recovery skipped due to error: %s", redact_error(exc))
-        self._remember_output_root(self.output_dir())
+                try:
+                    configure_rotating_file_logging(
+                        self.data_dir / "logs" / "desktop.log",
+                        owner=self,
+                    )
+                except OSError as exc:
+                    self.log.warning("failed to configure rotating file logging: %s", redact_error(exc))
+                try:
+                    self.db.migrate_from_v1(self.repo_root)
+                except Exception as exc:
+                    self.log.warning("V1 migration skipped due to error: %s", redact_error(exc))
+                try:
+                    self.orchestrator.startup_recovery()
+                except Exception as exc:
+                    self.log.warning("startup recovery skipped due to error: %s", redact_error(exc))
+            self._remember_output_root(self.output_dir())
+        except BaseException:
+            self.db.close()
+            close_file_logging(owner=self)
+            raise
 
     def _on_orchestrator_event(self, payload: dict[str, Any]) -> None:
         if isinstance(payload, dict):
@@ -399,6 +415,20 @@ class DesktopBackend:
                 "cameras": ["main", "secondary"],
                 "has_archive": False,
             },
+            {
+                "eid": "900007",
+                "gid": "gid-900007",
+                "title": "スパイス研究部 #07（過去回アーカイブ）",
+                "program_id": "prog-spice",
+                "series": "スパイス研究部",
+                "cast": "田中れん・中村みお",
+                "description": "2カメラ対応の過去回アーカイブサンプルです。",
+                "start_ts": base_ts - 172800,
+                "end_ts": base_ts - 169200,
+                "is_live": False,
+                "cameras": ["main", "secondary"],
+                "has_archive": True,
+            },
         ]
         self.db.upsert_episodes(samples)
         for ep in samples:
@@ -406,7 +436,7 @@ class DesktopBackend:
         self.db.upsert_job("900002", camera="main", mode="live", state="BOOKED", important=True)
         self.db.upsert_job("900003", camera="main", mode="live", state="BOOKED")
         self.db.upsert_job("900003", camera="secondary", mode="live", state="BOOKED")
-        self.db.set_settings({"follows": ["佐藤あおい", "鈴木さくら"]})
+        self.db.set_settings({"follows": ["佐藤あおい", "鈴木さくら"], "starred_eids": ["900002"]})
         self.db.add_notice(
             "info",
             "离线预览模式已就绪",
@@ -442,6 +472,20 @@ class DesktopBackend:
                     closing = self._closing
                 if not closing:
                     self.log.warning("background schedule sync failed: %s", error_text)
+                    try:
+                        notice_title = "刷新节目表失败"
+                        notice_body = f"获取节目表时发生异常：{error_text}"
+                        recent = self.db.list_notices(limit=1)
+                        is_dup = bool(
+                            recent
+                            and not recent[0].get("read")
+                            and recent[0].get("title") == notice_title
+                            and recent[0].get("body") == notice_body
+                        )
+                        if not is_dup:
+                            self.db.add_notice("error", notice_title, notice_body)
+                    except Exception as notice_exc:
+                        self.log.warning("failed to record sync error notice: %s", redact_error(notice_exc))
             finally:
                 finished_at = float(self._clock())
                 with self._state_lock:
@@ -489,6 +533,45 @@ class DesktopBackend:
     def has_pending_work(self) -> bool:
         return bool(self.db.list_jobs(states=("BOOKED", "RUNNING", "HEALING_WAIT")))
 
+    def power_schedule_state(
+        self,
+        *,
+        imminent_window_s: int = 900,
+        wake_lead_s: int = 180,
+    ) -> tuple[bool, int | None]:
+        """Return (keep_awake_now, next_wake_epoch) based on active/booked jobs."""
+        now = float(self._clock())
+        active_jobs = self.db.list_jobs(states=("BOOKED", "RUNNING", "HEALING_WAIT"))
+        if not active_jobs:
+            return False, None
+        keep_awake_now = False
+        next_wake: int | None = None
+        ep_cache: dict[str, dict[str, Any] | None] = {}
+        for job in active_jobs:
+            state = str(job.get("state") or "")
+            if state in ("RUNNING", "HEALING_WAIT"):
+                keep_awake_now = True
+                continue
+            if str(job.get("mode") or "") == "vod":
+                keep_awake_now = True
+                continue
+            eid = str(job.get("eid") or "")
+            if eid not in ep_cache:
+                ep_cache[eid] = self.db.get_episode(eid)
+            ep = ep_cache[eid]
+            if ep is None:
+                continue
+            start_ts = ep.get("start_ts")
+            if bool(ep.get("is_live")) or (
+                start_ts is not None and float(start_ts) <= now + imminent_window_s
+            ):
+                keep_awake_now = True
+            elif start_ts is not None:
+                wake_ts = max(int(now) + 30, int(start_ts) - int(wake_lead_s))
+                if next_wake is None or wake_ts < next_wake:
+                    next_wake = wake_ts
+        return keep_awake_now, next_wake
+
     def active_streams(self) -> list[object]:
         if self.offline or self.orchestrator is None:
             return []
@@ -519,6 +602,8 @@ class DesktopBackend:
                 self.orchestrator.shutdown()
             except Exception as exc:
                 self.log.warning("orchestrator.shutdown failed: %s", redact_error(exc))
+        self.db.close()
+        close_file_logging(owner=self)
 
     # ── Paths, snapshot & human-readable library ──────────────────────────
 
@@ -531,8 +616,16 @@ class DesktopBackend:
         settings = self.db.get_all_settings()
         episodes = self.db.list_episodes()
         jobs = self.db.list_jobs()
+        job_eid_map = {
+            str(j["job_id"]): str(j["eid"])
+            for j in jobs
+            if j.get("job_id") and j.get("eid")
+        }
         artifacts = self.db.list_artifacts(active_only=True)
-        notices = self.db.list_notices(limit=100)
+        notices = [
+            {**n, "eid": n.get("eid") or job_eid_map.get(str(n.get("job_id") or ""), "")}
+            for n in self.db.list_notices(limit=100)
+        ]
         unread_notices = sum(1 for n in notices if not n.get("read"))
         auth_info = self.auth_status()
         with self._state_lock:
@@ -696,6 +789,36 @@ class DesktopBackend:
 
     def set_follows(self, follows: list[str]) -> dict[str, Any]:
         return self.update_settings({"follows": list(follows)})
+
+    def get_starred_eids(self) -> list[str]:
+        return list(self.db.get_setting("starred_eids") or [])  # type: ignore[arg-type]
+
+    def toggle_star_episode(self, eid: str) -> bool:
+        self._require_open()
+        eid_clean = str(eid or "").strip()
+        if not eid_clean:
+            raise ValueError("eid must be non-empty")
+        current = list(self.db.get_setting("starred_eids") or [])  # type: ignore[arg-type]
+        if eid_clean in current:
+            updated = [item for item in current if item != eid_clean]
+            new_starred = False
+        else:
+            updated = [*current, eid_clean]
+            new_starred = True
+        self.update_settings({"starred_eids": updated})
+        for job in self.jobs_for_episode(eid_clean):
+            if str(job.get("state") or "") == "BOOKED":
+                self.db.upsert_job(
+                    eid_clean,
+                    camera=str(job.get("camera") or "main"),
+                    mode=str(job.get("mode") or "live"),
+                    state="BOOKED",
+                    important=new_starred,
+                    auto_replay=bool(job.get("auto_replay", True)),
+                    quality_override=job.get("quality_override"),
+                    max_runtime_override=job.get("max_runtime_override"),
+                )
+        return new_starred
 
     def book_episode(
         self,
@@ -879,6 +1002,13 @@ class DesktopBackend:
             self.update_settings({"follows": updated})
         return updated
 
+    def mark_notice_read(self, notice_id: int) -> bool:
+        self._require_open()
+        updated = self.db.mark_notice_read(notice_id)
+        if updated:
+            self._push_event({"event": "notice_read", "notice_id": int(notice_id)})
+        return updated
+
     def mark_all_notices_read(self) -> int:
         self._require_open()
         count = self.db.mark_all_notices_read()
@@ -944,6 +1074,8 @@ class DesktopBackend:
                 "bundle": "Natslive Recorder V2 诊断报告（离线预览模式）\n未执行真实凭据、网络或磁盘探测。",
             }
         settings = self.db.get_all_settings()
+        with self._state_lock:
+            sync_err = self._sync_error
         report = run_v2_diagnostics(
             self.data_dir,
             self.output_dir(),
@@ -951,6 +1083,7 @@ class DesktopBackend:
             repo_root=self.repo_root,
             probe_write=probe_write,
             auth_manager=self.auth,
+            recent_sync_error=sync_err,
         )
         payload = report.to_dict()
         payload["bundle"] = format_diagnostic_bundle(report)

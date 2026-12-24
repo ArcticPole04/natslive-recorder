@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import json
 import logging
+import logging.handlers
 import os
 import re
 import stat
@@ -13,6 +14,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -42,8 +44,15 @@ _HEADER_SECRET_RE = re.compile(
     r"(?i)\b((?:cookie|set-cookie|authorization|x-authorization|proxy-authorization|x-goog-api-key|x-api-key)"
     r"\s*[:=]\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(access_token|id_token|refresh_token|token|signature|sig|api_key|apikey|key)"
+    r"(?i)\b(access_token|id_token|refresh_token|token|signature|sig|api_key|apikey|password|passwd|pwd)"
+    r"[\"']?\s*([=:])\s*[\"']?[^\s,;\"']+[\"']?"
+)
+_KV_KEY_SECRET_RE = re.compile(
+    r"(?i)\b(key)"
     r"[\"']?\s*([=:])\s*[\"']?[A-Za-z0-9_\-\.%]{8,}[\"']?"
+)
+_BARE_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-:])([A-Za-z0-9_.+\-]{1,64}):([^\s@/:]{1,128})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
 )
 
 
@@ -352,6 +361,8 @@ def redact(text: str) -> str:
         out = pat.sub(lambda m: m.group(0)[:6] + "…[REDACTED]", out)
     out = _HEADER_SECRET_RE.sub(lambda m: m.group(1) + "[REDACTED]", out)
     out = _KV_SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + "[REDACTED]", out)
+    out = _KV_KEY_SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + "[REDACTED]", out)
+    out = _BARE_USERINFO_RE.sub(lambda m: f"[USERINFO_REDACTED]@{m.group(3)}", out)
     return out
 
 
@@ -378,16 +389,41 @@ class RedactedFormatter(logging.Formatter):
         return redact(super().format(record))
 
 
+DEFAULT_LOG_NAMES: tuple[str, ...] = (
+    "desktop.services",
+    "recorder.api",
+    "recorder.auth",
+    "recorder.credential",
+    "recorder.orchestrator",
+    "recorder.hls",
+    "recorder.remux",
+    "recorder.db",
+    "recorder.retry",
+)
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+
+
+_ROTATING_LOG_LOCK = threading.Lock()
+_ROTATING_HANDLERS: dict[str, dict[str, object]] = {}
+
+
+def _stderr_is_writable() -> bool:
+    return sys.stderr is not None and callable(getattr(sys.stderr, "write", None))
+
+
 def build_logger(name: str, log_path: str | Path | None = None, level=logging.INFO) -> logging.Logger:
     logger = logging.getLogger(name)
     logger.setLevel(level)
     for handler in logger.handlers[:]:
+        if getattr(handler, "_natslive_rotating", False):
+            continue
         logger.removeHandler(handler)
         handler.close()
-    fmt = RedactedFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-    sh = logging.StreamHandler(sys.stderr)
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
+    fmt = RedactedFormatter(_LOG_FORMAT)
+    if _stderr_is_writable():
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
     if log_path:
         p = Path(log_path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -398,13 +434,127 @@ def build_logger(name: str, log_path: str | Path | None = None, level=logging.IN
     return logger
 
 
+def configure_rotating_file_logging(
+    log_path: str | Path,
+    *,
+    logger_names: Iterable[str] = DEFAULT_LOG_NAMES,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
+    level: int = logging.INFO,
+    owner: object | None = None,
+) -> Path:
+    """Attach a reference-counted redacted RotatingFileHandler across project loggers."""
+    names = tuple(dict.fromkeys(str(n) for n in logger_names if str(n)))
+    p = Path(log_path).resolve()
+    key = canonical_lock_key(p)
+    owner_id = id(owner) if owner is not None else 0
+
+    with _ROTATING_LOG_LOCK:
+        entry = _ROTATING_HANDLERS.get(key)
+        if entry is None:
+            parent_existed = p.parent.exists()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if is_dedicated_private_dir(p.parent, created_now=not parent_existed) or (
+                p.parent.name.lower() == "logs" and p.parent.parent.name.lower() == ".natslive-data"
+            ):
+                try:
+                    restrict_path_acl(p.parent, is_dir=True)
+                except OSError:
+                    pass
+            handler = logging.handlers.RotatingFileHandler(
+                p,
+                maxBytes=max(1024, int(max_bytes)),
+                backupCount=max(1, int(backup_count)),
+                encoding="utf-8",
+            )
+            handler.setFormatter(RedactedFormatter(_LOG_FORMAT))
+            handler._natslive_rotating = True  # type: ignore[attr-defined]
+            handler._natslive_log_key = key  # type: ignore[attr-defined]
+            try:
+                restrict_path_acl(p, is_dir=False)
+            except OSError:
+                pass
+            entry = {
+                "handler": handler,
+                "logger_names": set(),
+                "owners": set(),
+            }
+            _ROTATING_HANDLERS[key] = entry
+        handler = entry["handler"]  # type: ignore[assignment]
+        attached_names: set[str] = entry["logger_names"]  # type: ignore[assignment]
+        owners: set[int] = entry["owners"]  # type: ignore[assignment]
+        owners.add(owner_id)
+        for name in names:
+            logger = logging.getLogger(name)
+            if not logger.level or logger.level > level:
+                logger.setLevel(level)
+            if handler not in logger.handlers:
+                logger.addHandler(handler)  # type: ignore[arg-type]
+            attached_names.add(name)
+            logger.propagate = False
+    return p
+
+
+def close_file_logging(
+    logger_names: Iterable[str] = DEFAULT_LOG_NAMES,
+    *,
+    owner: object | None = None,
+) -> None:
+    """Release an owner's rotating log reference, closing handlers when no owners remain."""
+    to_close: list[logging.Handler] = []
+    with _ROTATING_LOG_LOCK:
+        if owner is not None:
+            owner_id = id(owner)
+            for key in list(_ROTATING_HANDLERS.keys()):
+                entry = _ROTATING_HANDLERS[key]
+                owners: set[int] = entry["owners"]  # type: ignore[assignment]
+                if owner_id not in owners:
+                    continue
+                owners.discard(owner_id)
+                if not owners:
+                    handler: logging.Handler = entry["handler"]  # type: ignore[assignment]
+                    names: set[str] = entry["logger_names"]  # type: ignore[assignment]
+                    for name in list(names) + [str(n) for n in logger_names]:
+                        logger = logging.getLogger(name)
+                        if handler in logger.handlers:
+                            logger.removeHandler(handler)
+                    _ROTATING_HANDLERS.pop(key, None)
+                    to_close.append(handler)
+        else:
+            seen_ids: set[int] = set()
+            for key in list(_ROTATING_HANDLERS.keys()):
+                entry = _ROTATING_HANDLERS.pop(key)
+                handler = entry["handler"]  # type: ignore[assignment]
+                names = entry["logger_names"]  # type: ignore[assignment]
+                for name in list(names) + [str(n) for n in logger_names]:
+                    logger = logging.getLogger(name)
+                    if handler in logger.handlers:
+                        logger.removeHandler(handler)
+                if id(handler) not in seen_ids:
+                    seen_ids.add(id(handler))
+                    to_close.append(handler)
+            for name in logger_names:
+                logger = logging.getLogger(str(name))
+                for handler in logger.handlers[:]:
+                    if getattr(handler, "_natslive_rotating", False):
+                        logger.removeHandler(handler)
+                        if id(handler) not in seen_ids:
+                            seen_ids.add(id(handler))
+                            to_close.append(handler)
+    for handler in to_close:
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+
 def token_fingerprint(token: str | None) -> str:
     if not token:
         return "none"
     return f"len={len(token)},sha8={hashlib.sha256(token.encode()).hexdigest()[:8]}"
 
 
-def _file_lock_key(path: Path) -> str:
+def canonical_lock_key(path: Path) -> str:
     """Return a canonical intra-process lock key independent of target existence."""
     parent_real = os.path.realpath(os.path.abspath(str(path.parent)))
     if os.name == "nt":
@@ -414,6 +564,9 @@ def _file_lock_key(path: Path) -> str:
             parent_real = parent_real[4:]
     joined = os.path.join(parent_real, path.name) if path.name else parent_real
     return os.path.normcase(joined)
+
+
+_file_lock_key = canonical_lock_key
 
 
 class FileLock:

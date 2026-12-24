@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import sqlite3
+import threading
+import time
 import uuid
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -20,6 +23,7 @@ from .naming import (
 )
 from .util import (
     FileLock,
+    canonical_lock_key,
     is_dedicated_private_dir,
     restrict_path_acl,
     utc_stamp,
@@ -52,6 +56,30 @@ _INT64_MAX = 2**63 - 1
 _is_junction = getattr(os.path, "isjunction", lambda _p: False)
 _UNSET = object()
 
+_DB_IO_LOCKS: dict[str, threading.RLock] = {}
+_DB_IO_LOCKS_GUARD = threading.Lock()
+_TRANSIENT_SQLITE_CODES = frozenset({5, 6, 8})  # BUSY, LOCKED, READONLY
+_RETRY_BASE_DELAYS_S: tuple[float, ...] = (0.02, 0.04, 0.08, 0.16, 0.16)
+
+
+def _get_db_io_lock(db_path: Path) -> threading.RLock:
+    """Return a canonical intra-process RLock shared by all AppDB instances targeting db_path."""
+    key = canonical_lock_key(db_path)
+    with _DB_IO_LOCKS_GUARD:
+        lock = _DB_IO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_IO_LOCKS[key] = lock
+        return lock
+
+
+def _is_transient_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in _TRANSIENT_SQLITE_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("readonly", "locked", "busy"))
+
 DEFAULT_SETTINGS: dict[str, object] = {
     "output_dir": "",
     "container": "mp4",
@@ -64,6 +92,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ui_theme": "system",
     "stay_awake": False,
     "follows": [],
+    "starred_eids": [],
     "ffmpeg_path": "",
     "v1_migrated": False,
 }
@@ -307,6 +336,17 @@ def validate_setting(key: str, value: object) -> object:
                 seen.add(cleaned)
                 out.append(cleaned)
         return out
+    if key == "starred_eids":
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("starred_eids must be a list of strings")
+        out_eids: list[str] = []
+        seen_eids: set[str] = set()
+        for item in value:
+            cleaned = _validate_text("starred_eids", item).strip()
+            if cleaned and cleaned not in seen_eids:
+                seen_eids.add(cleaned)
+                out_eids.append(cleaned)
+        return out_eids
     raise ValueError(f"unknown setting: {key!r}")
 
 
@@ -385,6 +425,12 @@ class AppDB:
     def __init__(self, data_dir: str | Path):
         self.data_dir = Path(data_dir).resolve()
         self.db_path = self.data_dir / DB_FILENAME
+        self._io_lock = _get_db_io_lock(self.db_path)
+        self._pinned_conn: sqlite3.Connection | None = None
+        self._active_conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
+        self._tx_write = False
+        self._sp_seq = 0
         if not self._schema_ready():
             self.data_dir.mkdir(parents=True, exist_ok=True)
             with FileLock(self.data_dir / ".db.lock", timeout=15.0):
@@ -398,6 +444,68 @@ class AppDB:
                         db.execute("PRAGMA journal_mode=WAL")
                         db.executescript(_SCHEMA_SQL)
                         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _open_configured_conn(self) -> sqlite3.Connection:
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(len(_RETRY_BASE_DELAYS_S) + 1):
+            db: sqlite3.Connection | None = None
+            try:
+                db = sqlite3.connect(
+                    self.db_path,
+                    timeout=15,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("PRAGMA busy_timeout=15000")
+                return db
+            except sqlite3.OperationalError as exc:
+                if db is not None:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                if not _is_transient_sqlite_error(exc) or attempt >= len(_RETRY_BASE_DELAYS_S):
+                    raise
+                last_exc = exc
+                base = _RETRY_BASE_DELAYS_S[attempt]
+                time.sleep(base + random.uniform(0.0, base * 0.5))
+            except BaseException:
+                if db is not None:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def pin_connection(self) -> None:
+        """Anchor a single long-lived WAL connection for daemon/desktop lifetimes."""
+        with self._io_lock:
+            if self._pinned_conn is None:
+                self._pinned_conn = self._open_configured_conn()
+
+    def close(self) -> None:
+        """Idempotently close any pinned SQLite connection."""
+        with self._io_lock:
+            conn = self._pinned_conn
+            self._pinned_conn = None
+            self._active_conn = None
+            self._tx_depth = 0
+            self._tx_write = False
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     def _schema_ready(self) -> bool:
         if not self.db_path.is_file():
@@ -422,18 +530,91 @@ class AppDB:
         except sqlite3.Error:
             return False
 
+    def _begin_immediate_with_retry(self, db: sqlite3.Connection) -> None:
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(len(_RETRY_BASE_DELAYS_S) + 1):
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_transient_sqlite_error(exc) or attempt >= len(_RETRY_BASE_DELAYS_S):
+                    raise
+                last_exc = exc
+                base = _RETRY_BASE_DELAYS_S[attempt]
+                time.sleep(base + random.uniform(0.0, base * 0.5))
+        if last_exc is not None:
+            raise last_exc
+
     @contextmanager
-    def connection(self):
-        db = sqlite3.connect(self.db_path, timeout=15)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("PRAGMA busy_timeout=15000")
-            with db:
+    def connection(self, *, write: bool = False):
+        """Acquire a serialized SQLite connection with re-entrant transaction tracking.
+
+        When pinned (`pin_connection()`), reuses the anchored connection for WAL stability.
+        When unpinned (short-lived CLI / tests), opens and closes per outer scope so zero
+        handles linger after exiting the context manager.
+        """
+        with self._io_lock:
+            if self._tx_depth > 0:
+                conn = self._pinned_conn if self._pinned_conn is not None else self._active_conn
+                if conn is None:
+                    raise RuntimeError("active database connection lost during nested transaction")
+                sp_name: str | None = None
+                if write:
+                    if not conn.in_transaction:
+                        self._begin_immediate_with_retry(conn)
+                        self._tx_write = True
+                    self._sp_seq += 1
+                    sp_name = f"_natslive_sp_{self._sp_seq}"
+                    conn.execute(f"SAVEPOINT {sp_name}")
+                self._tx_depth += 1
+                try:
+                    yield conn
+                except BaseException:
+                    if sp_name is not None and conn.in_transaction:
+                        try:
+                            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                else:
+                    if sp_name is not None and conn.in_transaction:
+                        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                finally:
+                    self._tx_depth -= 1
+                return
+
+            is_pinned = self._pinned_conn is not None
+            db: sqlite3.Connection | None = self._pinned_conn if is_pinned else None
+            began_tx = False
+            try:
+                if db is None:
+                    db = self._open_configured_conn()
+                if write:
+                    self._begin_immediate_with_retry(db)
+                    began_tx = True
+                self._active_conn = db
+                self._tx_depth = 1
+                self._tx_write = began_tx
                 yield db
-        finally:
-            db.close()
+                if db.in_transaction:
+                    db.execute("COMMIT")
+            except BaseException:
+                if db is not None and db.in_transaction:
+                    try:
+                        db.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
+            finally:
+                self._tx_depth = 0
+                self._tx_write = False
+                self._active_conn = None
+                if db is not None and not is_pinned:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
 
     # ── Settings ──────────────────────────────────────────────────────────
 
@@ -469,8 +650,7 @@ class AppDB:
             validated[key] = validate_setting(key, value)
         now = utc_stamp()
         if validated:
-            with self.connection() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self.connection(write=True) as db:
                 for key, value in validated.items():
                     db.execute(
                         "INSERT INTO settings(key, value_json, updated_at) VALUES(?, ?, ?) "
@@ -481,93 +661,102 @@ class AppDB:
 
     # ── Programs & stable series folder mapping ───────────────────────────
 
-    def upsert_program(self, program_id: str, canonical_name: str, cast_name: str = "") -> dict[str, Any]:
+    def _upsert_program_in_tx(
+        self,
+        db: sqlite3.Connection,
+        program_id: str,
+        canonical_name: str,
+        cast_name: str = "",
+        now: str | None = None,
+    ) -> dict[str, Any]:
         pid = _validate_text("program_id", "" if program_id is None else str(program_id)).strip()
         if not pid:
             raise ValueError("program_id must be non-empty")
         name = _validate_text("canonical_name", "" if canonical_name is None else str(canonical_name)).strip()
         cast = _validate_text("cast_name", "" if cast_name is None else str(cast_name)).strip()
-        now = utc_stamp()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            existing = db.execute(
-                "SELECT * FROM programs WHERE program_id=?", (pid,)
-            ).fetchone()
-            if existing is not None:
-                new_name = name if name else existing["canonical_name"]
-                new_cast = cast if cast else existing["cast_name"]
-                if new_name != existing["canonical_name"] or new_cast != existing["cast_name"]:
-                    db.execute(
-                        "UPDATE programs SET canonical_name=?, cast_name=?, updated_at=? WHERE program_id=?",
-                        (new_name, new_cast, now, pid),
+        stamp = now if now is not None else utc_stamp()
+        existing = db.execute(
+            "SELECT * FROM programs WHERE program_id=?", (pid,)
+        ).fetchone()
+        if existing is not None:
+            new_name = name if name else existing["canonical_name"]
+            new_cast = cast if cast else existing["cast_name"]
+            if new_name != existing["canonical_name"] or new_cast != existing["cast_name"]:
+                db.execute(
+                    "UPDATE programs SET canonical_name=?, cast_name=?, updated_at=? WHERE program_id=?",
+                    (new_name, new_cast, stamp, pid),
+                )
+            row = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
+            return dict(row)
+
+        # Adopt synthetic placeholder row (name:/cast:) when upgrading to a real program_id
+        if not pid.startswith(("name:", "cast:")):
+            norm_series = normalize_series_folder(name)
+            norm_cast = normalize_series_folder(cast)
+            placeholder = None
+            if norm_series:
+                placeholder = db.execute(
+                    "SELECT * FROM programs WHERE program_id=?",
+                    (f"name:{norm_series.casefold()}",),
+                ).fetchone()
+            if placeholder is None and norm_cast:
+                cast_row = db.execute(
+                    "SELECT * FROM programs WHERE program_id=?",
+                    (f"cast:{norm_cast.casefold()}",),
+                ).fetchone()
+                if cast_row is not None and (
+                    not norm_series
+                    or (
+                        cast_row["folder_name"]
+                        and cast_row["folder_name"].casefold() == norm_series.casefold()
                     )
+                ):
+                    placeholder = cast_row
+            if placeholder is not None:
+                old_pid = placeholder["program_id"]
+                db.execute(
+                    "INSERT INTO programs(program_id, canonical_name, cast_name, folder_name, custom_folder_name, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        pid,
+                        name or placeholder["canonical_name"],
+                        cast or placeholder["cast_name"],
+                        placeholder["folder_name"],
+                        placeholder["custom_folder_name"],
+                        stamp,
+                    ),
+                )
+                db.execute(
+                    "UPDATE episodes SET program_id=? WHERE program_id=?",
+                    (pid, old_pid),
+                )
+                db.execute("DELETE FROM programs WHERE program_id=?", (old_pid,))
                 row = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
                 return dict(row)
 
-            # Adopt synthetic placeholder row (name:/cast:) when upgrading to a real program_id
-            if not pid.startswith(("name:", "cast:")):
-                norm_series = normalize_series_folder(name)
-                norm_cast = normalize_series_folder(cast)
-                placeholder = None
-                if norm_series:
-                    placeholder = db.execute(
-                        "SELECT * FROM programs WHERE program_id=?",
-                        (f"name:{norm_series.casefold()}",),
-                    ).fetchone()
-                if placeholder is None and norm_cast:
-                    cast_row = db.execute(
-                        "SELECT * FROM programs WHERE program_id=?",
-                        (f"cast:{norm_cast.casefold()}",),
-                    ).fetchone()
-                    if cast_row is not None and (
-                        not norm_series
-                        or (
-                            cast_row["folder_name"]
-                            and cast_row["folder_name"].casefold() == norm_series.casefold()
-                        )
-                    ):
-                        placeholder = cast_row
-                if placeholder is not None:
-                    old_pid = placeholder["program_id"]
-                    db.execute(
-                        "INSERT INTO programs(program_id, canonical_name, cast_name, folder_name, custom_folder_name, updated_at) "
-                        "VALUES(?, ?, ?, ?, ?, ?)",
-                        (
-                            pid,
-                            name or placeholder["canonical_name"],
-                            cast or placeholder["cast_name"],
-                            placeholder["folder_name"],
-                            placeholder["custom_folder_name"],
-                            now,
-                        ),
-                    )
-                    db.execute(
-                        "UPDATE episodes SET program_id=? WHERE program_id=?",
-                        (pid, old_pid),
-                    )
-                    db.execute("DELETE FROM programs WHERE program_id=?", (old_pid,))
-                    row = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
-                    return dict(row)
+        candidate = (
+            normalize_series_folder(name)
+            or normalize_series_folder(cast)
+            or DEFAULT_UNCLASSIFIED_SERIES
+        )
+        taken: set[str] = set()
+        for r in db.execute("SELECT folder_name, custom_folder_name FROM programs"):
+            if r["folder_name"]:
+                taken.add(r["folder_name"])
+            if r["custom_folder_name"]:
+                taken.add(r["custom_folder_name"])
+        folder = unique_name(candidate, taken)
+        db.execute(
+            "INSERT INTO programs(program_id, canonical_name, cast_name, folder_name, custom_folder_name, updated_at) "
+            "VALUES(?, ?, ?, ?, NULL, ?)",
+            (pid, name or candidate, cast, folder, stamp),
+        )
+        row = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
+        return dict(row)
 
-            candidate = (
-                normalize_series_folder(name)
-                or normalize_series_folder(cast)
-                or DEFAULT_UNCLASSIFIED_SERIES
-            )
-            taken: set[str] = set()
-            for r in db.execute("SELECT folder_name, custom_folder_name FROM programs"):
-                if r["folder_name"]:
-                    taken.add(r["folder_name"])
-                if r["custom_folder_name"]:
-                    taken.add(r["custom_folder_name"])
-            folder = unique_name(candidate, taken)
-            db.execute(
-                "INSERT INTO programs(program_id, canonical_name, cast_name, folder_name, custom_folder_name, updated_at) "
-                "VALUES(?, ?, ?, ?, NULL, ?)",
-                (pid, name or candidate, cast, folder, now),
-            )
-            row = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
-            return dict(row)
+    def upsert_program(self, program_id: str, canonical_name: str, cast_name: str = "") -> dict[str, Any]:
+        with self.connection(write=True) as db:
+            return self._upsert_program_in_tx(db, program_id, canonical_name, cast_name)
 
     def get_program(self, program_id: str) -> dict[str, Any] | None:
         with self.connection() as db:
@@ -589,8 +778,7 @@ class AppDB:
             if not cleaned:
                 raise ValueError(f"invalid custom folder name: {custom_folder!r}")
         now = utc_stamp()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             existing = db.execute("SELECT * FROM programs WHERE program_id=?", (pid,)).fetchone()
             if existing is None:
                 raise ValueError(f"program not found: {pid!r}")
@@ -674,8 +862,7 @@ class AppDB:
             ))
         if not rows:
             return 0
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             db.executemany(
                 """
                 INSERT INTO episodes(
@@ -698,6 +885,74 @@ class AppDB:
                 """,
                 rows,
             )
+        return len(rows)
+
+    def upsert_schedule_batch(self, episodes: Iterable[object]) -> int:
+        """Atomically upsert episodes and their programs in a single SQLite transaction."""
+        rows: list[tuple] = []
+        programs: list[tuple[str, str, str]] = []
+        now = utc_stamp()
+        for item in episodes:
+            eid = _validate_text("eid", str(_extract_field(item, "eid", default=""))).strip()
+            if not eid:
+                continue
+            gid = _validate_text("gid", str(_extract_field(item, "gid", default=""))).strip()
+            title = _validate_text("title", str(_extract_field(item, "title", default=""))).strip()
+            program_id = _validate_text(
+                "program_id", str(_extract_field(item, "program_id", default=""))
+            ).strip()
+            series = _validate_text(
+                "series", str(_extract_field(item, "series", default=""))
+            ).strip()
+            cast_name = _validate_text(
+                "cast_name", str(_extract_field(item, "cast_name", "cast", default=""))
+            ).strip()
+            description = _validate_text(
+                "description", str(_extract_field(item, "description", default=""))
+            ).strip()
+            start_ts = _validate_optional_int64("start_ts", _extract_field(item, "start_ts", default=None))
+            end_ts = _validate_optional_int64("end_ts", _extract_field(item, "end_ts", default=None))
+            is_live = 1 if bool(_extract_field(item, "is_live", default=False)) else 0
+            raw_cams = _extract_field(item, "cameras", default=[])
+            if isinstance(raw_cams, (list, tuple)):
+                cameras = [_validate_text("cameras", c) for c in raw_cams]
+            else:
+                cameras = []
+            cameras_json = json.dumps(cameras, ensure_ascii=False)
+            has_archive = 1 if bool(_extract_field(item, "has_archive", default=False)) else 0
+            rows.append((
+                eid, gid, title, program_id, series, cast_name, description,
+                start_ts, end_ts, is_live, cameras_json, has_archive, now,
+            ))
+            if program_id:
+                programs.append((program_id, series, cast_name))
+        if not rows:
+            return 0
+        with self.connection(write=True) as db:
+            db.executemany(
+                """
+                INSERT INTO episodes(
+                    eid, gid, title, program_id, series, cast_name, description,
+                    start_ts, end_ts, is_live, cameras_json, has_archive, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(eid) DO UPDATE SET
+                    gid = CASE WHEN excluded.gid != '' THEN excluded.gid ELSE episodes.gid END,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE episodes.title END,
+                    program_id = CASE WHEN excluded.program_id != '' THEN excluded.program_id ELSE episodes.program_id END,
+                    series = CASE WHEN excluded.series != '' THEN excluded.series ELSE episodes.series END,
+                    cast_name = CASE WHEN excluded.cast_name != '' THEN excluded.cast_name ELSE episodes.cast_name END,
+                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE episodes.description END,
+                    start_ts = COALESCE(excluded.start_ts, episodes.start_ts),
+                    end_ts = COALESCE(excluded.end_ts, episodes.end_ts),
+                    is_live = excluded.is_live,
+                    cameras_json = CASE WHEN excluded.cameras_json != '[]' THEN excluded.cameras_json ELSE episodes.cameras_json END,
+                    has_archive = MAX(episodes.has_archive, excluded.has_archive),
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+            for pid, series_name, cast in programs:
+                self._upsert_program_in_tx(db, pid, series_name, cast, now=now)
         return len(rows)
 
     def get_episode(self, eid: str) -> dict[str, Any] | None:
@@ -745,8 +1000,7 @@ class AppDB:
         )
         now = utc_stamp()
         new_id = uuid.uuid4().hex
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             existing = db.execute(
                 "SELECT * FROM jobs WHERE eid=? AND camera=?", (eid_clean, cam_clean)
             ).fetchone()
@@ -875,8 +1129,7 @@ class AppDB:
         placeholders = ",".join("?" for _ in src_states)
         params.append(job_id)
         params.extend(src_states)
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             cur = db.execute(
                 f"UPDATE jobs SET {', '.join(set_parts)} WHERE job_id=? AND state IN ({placeholders})",
                 params,
@@ -933,8 +1186,7 @@ class AppDB:
         reconnects_clean = _validate_int64("reconnects", reconnects, min_value=0)
         artifact_id = uuid.uuid4().hex
         now = utc_stamp()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             db.execute(
                 """
                 INSERT INTO artifacts(
@@ -981,8 +1233,7 @@ class AppDB:
     def mark_superseded(self, old_artifact_id: str, new_artifact_id: str) -> bool:
         if not old_artifact_id or not new_artifact_id or old_artifact_id == new_artifact_id:
             return False
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             old_row = db.execute(
                 "SELECT eid, superseded_by FROM artifacts WHERE artifact_id=?",
                 (old_artifact_id,),
@@ -1019,8 +1270,7 @@ class AppDB:
         body_clean = _validate_text("body", str(body))
         jid_clean = _validate_text("job_id", str(job_id)) if job_id is not None else None
         now = utc_stamp()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             cur = db.execute(
                 "INSERT INTO notices(job_id, level, title, body, read, created_at) VALUES(?, ?, ?, ?, 0, ?)",
                 (jid_clean, level_clean, title_clean, body_clean, now),
@@ -1041,9 +1291,14 @@ class AppDB:
                 ).fetchall()
         return [_row_to_notice(r) for r in rows]
 
+    def mark_notice_read(self, notice_id: int) -> bool:
+        nid = _validate_int64("notice_id", notice_id, min_value=1)
+        with self.connection(write=True) as db:
+            cur = db.execute("UPDATE notices SET read=1 WHERE id=? AND read=0", (nid,))
+            return cur.rowcount == 1
+
     def mark_all_notices_read(self) -> int:
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             cur = db.execute("UPDATE notices SET read=1 WHERE read=0")
             return cur.rowcount
 
@@ -1066,8 +1321,7 @@ class AppDB:
         now = utc_stamp()
         to_healing_count = 0
         to_interrupted_count = 0
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connection(write=True) as db:
             protected_ids = {
                 r["job_id"].lower()
                 for r in db.execute(

@@ -295,10 +295,7 @@ class JobOrchestrator:
 
         if self._shutting_down.is_set():
             return {"episodes": 0, "aborted": True}
-        self.db.upsert_episodes(processed)
-        for ep in processed:
-            if ep.program_id:
-                self.db.upsert_program(ep.program_id, ep.series, ep.cast)
+        self.db.upsert_schedule_batch(processed)
 
         summary = {"episodes": len(processed), **meta}
         self._emit_update({"event": "schedule_synced", **summary})
@@ -499,8 +496,13 @@ class JobOrchestrator:
             self.log.warning("background job %s crashed: %s", job_id, err_text)
             try:
                 current = self.db.get_job(job_id)
-                if current is not None and current.get("state") == "RUNNING":
-                    self.db.transition_job(job_id, ("RUNNING",), "FAILED", last_error=err_text)
+                if current is not None and current.get("state") in ("BOOKED", "HEALING_WAIT", "RUNNING"):
+                    self.db.transition_job(
+                        job_id,
+                        ("BOOKED", "HEALING_WAIT", "RUNNING"),
+                        "FAILED",
+                        last_error=err_text,
+                    )
             except Exception as inner_exc:
                 self.log.warning("failed to mark crashed job %s as FAILED: %s", job_id, redact_error(inner_exc))
         finally:

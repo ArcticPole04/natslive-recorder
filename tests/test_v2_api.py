@@ -97,10 +97,12 @@ class FetchScheduleTests(unittest.TestCase):
         gid_live = episode_gid(18326)
         gid_sched = episode_gid(18350)
         queries_seen: list[str] = []
+        op_names_seen: list[str | None] = []
 
         def fake_json(method, url, headers, body, timeout):
             payload = json.loads((body or b"{}").decode("utf-8"))
             queries_seen.append(payload["query"])
+            op_names_seen.append(payload.get("operationName"))
             return 200, {
                 "data": {
                     "onAirEpisodes": {
@@ -111,7 +113,8 @@ class FetchScheduleTests(unittest.TestCase):
                                     "title": "#32 サンラータン煮込みハンバーグ",
                                     "startedAt": "2026-06-01T11:00:00Z",
                                     "startsAt": "2026-06-01T11:00:00Z",
-                                    "program": {"id": _program_gid(10513), "name": "ピリッとやぶちゃん飯"},
+                                    "program": {"id": _program_gid(10513), "title": "ピリッとやぶちゃん飯"},
+                                    "teachers": [{"name": "薮島朱音"}],
                                     "liveStreamings": [
                                         {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/main.m3u8"}
                                     ],
@@ -126,7 +129,8 @@ class FetchScheduleTests(unittest.TestCase):
                                     "id": gid_sched,
                                     "title": "#3 coming soon",
                                     "startsAt": "2026-06-02T11:00:00Z",
-                                    "program": {"id": "10601", "name": "まいはぴキッチン"},
+                                    "program": {"id": "10601", "title": "まいはぴキッチン"},
+                                    "teachers": [{"name": "倉丸莉子"}],
                                 }
                             }
                         ]
@@ -137,20 +141,124 @@ class FetchScheduleTests(unittest.TestCase):
         client = _make_client(fake_json)
         eps, meta = client.fetch_schedule(on_air_limit=30, scheduled_limit=50)
         self.assertEqual(len(queries_seen), 1)
-        self.assertIn("program { id name }", queries_seen[0])
+        self.assertEqual(op_names_seen, ["TopPage"])
+        self.assertIn("program { id title }", queries_seen[0])
+        self.assertIn("teachers { name }", queries_seen[0])
         self.assertEqual(len(eps), 2)
         by_eid = {e.eid: e for e in eps}
         self.assertEqual(by_eid["18326"].program_id, "10513")
         self.assertEqual(by_eid["18326"].series, "ピリッとやぶちゃん飯")
+        self.assertEqual(by_eid["18326"].cast, "薮島朱音")
         self.assertTrue(by_eid["18326"].is_live)
         self.assertEqual(by_eid["18326"].cameras, ("main",))
         self.assertEqual(by_eid["18350"].program_id, "10601")
         self.assertEqual(by_eid["18350"].series, "まいはぴキッチン")
+        self.assertEqual(by_eid["18350"].cast, "倉丸莉子")
         self.assertFalse(by_eid["18350"].is_live)
         self.assertEqual(meta["on_air_count"], 1)
         self.assertEqual(meta["scheduled_count"], 1)
+        self.assertEqual(meta["ended_count"], 0)
         self.assertFalse(meta["on_air_truncated"])
         self.assertFalse(meta["scheduled_truncated"])
+        self.assertFalse(meta["ended_truncated"])
+
+    def test_fetch_schedule_parses_ended_episodes_and_dual_archive_cameras(self):
+        gid_ended = episode_gid(18300)
+        gid_live = episode_gid(18326)
+        queries_seen: list[str] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            queries_seen.append(payload["query"])
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "Live Now",
+                                    "startedAt": "2026-06-01T11:00:00Z",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "liveStreamings": [
+                                        {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/live.m3u8"}
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                    "scheduledEpisodes": {"edges": []},
+                    "endedEpisodes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": gid_ended,
+                                    "title": "Past Replay Dual Cam",
+                                    "startsAt": "2026-05-30T11:00:00Z",
+                                    "startedAt": "2026-05-30T11:00:00Z",
+                                    "endedAt": "2026-05-30T12:00:00Z",
+                                    "program": {"id": _program_gid(10513), "title": "ピリッとやぶちゃん飯"},
+                                    "teachers": [{"name": "薮島朱音"}],
+                                    "archiveStreamings": [
+                                        {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/vod-main.m3u8"},
+                                        {"streamingType": "SECONDARY", "streamingUrl": "https://cdn.example/vod-sub.m3u8"},
+                                    ],
+                                }
+                            },
+                            # Duplicate of live episode in endedEpisodes must be overridden by onAirEpisodes
+                            {
+                                "node": {
+                                    "id": gid_live,
+                                    "title": "Stale Ended Copy",
+                                    "startsAt": "2026-06-01T11:00:00Z",
+                                    "endedAt": "2026-06-01T11:05:00Z",
+                                    "archiveStreamings": [],
+                                }
+                            },
+                        ]
+                    },
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        eps, meta = client.fetch_schedule(on_air_limit=10, scheduled_limit=20, ended_limit=2)
+        self.assertEqual(len(queries_seen), 1)
+        self.assertIn("endedEpisodes: episodes(liveStatus: ENDED", queries_seen[0])
+        self.assertIn("first: 2", queries_seen[0])
+        self.assertIn("archiveStreamings { streamingType streamingUrl }", queries_seen[0])
+
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(len(by_eid), 2)
+        ended = by_eid["18300"]
+        self.assertFalse(ended.is_live)
+        self.assertTrue(ended.has_archive)
+        self.assertEqual(ended.cameras, ("main", "secondary"))
+        self.assertEqual(ended.program_id, "10513")
+        self.assertEqual(ended.series, "ピリッとやぶちゃん飯")
+        self.assertEqual(ended.cast, "薮島朱音")
+        self.assertGreater(ended.end_ts, ended.start_ts)
+
+        # onAirEpisodes must override endedEpisodes duplicate
+        live = by_eid["18326"]
+        self.assertTrue(live.is_live)
+        self.assertEqual(live.title, "Live Now")
+
+        self.assertEqual(meta["ended_count"], 2)
+        self.assertTrue(meta["ended_truncated"])
+
+    def test_fetch_schedule_rejects_invalid_ended_episodes_shape(self):
+        def fake_json(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {"edges": []},
+                    "scheduledEpisodes": {"edges": []},
+                    "endedEpisodes": {"edges": "not-a-list"},
+                }
+            }, {}
+
+        client = _make_client(fake_json)
+        with self.assertRaisesRegex(RuntimeError, "SCHEDULE_LIST_INVALID"):
+            client.fetch_schedule()
 
     def test_rich_schedule_degrades_to_basic_and_remembers(self):
         gid_live = episode_gid(18326)
@@ -159,7 +267,7 @@ class FetchScheduleTests(unittest.TestCase):
         def fake_json(method, url, headers, body, timeout):
             q = json.loads((body or b"{}").decode("utf-8"))["query"]
             queries_seen.append(q)
-            if "program { id name }" in q:
+            if "program { id title }" in q:
                 return 200, {"errors": [{"message": "Cannot query field 'program' on type 'Episode'."}]}, {}
             return 200, {
                 "data": {
@@ -186,14 +294,14 @@ class FetchScheduleTests(unittest.TestCase):
         eps1, _ = client.fetch_schedule()
         self.assertEqual(len(eps1), 1)
         self.assertEqual(len(queries_seen), 2)
-        self.assertIn("program { id name }", queries_seen[0])
-        self.assertNotIn("program { id name }", queries_seen[1])
+        self.assertIn("program { id title }", queries_seen[0])
+        self.assertNotIn("program { id title }", queries_seen[1])
 
         # Second call skips rich query entirely
         eps2, _ = client.fetch_schedule()
         self.assertEqual(len(eps2), 1)
         self.assertEqual(len(queries_seen), 3)
-        self.assertNotIn("program { id name }", queries_seen[2])
+        self.assertNotIn("program { id title }", queries_seen[2])
 
     def test_unrelated_graphql_error_does_not_degrade(self):
         queries_seen: list[str] = []
@@ -207,12 +315,12 @@ class FetchScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
             client.fetch_schedule()
         self.assertEqual(len(queries_seen), 1)
-        self.assertIn("program { id name }", queries_seen[0])
+        self.assertIn("program { id title }", queries_seen[0])
         # Must not have remembered degradation
         with self.assertRaisesRegex(RuntimeError, "SCHEDULE_QUERY_FAILED"):
             client.fetch_schedule()
         self.assertEqual(len(queries_seen), 2)
-        self.assertIn("program { id name }", queries_seen[1])
+        self.assertIn("program { id title }", queries_seen[1])
 
     def test_http_400_program_field_error_degrades_with_ttl(self):
         gid_live = episode_gid(18326)
@@ -222,7 +330,7 @@ class FetchScheduleTests(unittest.TestCase):
         def fake_json(method, url, headers, body, timeout):
             q = json.loads((body or b"{}").decode("utf-8"))["query"]
             queries_seen.append(q)
-            if "program { id name }" in q:
+            if "program { id title }" in q:
                 return 400, {"errors": [{"message": "Unknown field 'program' on type 'Episode'"}]}, {}
             return 200, {
                 "data": {
@@ -252,14 +360,14 @@ class FetchScheduleTests(unittest.TestCase):
             fake_now[0] = 1200.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 3)
-            self.assertNotIn("program { id name }", queries_seen[2])
+            self.assertNotIn("program { id title }", queries_seen[2])
 
             # After TTL (600s): retries rich query
             fake_now[0] = 1601.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 5)
-            self.assertIn("program { id name }", queries_seen[3])
-            self.assertNotIn("program { id name }", queries_seen[4])
+            self.assertIn("program { id title }", queries_seen[3])
+            self.assertNotIn("program { id title }", queries_seen[4])
 
     def test_http_400_unrelated_error_raises_retry_error(self):
         queries_seen: list[str] = []
@@ -280,9 +388,10 @@ class FetchScheduleTests(unittest.TestCase):
         schedule_queries: list[str] = []
 
         def fake_json(method, url, headers, body, timeout):
-            q = json.loads((body or b"{}").decode("utf-8"))["query"]
-            if "EpisodeLookup" in q:
-                if "program { id name }" in q:
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            q = payload["query"]
+            if payload.get("operationName") == "EpisodeDetail":
+                if "program { id title }" in q:
                     return 200, {"errors": [{"message": "Cannot query field 'program'"}]}, {}
                 return 200, {"data": {"node": {"id": gid, "title": "Ep", "liveStreamings": []}}}, {}
             schedule_queries.append(q)
@@ -292,7 +401,7 @@ class FetchScheduleTests(unittest.TestCase):
         client.lookup_episode("18326")
         client.fetch_schedule()
         self.assertEqual(len(schedule_queries), 1)
-        self.assertIn("program { id name }", schedule_queries[0])
+        self.assertIn("program { id title }", schedule_queries[0])
 
 
 class LookupEpisodeTests(unittest.TestCase):

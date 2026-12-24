@@ -189,6 +189,31 @@ def _paint_row_bg(
 class TimeOrReadDelegate(W.QStyledItemDelegate):
     """Column 0: monospace local/JST time (or read/unread badge on Notices tab)."""
 
+    def sizeHint(
+        self,
+        option: W.QStyleOptionViewItem,
+        index: C.QModelIndex,
+    ) -> C.QSize:
+        text = str(index.data(C.Qt.DisplayRole) or "")
+        if text in ("未读", "已读"):
+            f = G.QFont(option.font)
+            f.setPixelSize(12)
+            f.setWeight(G.QFont.DemiBold)
+            fm = G.QFontMetrics(f)
+            w = max(92, fm.horizontalAdvance(text) + 40)
+            return C.QSize(w, 56)
+        sub = str(index.data(C.Qt.UserRole + 2) or "")
+        mono = G.QFont("Cascadia Mono")
+        mono.setStyleHint(G.QFont.Monospace)
+        mono.setPixelSize(13)
+        main_w = G.QFontMetrics(mono).horizontalAdvance(text)
+        sub_w = 0
+        if sub:
+            mono.setPixelSize(11)
+            sub_w = G.QFontMetrics(mono).horizontalAdvance(sub)
+        w = max(140, max(main_w, sub_w) + 36)
+        return C.QSize(w, 56)
+
     def paint(
         self,
         painter: G.QPainter,
@@ -224,7 +249,14 @@ class TimeOrReadDelegate(W.QStyledItemDelegate):
 
 
 class EpisodeDelegate(W.QStyledItemDelegate):
-    """Column 1: 2-line cast (13/600) + series/title (12/400) with star icon."""
+    """Column 1: clickable inline star + 2-line cast (13/600) + series/title (12/400)."""
+
+    @staticmethod
+    def star_rect(rect: C.QRect) -> C.QRect:
+        sz = 24
+        x = rect.left() + 8
+        y = rect.top() + (rect.height() - sz) // 2
+        return C.QRect(x, y, sz, sz)
 
     def paint(
         self,
@@ -235,42 +267,46 @@ class EpisodeDelegate(W.QStyledItemDelegate):
         _paint_row_bg(painter, option, draw_left_bar=False)
         raw = str(index.data(C.Qt.DisplayRole) or "")
         important = bool(index.data(C.Qt.UserRole + 1))
+        show_star = index.data(C.Qt.UserRole + 3) is not False
         lines = raw.split("\n", 1)
         line1 = lines[0]
         line2 = lines[1] if len(lines) > 1 else ""
-        if line1.startswith("★"):
+        if show_star and line1.startswith("★"):
             important = True
             line1 = line1.lstrip("★").strip()
 
         m = theme.current_mode()
         painter.save()
         painter.setRenderHint(G.QPainter.Antialiasing)
-        rect = option.rect.adjusted(10, 6, -10, -6)
-        half = rect.height() // 2
+
+        if show_star:
+            sr = self.star_rect(option.rect)
+            star_sz = 16
+            sx = sr.left() + (sr.width() - star_sz) / 2.0
+            sy = sr.top() + (sr.height() - star_sz) / 2.0
+            icons.paint(
+                painter,
+                "star_filled" if important else "star",
+                C.QRectF(sx, sy, star_sz, star_sz),
+                color="st-warning" if important else "text-tertiary",
+                mode=m,
+            )
+            text_left = sr.right() + 6
+        else:
+            text_left = option.rect.left() + 12
+        text_top = option.rect.top() + 6
+        text_w = max(10, option.rect.right() - 10 - text_left)
+        text_h = max(16, option.rect.height() - 12)
+        half = text_h // 2
 
         f1 = G.QFont(option.font)
         f1.setPixelSize(13)
         f1.setWeight(G.QFont.DemiBold)
         painter.setFont(f1)
         fm1 = G.QFontMetrics(f1)
-
-        x1 = rect.left()
-        top_rect = C.QRect(x1, rect.top() + 1, rect.width(), half)
-        if important:
-            star_sz = 14
-            sy = top_rect.top() + (top_rect.height() - star_sz) / 2.0
-            icons.paint(
-                painter,
-                "star_filled",
-                C.QRectF(x1, sy, star_sz, star_sz),
-                color="st-warning",
-                mode=m,
-            )
-            x1 += star_sz + 5
-            top_rect.setLeft(x1)
-
+        top_rect = C.QRect(text_left, text_top + 1, text_w, half)
         painter.setPen(G.QColor(theme.token(m, "text-primary")))
-        elided1 = fm1.elidedText(line1, C.Qt.ElideRight, max(10, top_rect.width()))
+        elided1 = fm1.elidedText(line1, C.Qt.ElideRight, text_w)
         painter.drawText(top_rect, C.Qt.AlignLeft | C.Qt.AlignVCenter, elided1)
 
         if line2:
@@ -279,9 +315,9 @@ class EpisodeDelegate(W.QStyledItemDelegate):
             f2.setWeight(G.QFont.Normal)
             painter.setFont(f2)
             fm2 = G.QFontMetrics(f2)
-            bot_rect = C.QRect(rect.left(), rect.top() + half + 1, rect.width(), half)
+            bot_rect = C.QRect(text_left, text_top + half + 1, text_w, half)
             painter.setPen(G.QColor(theme.token(m, "text-secondary")))
-            elided2 = fm2.elidedText(line2, C.Qt.ElideRight, max(10, bot_rect.width()))
+            elided2 = fm2.elidedText(line2, C.Qt.ElideRight, text_w)
             painter.drawText(bot_rect, C.Qt.AlignLeft | C.Qt.AlignVCenter, elided2)
 
         painter.restore()
@@ -529,7 +565,7 @@ class MonitorBar(W.QFrame):
         exp_lay.setSpacing(12)
 
         self.card_active = MetricCard("录制中", "record", accent_token="st-live-dot")
-        self.card_pending = MetricCard("待核对", "question_circle", accent_token="st-warning")
+        self.card_pending = MetricCard("已预约", "clock", accent_token="st-warning")
         self.card_error = MetricCard("异常", "warning", accent_token="text-secondary")
         self.card_disk = MetricCard("磁盘剩余", "folder_open", accent_token="text-secondary")
 
@@ -560,7 +596,7 @@ class MonitorBar(W.QFrame):
         self._dot_lbl = W.QLabel("●")
         self._dot_lbl.setObjectName("teal")
         col_lay.addWidget(self._dot_lbl)
-        self._summary_lbl = W.QLabel("0 路录制中 · 0 待核对")
+        self._summary_lbl = W.QLabel("0 路录制中 · 0 已预约")
         self._summary_lbl.setObjectName("muted")
         col_lay.addWidget(self._summary_lbl, 1)
         self._expand_btn = W.QPushButton()
@@ -592,7 +628,7 @@ class MonitorBar(W.QFrame):
         self.card_pending.set_value(str(pending), danger=False)
         self.card_error.set_value(str(errors), danger=errors > 0)
         self.card_disk.set_value(disk_text, danger=False)
-        parts = [f"{active} 路录制中", f"{pending} 待核对"]
+        parts = [f"{active} 路录制中", f"{pending} 已预约"]
         if errors > 0:
             parts.append(f"{errors} 异常")
         if disk_text and disk_text != "—":
@@ -774,6 +810,8 @@ def build_dialog_chrome(
     close_btn.setIcon(icons.icon("dismiss", 16, color="text-secondary"))
     close_btn.setToolTip("关闭")
     close_btn.setCursor(C.Qt.PointingHandCursor)
+    close_btn.setAutoDefault(False)
+    close_btn.setDefault(False)
     close_btn.clicked.connect(dlg.reject)
     h_lay.addWidget(close_btn)
     outer.addWidget(header)
@@ -827,6 +865,8 @@ def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
 def button(text: str, fn, role: str = "") -> W.QPushButton:
     b = W.QPushButton(text)
     b.setObjectName(role)
+    b.setAutoDefault(False)
+    b.setDefault(False)
     b.clicked.connect(fn)
     b.setCursor(C.Qt.PointingHandCursor)
     return b

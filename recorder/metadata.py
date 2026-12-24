@@ -231,32 +231,40 @@ def parse_episode_ref(raw: str) -> tuple[str, str]:
         raise ValueError("episode reference contains control characters")
     text = raw.strip()
     if not text or any(ch.isspace() for ch in text):
-        raise ValueError(f"invalid episode reference: {raw!r}")
+        raise ValueError("invalid episode reference")
 
     if "://" in text:
         if "\\" in text:
-            raise ValueError(f"invalid episode URL: {raw!r}")
+            raise ValueError("invalid episode URL")
         parts = urlsplit(text)
         if parts.scheme.lower() != "https":
-            raise ValueError(f"episode URL must use https: {raw!r}")
+            raise ValueError("episode URL must use https")
         if parts.username is not None or parts.password is not None:
-            raise ValueError(f"episode URL must not contain userinfo: {raw!r}")
+            raise ValueError("episode URL must not contain credentials")
         host = parts.hostname or ""
         if not host.isascii() or host.lower() not in _OFFICIAL_HOSTS:
-            raise ValueError(f"unsupported episode URL host: {host!r}")
-        if parts.port not in (None, 443):
-            raise ValueError(f"non-default port not allowed in episode URL: {parts.port}")
+            safe_host = host if re.fullmatch(r"[A-Za-z0-9.-]{1,64}", host) else "invalid"
+            raise ValueError(f"unsupported episode URL host: {safe_host}")
+        try:
+            port = parts.port
+        except ValueError:
+            raise ValueError("invalid episode URL port") from None
+        if port not in (None, 443):
+            raise ValueError("non-default port not allowed in episode URL")
         if parts.netloc.lower() not in _OFFICIAL_HOSTS and parts.netloc.lower() not in {
             f"{h}:443" for h in _OFFICIAL_HOSTS
         }:
-            raise ValueError(f"invalid episode URL authority: {parts.netloc!r}")
+            raise ValueError("invalid episode URL authority")
         match = _EPISODE_PATH_RE.fullmatch(parts.path)
         if not match:
-            raise ValueError(f"invalid episode URL path: {parts.path!r}")
+            raise ValueError("invalid episode URL path")
         eid = match.group(1)
         return eid, episode_gid(eid)
 
-    eid_int = numeric_episode(text)
+    try:
+        eid_int = numeric_episode(text)
+    except ValueError:
+        raise ValueError("invalid episode reference") from None
     eid = str(eid_int)
     return eid, episode_gid(eid)
 
@@ -423,6 +431,8 @@ def extract_program_fields(node: dict) -> tuple[str, str, str]:
 
     cast = ""
     for candidate in (
+        node.get("teachers"),
+        prog_dict.get("teachers"),
         prog_dict.get("teacher"),
         prog_dict.get("cast"),
         prog_dict.get("casts"),

@@ -1,8 +1,9 @@
-"""V2 streamlined 3-item environment self-check and redacted support bundle."""
+"""V2 environment self-check (4 items incl. DB write probe) and redacted support bundle."""
 from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import sys
@@ -20,6 +21,82 @@ LOW_DISK_WARN_BYTES = 2 * _GiB
 LOW_DISK_FAIL_BYTES = _GiB // 2
 _PROBE_BYTES = b"natslive-write-probe"
 _VALID_STATUSES = frozenset({"ok", "warn", "fail"})
+_PATH_KEYS = frozenset({"data_dir", "output_dir"})
+
+_WIN_BACKSLASH_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s,;)'\"\]]*")
+_WIN_SLASH_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:/(?!/)[^\s,;)'\"\]]*")
+_UNC_PATH_RE = re.compile(r"\\\\[^\s,;)'\"\]]+")
+_POSIX_USER_PATH_RE = re.compile(r"/(?:[A-Za-z]/)?(?:Users|home)/[^/\s,;)'\"\]]+(?:/[^\s,;)'\"\]]*)?")
+_POSIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_<>:/])/(?:[A-Za-z0-9_.-]+/)+[^\s,;)'\"\]]*")
+
+
+def _format_local_basename(raw_path: object) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    cleaned = text.rstrip("\\/")
+    if not cleaned or re.fullmatch(r"[A-Za-z]:", cleaned):
+        return "<local>"
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    if not parts:
+        return "<local>"
+    if len(parts) == 1 and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        return "<local>"
+    if len(parts) >= 2 and parts[0].casefold() in ("users", "home") and len(parts) == 2:
+        return "<local>"
+    if len(parts) >= 3 and re.fullmatch(r"[A-Za-z]:", parts[0]) and parts[1].casefold() in ("users", "home") and len(parts) == 3:
+        return "<local>"
+    return f"<local>/{parts[-1]}"
+
+
+def _replace_win_or_unc_path(match: re.Match[str]) -> str:
+    token = match.group(0)
+    cleaned = token.rstrip("\\/")
+    if not cleaned or re.fullmatch(r"[A-Za-z]:", cleaned):
+        return "<redacted_path>"
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    if not parts:
+        return "<redacted_path>"
+    if len(parts) == 1 and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        return "<redacted_path>"
+    # Avoid leaking local username when path stops at C:\Users\<user>
+    if (
+        len(parts) == 3
+        and re.fullmatch(r"[A-Za-z]:", parts[0])
+        and parts[1].casefold() in ("users", "home")
+    ):
+        return "<redacted_path>"
+    return f"<redacted_path>/{parts[-1]}"
+
+
+def _replace_posix_user_path(match: re.Match[str]) -> str:
+    token = match.group(0)
+    cleaned = token.rstrip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    # ["Users", "<user>"] or ["c", "Users", "<user>"] -> do not leak username
+    if len(parts) <= 2:
+        return "<redacted_path>"
+    if len(parts) == 3 and len(parts[0]) == 1 and parts[1].casefold() in ("users", "home"):
+        return "<redacted_path>"
+    return f"<redacted_path>/{parts[-1]}"
+
+
+def _replace_posix_abs_path(match: re.Match[str]) -> str:
+    token = match.group(0)
+    cleaned = token.rstrip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return "<redacted_path>"
+    return f"<redacted_path>/{parts[-1]}"
+
+
+def _redact_paths(text: str) -> str:
+    out = _WIN_BACKSLASH_PATH_RE.sub(_replace_win_or_unc_path, text)
+    out = _WIN_SLASH_PATH_RE.sub(_replace_win_or_unc_path, out)
+    out = _UNC_PATH_RE.sub(_replace_win_or_unc_path, out)
+    out = _POSIX_USER_PATH_RE.sub(_replace_posix_user_path, out)
+    out = _POSIX_ABS_PATH_RE.sub(_replace_posix_abs_path, out)
+    return out
 
 __all__ = [
     "CheckItem",
@@ -348,6 +425,126 @@ def _check_output_dir(
     )
 
 
+def _check_database(
+    data_dir: Path,
+    *,
+    probe_write: bool,
+    recent_sync_error: str = "",
+) -> tuple[CheckItem, dict[str, object]]:
+    db_path = data_dir.resolve() / DB_FILENAME
+    redacted_sync_err = redact(recent_sync_error)[:160] if recent_sync_error else ""
+    tech: dict[str, object] = {
+        "db_exists": db_path.is_file(),
+        "db_writable": None,
+        "recent_sync_error": redacted_sync_err,
+    }
+
+    if not probe_write:
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=3)
+                try:
+                    conn.execute("PRAGMA user_version").fetchone()
+                finally:
+                    conn.close()
+            except (OSError, sqlite3.Error) as exc:
+                return (
+                    CheckItem(
+                        key="database",
+                        label="本地数据库与排期同步",
+                        status="fail",
+                        summary="本地数据库无法读取",
+                        hint="请检查数据目录权限或关闭占用数据库的进程后重试",
+                        detail=redact(str(exc))[:160],
+                    ),
+                    tech,
+                )
+        if redacted_sync_err:
+            return (
+                CheckItem(
+                    key="database",
+                    label="本地数据库与排期同步",
+                    status="warn",
+                    summary="最近一次排期同步失败",
+                    hint="请检查网络或稍后重试刷新节目表",
+                    detail=redacted_sync_err,
+                ),
+                tech,
+            )
+        return (
+            CheckItem(
+                key="database",
+                label="本地数据库与排期同步",
+                status="ok",
+                summary="数据库可读（未执行写入探测）",
+                hint="",
+                detail="read_probe=ok,write_probe=skipped",
+            ),
+            tech,
+        )
+
+    if db_path.is_file():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(db_path, timeout=5, isolation_level=None)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS _diag_write_probe (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT OR REPLACE INTO _diag_write_probe(id) VALUES (1)")
+            conn.execute("ROLLBACK")
+            tech["db_writable"] = True
+        except sqlite3.Error as exc:
+            if conn is not None and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            tech["db_writable"] = False
+            return (
+                CheckItem(
+                    key="database",
+                    label="本地数据库与排期同步",
+                    status="fail",
+                    summary="本地数据库写入异常",
+                    hint="请检查数据目录权限或关闭占用数据库的进程后重试",
+                    detail=redact(str(exc))[:160],
+                ),
+                tech,
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    if redacted_sync_err:
+        return (
+            CheckItem(
+                key="database",
+                label="本地数据库与排期同步",
+                status="warn",
+                summary="最近一次排期同步失败",
+                hint="请检查网络或稍后重试刷新节目表",
+                detail=redacted_sync_err,
+            ),
+            tech,
+        )
+
+    summary = "数据库可写且状态正常" if tech["db_writable"] is True else "数据库尚未初始化，状态正常"
+    detail = "writable=True" if tech["db_writable"] is True else "not_initialized"
+    return (
+        CheckItem(
+            key="database",
+            label="本地数据库与排期同步",
+            status="ok",
+            summary=summary,
+            hint="",
+            detail=detail,
+        ),
+        tech,
+    )
+
+
 def run_diagnostics(
     data_dir: str | Path,
     output_dir: str | Path | None = None,
@@ -357,8 +554,9 @@ def run_diagnostics(
     probe_write: bool = True,
     auth_manager: AuthManager | None = None,
     ffmpeg_tools: FfmpegTools | None = None,
+    recent_sync_error: str = "",
 ) -> DiagnosticReport:
-    """Run the streamlined 3-item V2 environment self-check."""
+    """Run the 4-item V2 environment self-check (auth, ffmpeg, output_dir, database)."""
     resolved_data_dir = Path(data_dir)
     resolved_repo_root = (
         Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
@@ -379,8 +577,13 @@ def run_diagnostics(
         resolved_output_dir,
         probe_write=probe_write,
     )
+    db_item, db_tech = _check_database(
+        resolved_data_dir,
+        probe_write=probe_write,
+        recent_sync_error=recent_sync_error,
+    )
 
-    checks = (auth_item, ffmpeg_item, output_item)
+    checks = (auth_item, ffmpeg_item, output_item, db_item)
     statuses = {c.status for c in checks}
     if not statuses.issubset(_VALID_STATUSES):
         raise ValueError(f"invalid diagnostic status: {statuses - _VALID_STATUSES}")
@@ -407,6 +610,7 @@ def run_diagnostics(
     technical.update(auth_tech)
     technical.update(ffmpeg_tech)
     technical.update(output_tech)
+    technical.update(db_tech)
 
     return DiagnosticReport(
         ok=ok,
@@ -435,6 +639,11 @@ def format_diagnostic_bundle(report: DiagnosticReport) -> str:
     lines.append("")
     lines.append("[技术信息]")
     for key in sorted(report.technical):
-        lines.append(f"- {key}: {report.technical[key]}")
+        value = report.technical[key]
+        if key in _PATH_KEYS or (isinstance(value, str) and key.endswith(("_dir", "_path"))):
+            display_value = _format_local_basename(value)
+        else:
+            display_value = value
+        lines.append(f"- {key}: {display_value}")
 
-    return redact("\n".join(lines))
+    return _redact_paths(redact("\n".join(lines)))

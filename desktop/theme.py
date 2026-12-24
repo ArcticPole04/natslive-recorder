@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -186,11 +188,47 @@ def off_system_change(cb: Callable[[str], None]) -> None:
         pass
 
 
-def _chevron_url(mode: str) -> str:
-    path = Path(__file__).resolve().parent / "assets" / "icons" / f"chevron_down_{mode}.svg"
-    if path.is_file():
-        return path.as_posix()
-    return ""
+_CHEVRON_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _chevron_url(direction: str, mode: str) -> str:
+    cache_key = (direction, mode)
+    cached = _CHEVRON_CACHE.get(cache_key)
+    if cached and Path(cached).is_file():
+        return cached
+    icons_dir = Path(__file__).resolve().parent / "assets" / "icons"
+    if direction == "down":
+        path = icons_dir / f"chevron_down_{mode}.svg"
+        if path.is_file():
+            url = path.as_posix()
+            _CHEVRON_CACHE[cache_key] = url
+            return url
+        return ""
+    src = icons_dir / f"chevron_{direction}.svg"
+    if not src.is_file():
+        return ""
+    color = TOKENS[mode]["text-secondary"]
+    out = Path(tempfile.gettempdir()) / f"natslive_chevron_{direction}_{mode}.svg"
+    tmp_path: Path | None = None
+    try:
+        tinted = src.read_text(encoding="utf-8").replace("currentColor", color)
+        if not out.is_file() or out.read_text(encoding="utf-8") != tinted:
+            fd, raw_tmp = tempfile.mkstemp(prefix=".natslive_chevron_", suffix=".tmp", dir=str(out.parent))
+            tmp_path = Path(raw_tmp)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tinted)
+            os.replace(tmp_path, out)
+            tmp_path = None
+        url = out.as_posix()
+        _CHEVRON_CACHE[cache_key] = url
+        return url
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return ""
 
 
 def build_qss(mode: str) -> str:
@@ -199,11 +237,22 @@ def build_qss(mode: str) -> str:
     r_ctrl = RADIUS["control"]
     r_card = RADIUS["card"]
     r_dlg = RADIUS["dialog"]
-    chevron = _chevron_url(resolved)
+    chevron_down = _chevron_url("down", resolved)
+    chevron_up = _chevron_url("up", resolved)
     down_arrow_rule = (
-        f'QComboBox::down-arrow {{ image: url("{chevron}"); width: 14px; height: 14px; }}'
-        if chevron
+        f'QComboBox::down-arrow {{ image: url("{chevron_down}"); width: 14px; height: 14px; }}'
+        if chevron_down
         else 'QComboBox::down-arrow { width: 10px; height: 10px; }'
+    )
+    spin_up_arrow_rule = (
+        f'QSpinBox::up-arrow {{ image: url("{chevron_up}"); width: 11px; height: 11px; }}'
+        if chevron_up
+        else 'QSpinBox::up-arrow { width: 8px; height: 8px; }'
+    )
+    spin_down_arrow_rule = (
+        f'QSpinBox::down-arrow {{ image: url("{chevron_down}"); width: 11px; height: 11px; }}'
+        if chevron_down
+        else 'QSpinBox::down-arrow { width: 8px; height: 8px; }'
     )
 
     return f"""
@@ -553,6 +602,34 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
+QSpinBox {{
+    padding-right: 26px;
+}}
+QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid {t["stroke-subtle"]};
+    border-bottom: 1px solid {t["stroke-subtle"]};
+    border-top-right-radius: {r_ctrl}px;
+    background: transparent;
+}}
+QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    border-left: 1px solid {t["stroke-subtle"]};
+    border-bottom-right-radius: {r_ctrl}px;
+    background: transparent;
+}}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background: {t["bg-control-hover"]};
+}}
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
+    background: {t["bg-control-pressed"]};
+}}
+{spin_up_arrow_rule}
+{spin_down_arrow_rule}
 QComboBox::drop-down {{
     subcontrol-origin: padding;
     subcontrol-position: top right;

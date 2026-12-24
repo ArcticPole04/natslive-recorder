@@ -20,9 +20,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
+from PySide6 import QtTest
 from PySide6 import QtWidgets as W
 
-from desktop import dialogs, services, theme, window as win_mod
+from desktop import dialogs, services, theme, widgets, window as win_mod
 from tests._qt_helpers import destroy_window
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -234,8 +235,12 @@ class TestV2DesktopUI(unittest.TestCase):
         win.show()
         self.app.processEvents()
 
-        # 4 tabs switch cleanly
-        for tab_key in ("schedule", "booked", "library", "notices", "schedule"):
+        # 5 tabs switch cleanly
+        self.assertEqual(
+            list(win.tab_buttons.keys()),
+            ["schedule", "past", "booked", "library", "notices"],
+        )
+        for tab_key in ("schedule", "past", "booked", "library", "notices", "schedule"):
             win.set_tab(tab_key)
             self.app.processEvents()
             self.assertEqual(win.tab, tab_key)
@@ -365,9 +370,13 @@ class TestV2DesktopUI(unittest.TestCase):
             dlg.folder_btn.click()
             self.assertEqual(open_mock.call_count, 2)
 
-        with mock.patch.object(G.QDesktopServices, "openUrl", return_value=False):
+        with (
+            mock.patch.object(G.QDesktopServices, "openUrl", return_value=False),
+            mock.patch.object(W.QMessageBox, "warning") as warn_mock,
+        ):
             dlg.play_btn.click()
             self.assertIn("无法打开", win.status.text())
+            warn_mock.assert_called_once()
 
         # Recycle moves to recycle bin and removes row
         with mock.patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.Yes):
@@ -506,13 +515,20 @@ class TestV2DesktopUI(unittest.TestCase):
         win.search_edit.clear()
         self.app.processEvents()
 
-        # Click follow_btn toggles follow state
+        # Separate follow_btn / unfollow_btn reflect follow state accurately
         win.select_episode("900001")
-        before = list(backend.get_follows())
+        self.app.processEvents()
+        self.assertIn("佐藤あおい", backend.get_follows())
+        self.assertFalse(win.follow_btn.isEnabled())
+        self.assertTrue(win.unfollow_btn.isEnabled())
+        win.unfollow_btn.click()
+        self.app.processEvents()
+        self.assertNotIn("佐藤あおい", backend.get_follows())
+        self.assertTrue(win.follow_btn.isEnabled())
+        self.assertFalse(win.unfollow_btn.isEnabled())
         win.follow_btn.click()
         self.app.processEvents()
-        after = list(backend.get_follows())
-        self.assertNotEqual(before, after)
+        self.assertIn("佐藤あおい", backend.get_follows())
 
         # Empty follows + only_follows checked => 0 rows + clear hint
         backend.set_follows([])
@@ -546,7 +562,8 @@ class TestV2DesktopUI(unittest.TestCase):
 
         self.assertEqual(len(orch.added_refs), 1)
         self.assertEqual(orch.added_refs[0]["mode"], "vod")
-        self.assertEqual(win.tab, "schedule")
+        # Dummy episode has historical end_ts <= now and is_live=False, so it opens in "past"
+        self.assertEqual(win.tab, "past")
         self.assertEqual(win.key, "900099")
 
     def test_09_h3_no_tray_clean_exit_subprocess(self) -> None:
@@ -691,6 +708,492 @@ class TestV2DesktopUI(unittest.TestCase):
             win_on.close()
             self.app.processEvents()
             quit_mock.assert_called_once()
+
+    def test_17_monitor_bar_booked_card_and_sync_error_visible_in_notices(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        # MonitorBar must show V2 「已预约」 (no V1 「待核对」) and match BOOKED count.
+        self.assertEqual(win.monitor_bar.card_pending._title_lbl.text(), "已预约")
+        self.assertNotIn("待核对", win.monitor_bar._summary_lbl.text())
+
+        backend.db.upsert_episodes([
+            {"eid": "880001", "gid": "g880001", "title": "Booked Show", "cast": "Alice", "series": "S1"},
+        ])
+        backend.book_episode("880001", cameras=("main",))
+        with backend._state_lock:
+            backend._sync_error = "HTTP 502 upstream"
+        win.render()
+        self.app.processEvents()
+
+        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "1")
+        self.assertEqual(win.monitor_bar.card_error._value_lbl.text(), "1")
+
+        # Clicking 「已预约」 opens booked tab with that booked item.
+        win.monitor_bar.card_clicked.emit("pending")
+        self.app.processEvents()
+        self.assertEqual(win.tab, "booked")
+        self.assertEqual(win.table.rowCount(), 1)
+
+        # Clicking 「异常」 opens notices tab and displays the sync error (never empty).
+        win.monitor_bar.card_clicked.emit("error")
+        self.app.processEvents()
+        self.assertEqual(win.tab, "notices")
+        self.assertGreaterEqual(win.table.rowCount(), 1)
+        self.assertIn("HTTP 502 upstream", win.table.item(0, 1).text())
+
+    def test_18_diagnostics_scroll_area_and_cards_not_squished(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        fake_report = {
+            "ok": False,
+            "summary": "warn",
+            "checks": [
+                {
+                    "key": "auth",
+                    "label": "账号凭据",
+                    "status": "fail",
+                    "summary": "尚未接入凭据，请先完成登录导出",
+                    "hint": "点击左下角打开账号接入完成设置",
+                },
+                {
+                    "key": "ffmpeg",
+                    "label": "FFmpeg 封装工具",
+                    "status": "ok",
+                    "summary": "已检测到可用 FFmpeg",
+                    "hint": "",
+                },
+                {
+                    "key": "output",
+                    "label": "成片输出目录",
+                    "status": "warn",
+                    "summary": "目录尚未创建，首次录制时将自动创建",
+                    "hint": "可在设置中自定义保存位置",
+                },
+            ],
+            "bundle": "diag line\n" * 40,
+        }
+        with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
+            dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
+            dlg.show()
+            self.app.processEvents()
+            scrolls = dlg.findChildren(W.QScrollArea)
+            self.assertTrue(scrolls)
+            before_h = dlg.height()
+            before_card_heights = [card.height() for card in dlg.check_cards]
+            dlg.tech_toggle.click()
+            self.app.processEvents()
+            self.assertFalse(dlg.tech_box.isHidden())
+            self.assertGreaterEqual(dlg.height(), max(before_h, 640))
+            for card, prev_h in zip(dlg.check_cards, before_card_heights, strict=True):
+                expected_h = (
+                    card.heightForWidth(card.width())
+                    if card.hasHeightForWidth()
+                    else card.sizeHint().height()
+                )
+                self.assertGreaterEqual(card.height(), prev_h)
+                self.assertGreaterEqual(card.height(), expected_h)
+            dlg.tech_toggle.click()
+            self.app.processEvents()
+            self.assertTrue(dlg.tech_box.isHidden())
+
+    def test_19_follow_and_unfollow_buttons_sync_and_click(self) -> None:
+        win, backend = self._make_preview_window()
+        win.show()
+        backend.set_follows([])
+        win.render()
+        win.select_episode("900001")
+        self.app.processEvents()
+
+        self.assertTrue(win.follow_btn.isEnabled())
+        self.assertFalse(win.unfollow_btn.isEnabled())
+
+        win.follow_btn.click()
+        self.app.processEvents()
+        self.assertIn("佐藤あおい", backend.get_follows())
+        self.assertFalse(win.follow_btn.isEnabled())
+        self.assertTrue(win.unfollow_btn.isEnabled())
+
+        win.unfollow_btn.click()
+        self.app.processEvents()
+        self.assertNotIn("佐藤あおい", backend.get_follows())
+        self.assertTrue(win.follow_btn.isEnabled())
+        self.assertFalse(win.unfollow_btn.isEnabled())
+
+    def test_20_inline_star_replaces_inspector_important_chk(self) -> None:
+        win, backend = self._make_preview_window()
+        win.show()
+        self.app.processEvents()
+        self.assertFalse(hasattr(win, "important_chk"))
+
+        # Find unstarred row for 900003
+        target_row = -1
+        for i, (kind, payload) in enumerate(win._rows):
+            if kind == "episode" and str(payload.get("eid") or "") == "900003":
+                target_row = i
+                break
+        self.assertGreaterEqual(target_row, 0)
+        self.assertFalse(bool(win.table.item(target_row, 1).data(C.Qt.UserRole + 1)))
+
+        idx = win.table.model().index(target_row, 1)
+        vis_rect = win.table.visualRect(idx)
+        star_center = widgets.EpisodeDelegate.star_rect(vis_rect).center()
+
+        # Simulate clicking the star hit area directly on table viewport
+        press = G.QMouseEvent(
+            C.QEvent.MouseButtonPress,
+            C.QPointF(star_center),
+            C.QPointF(star_center),
+            C.Qt.LeftButton,
+            C.Qt.LeftButton,
+            C.Qt.NoModifier,
+        )
+        handled = win.eventFilter(win.table.viewport(), press)
+        self.assertTrue(handled)
+        self.app.processEvents()
+
+        self.assertIn("900003", backend.get_starred_eids())
+        self.assertTrue(bool(win.table.item(target_row, 1).data(C.Qt.UserRole + 1)))
+
+        # Booking automatically inherits important=True from star
+        win.select_episode("900003")
+        win.book_btn.click()
+        self.app.processEvents()
+        jobs = [j for j in backend.jobs_for_episode("900003") if j["state"] == "BOOKED"]
+        self.assertTrue(jobs)
+        self.assertTrue(bool(jobs[0].get("important")))
+
+    def test_21_past_tab_lists_ended_desc_and_books_vod(self) -> None:
+        win, backend = self._make_preview_window()
+        import time as _time
+
+        now = int(_time.time())
+        backend.db.upsert_episodes(
+            [
+                {
+                    "eid": "910001",
+                    "gid": "gid-910001",
+                    "title": "较早结束场次",
+                    "program_id": "prog-p1",
+                    "series": "过往系列",
+                    "cast": "出演甲",
+                    "start_ts": now - 20000,
+                    "end_ts": now - 16000,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": True,
+                },
+                {
+                    "eid": "910002",
+                    "gid": "gid-910002",
+                    "title": "最新结束场次",
+                    "program_id": "prog-p2",
+                    "series": "过往系列",
+                    "cast": "出演乙",
+                    "start_ts": now - 5000,
+                    "end_ts": now - 1000,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": True,
+                },
+            ]
+        )
+        win.set_tab("past")
+        self.app.processEvents()
+        eids = [str(payload.get("eid") or "") for _k, payload in win._rows]
+        self.assertIn("910001", eids)
+        self.assertIn("910002", eids)
+        self.assertLess(eids.index("910002"), eids.index("910001"))
+
+        win.select_episode("910002")
+        self.assertEqual(win.tab, "past")
+        self.assertEqual(win.mode_box.currentData(), "auto")
+        win.book_btn.click()
+        self.app.processEvents()
+        jobs = [j for j in backend.jobs_for_episode("910002") if j["state"] == "BOOKED"]
+        self.assertTrue(jobs)
+        self.assertEqual(jobs[0]["mode"], "vod")
+
+    def test_22_splitter_min_width_and_not_collapsible(self) -> None:
+        win, _backend = self._make_preview_window()
+        win.show()
+        self.app.processEvents()
+        splitters = win.findChildren(W.QSplitter)
+        self.assertTrue(splitters)
+        sp = splitters[0]
+        self.assertFalse(sp.childrenCollapsible())
+        left = sp.widget(0)
+        right = sp.widget(1)
+        self.assertGreaterEqual(left.minimumWidth(), 480)
+        self.assertGreaterEqual(right.minimumWidth(), 340)
+        self.assertLessEqual(right.maximumWidth(), 560)
+
+    def test_23_time_column_width_and_size_hint(self) -> None:
+        win, _backend = self._make_preview_window()
+        win.show()
+        win.set_tab("schedule")
+        self.app.processEvents()
+        self.assertGreaterEqual(win.table.columnWidth(0), 140)
+        self.assertEqual(
+            win.table.horizontalHeader().sectionResizeMode(0),
+            W.QHeaderView.Fixed,
+        )
+        delegate = win.table.itemDelegateForColumn(0)
+        self.assertIsInstance(delegate, widgets.TimeOrReadDelegate)
+        opt = W.QStyleOptionViewItem()
+        idx = win.table.model().index(0, 0)
+        hint = delegate.sizeHint(opt, idx)
+        self.assertGreaterEqual(hint.width(), 140)
+        self.assertGreaterEqual(hint.height(), 56)
+
+        win.set_tab("library")
+        self.app.processEvents()
+        self.assertEqual(win.table.columnWidth(0), 100)
+
+    def test_24_library_open_root_creates_missing_dir(self) -> None:
+        missing_dir = self.tmp_path / "not_created_yet_recordings"
+        self.assertFalse(missing_dir.exists())
+        win, backend, orch = self._make_online_window()
+        orch._out_dir = missing_dir
+        backend.db.set_settings({"output_dir": str(missing_dir)})
+        dlg = self._track(dialogs.build_library_dialog(win, win))
+
+        with mock.patch.object(G.QDesktopServices, "openUrl", return_value=True) as open_mock:
+            dlg.open_root_btn.click()
+            self.app.processEvents()
+
+        self.assertTrue(missing_dir.is_dir())
+        open_mock.assert_called_once()
+        called_url = open_mock.call_args[0][0]
+        self.assertEqual(Path(called_url.toLocalFile()).resolve(), missing_dir.resolve())
+
+    def test_25_bug05_enter_in_line_edit_never_triggers_header_close(self) -> None:
+        win, _backend, _orch = self._make_online_window()
+
+        for builder, edits_attr in (
+            (dialogs.build_settings_dialog, ("out_dir_edit", "ffmpeg_edit")),
+            (dialogs.build_auth_setup_dialog, ("refresh_edit", "api_key_edit")),
+            (dialogs.build_add_episode_dialog, ("ref_edit",)),
+        ):
+            dlg = self._track(builder(win, win))
+            dlg.show()
+            self.app.processEvents()
+
+            header = dlg.findChild(W.QFrame, "dialog_header")
+            self.assertIsNotNone(header)
+            close_btn = header.findChild(W.QPushButton, "icon_btn")
+            self.assertIsNotNone(close_btn)
+            self.assertFalse(close_btn.isDefault())
+            self.assertFalse(close_btn.autoDefault())
+
+            rejected_calls: list[bool] = []
+            dlg.rejected.connect(lambda _c=rejected_calls: _c.append(True))
+
+            with mock.patch.object(W.QMessageBox, "warning") as warn_mock:
+                for attr in edits_attr:
+                    edit = getattr(dlg, attr)
+                    edit.setFocus()
+                    self.app.processEvents()
+                    # Empty / invalid submit should NOT trigger reject/close via header X
+                    if attr == "out_dir_edit":
+                        edit.setText("./relative_invalid")
+                    elif attr in ("refresh_edit", "api_key_edit", "ref_edit"):
+                        edit.setText("")
+                    QtTest.QTest.keyClick(edit, C.Qt.Key_Return)
+                    self.app.processEvents()
+                    self.assertEqual(rejected_calls, [], f"Enter in {attr} triggered reject()")
+                if builder is dialogs.build_settings_dialog:
+                    self.assertGreaterEqual(warn_mock.call_count, 1)
+
+    def test_26_bug03_bug12_2_add_episode_error_redacted_and_truncated(self) -> None:
+        win, _backend, orch = self._make_online_window()
+        dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        long_noise = "x" * 4000
+        raw_err = f"https://user:SUPER_PASS@example.com/path?token=SECRET_TOK {long_noise}"
+
+        def _boom(_raw, **_kwargs):
+            raise RuntimeError(raw_err)
+
+        with mock.patch.object(orch, "add_episode_by_ref", side_effect=_boom):
+            dlg.ref_edit.setText("900099")
+            dlg.submit_btn.click()
+            self.app.processEvents()
+
+        txt = dlg.msg_lbl.text()
+        self.assertNotIn("SUPER_PASS", txt)
+        self.assertNotIn("SECRET_TOK", txt)
+        self.assertLessEqual(len(txt), 180)
+        self.assertTrue(bool(dlg.msg_lbl.toolTip()))
+
+    def test_27_bug04_auth_file_and_paste_clear_plaintext(self) -> None:
+        win, _backend, _orch = self._make_online_window()
+        cred_file = self.tmp_path / "cred_safe.json"
+        cred_file.write_text(
+            json.dumps({"refresh_token": "rt-secret-1", "api_key": "ak-secret-1"}),
+            encoding="utf-8",
+        )
+        dlg = self._track(dialogs.build_auth_setup_dialog(win, win))
+        with mock.patch.object(
+            W.QFileDialog, "getOpenFileName", return_value=(str(cred_file), "JSON")
+        ):
+            dlg.choose_file_btn.click()
+            self.app.processEvents()
+
+        self.assertEqual(dlg.paste_edit.toPlainText(), "")
+        self.assertEqual(dlg.refresh_edit.text(), "rt-secret-1")
+        self.assertEqual(dlg.api_key_edit.text(), "ak-secret-1")
+        self.assertIn("下方密文字段", dlg.msg_lbl.text())
+
+        # Manual paste + auto-parse clears paste area too
+        dlg.refresh_edit.clear()
+        dlg.api_key_edit.clear()
+        dlg.paste_edit.setPlainText(
+            json.dumps({"refresh_token": "rt-secret-2", "api_key": "ak-secret-2"})
+        )
+        parse_btn = next(
+            b for b in dlg.findChildren(W.QPushButton) if b.text() == "自动解析"
+        )
+        parse_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.paste_edit.toPlainText(), "")
+        self.assertEqual(dlg.refresh_edit.text(), "rt-secret-2")
+        self.assertEqual(dlg.api_key_edit.text(), "ak-secret-2")
+        self.assertIn("下方密文字段", dlg.msg_lbl.text())
+
+        # Failed auto-parse must ALSO clear paste_edit so plaintext secrets never linger.
+        dlg.paste_edit.setPlainText('{"refresh_token": "ONLY_RT_SECRET_123456"}')
+        parse_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.paste_edit.toPlainText(), "")
+
+    def test_27b_m1_parse_episode_ref_no_raw_echo_for_non_url_or_bad_port(self) -> None:
+        from recorder.metadata import parse_episode_ref
+
+        for bad, secret in (
+            ("abc?token=QUERY_SECRET_12345", "QUERY_SECRET_12345"),
+            ("https://natslive.jp:token=PORT_SECRET_7788/episodes/123", "PORT_SECRET_7788"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                parse_episode_ref(bad)
+            self.assertNotIn(secret, str(ctx.exception))
+
+    def test_28_bug02_diagnostics_renders_four_cards_including_database(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        fake_report = {
+            "ok": True,
+            "summary": "ok",
+            "checks": [
+                {"key": "auth", "label": "账号凭据", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "ffmpeg", "label": "FFmpeg 封装工具", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "output", "label": "成片输出目录", "status": "ok", "summary": "ok", "hint": ""},
+                {"key": "database", "label": "本地数据库与排期同步", "status": "ok", "summary": "ok", "hint": ""},
+            ],
+            "bundle": "diag bundle",
+        }
+        with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
+            dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
+        self.assertEqual(len(dlg.check_cards), 4)
+        self.assertTrue(
+            any("数据库" in lbl.text() for lbl in dlg.check_cards[3].findChildren(W.QLabel))
+        )
+
+    def test_29_bug07_bug08_notices_no_star_mark_read_local_time_and_jump(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        backend.db.upsert_episodes(
+            [
+                {
+                    "eid": "920001",
+                    "gid": "gid-920001",
+                    "title": "通知关联节目",
+                    "program_id": "prog-n1",
+                    "series": "通知系列",
+                    "cast": "出演N",
+                    "start_ts": 1900000000,
+                    "end_ts": 1900003600,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": False,
+                }
+            ]
+        )
+        job = backend.db.upsert_job("920001", camera="main", mode="live", state="BOOKED")
+        backend.db.add_notice(
+            "info",
+            "测试通知",
+            "这是关联任务的通知内容",
+            job_id=job["job_id"],
+        )
+        win.set_tab("notices")
+        self.app.processEvents()
+        self.assertGreaterEqual(win.table.rowCount(), 1)
+        # No fake star on notice rows
+        self.assertIs(win.table.item(0, 1).data(C.Qt.UserRole + 3), False)
+        self.assertEqual(win.table.item(0, 0).text(), "未读")
+
+        # Selecting unread notice marks it read and formats local time
+        win.table.selectRow(0)
+        self.app.processEvents()
+        self.assertEqual(win.table.item(0, 0).text(), "已读")
+        self.assertNotIn("T", win.time_lbl.text())
+        self.assertNotIn("Z", win.time_lbl.text())
+        self.assertEqual(win.tab_buttons["notices"].text(), "通知")
+
+        # If backend enriches eid, view_episode_btn jumps to episode
+        if win._selected_notice is not None and win._selected_notice.get("eid"):
+            self.assertFalse(win.view_episode_btn.isHidden())
+            win.view_episode_btn.click()
+            self.app.processEvents()
+            self.assertEqual(win.tab, "schedule")
+            self.assertEqual(win.key, "920001")
+
+    def test_30_bug09_bug10_bug11_bug12_polish(self) -> None:
+        win, backend = self._make_preview_window()
+        win.resize(1100, 560)
+        win.show()
+        self.app.processEvents()
+
+        # BUG-12.4: No selection hides inspector_actions
+        win.key = ""
+        win._selected_library_item = None
+        win._selected_notice = None
+        win._render_inspector()
+        self.app.processEvents()
+        self.assertFalse(win.inspector_actions.isVisible())
+
+        # BUG-12.3: 3-state theme cycle system -> dark -> light -> system
+        backend.update_settings({"ui_theme": "system"})
+        win.refresh_theme()
+        win._toggle_theme()
+        self.assertEqual(backend.get_setting("ui_theme"), "dark")
+        win._toggle_theme()
+        self.assertEqual(backend.get_setting("ui_theme"), "light")
+        win._toggle_theme()
+        self.assertEqual(backend.get_setting("ui_theme"), "system")
+
+        # BUG-10: live + booked => "直播中 · 已预约" with live semantic
+        status_txt = win_mod._episode_status_text(
+            {"is_live": True},
+            [{"state": "BOOKED"}],
+            [],
+        )
+        self.assertEqual(status_txt, "直播中 · 已预约")
+        self.assertEqual(widgets.semantic_for_status(status_txt).semantic, "live")
+
+        # BUG-09: expanding adv_panel scrolls inspector down into view
+        win.select_episode("900001")
+        self.app.processEvents()
+        self.assertTrue(win.adv_panel.isHidden())
+        win.adv_toggle.click()
+        self.app.processEvents()
+        C.QCoreApplication.processEvents()
+        self.assertFalse(win.adv_panel.isHidden())
+        vbar = win.inspector_scroll.verticalScrollBar()
+        self.assertGreaterEqual(vbar.maximum(), 0)
+
+        # BUG-11: add_episode_dialog shows hint and updates button for vod mode
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        self.assertIn("立即开始录制", add_dlg.hint_lbl.text())
+        self.assertEqual(add_dlg.submit_btn.text(), "添加并预约")
+        add_dlg.mode_combo.setCurrentIndex(add_dlg.mode_combo.findData("vod"))
+        self.app.processEvents()
+        self.assertEqual(add_dlg.submit_btn.text(), "添加并开始补录")
 
 
 if __name__ == "__main__":

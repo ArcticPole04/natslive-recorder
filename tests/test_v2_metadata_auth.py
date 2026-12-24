@@ -489,6 +489,28 @@ class MetadataHelpersAndMergeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_episode_ref(bad)
 
+        # Ensure sensitive credentials / query tokens are NEVER echoed in ValueError messages.
+        secret_inputs = [
+            "https://alice:SUPER_SECRET_PW@natslive.jp/episodes/18326",
+            "https://natslive.jp/episodes/badpath?token=SECRET_QUERY_TOKEN_999",
+            "http://natslive.jp/episodes/18326?sig=SECRET_SIG_TOKEN_888",
+            "https://evil.example/episodes/18326?api_key=SECRET_API_KEY_777",
+        ]
+        for secret_url in secret_inputs:
+            with self.subTest(secret_url=secret_url):
+                with self.assertRaises(ValueError) as ctx:
+                    parse_episode_ref(secret_url)
+                msg = str(ctx.exception)
+                for leak in (
+                    "SUPER_SECRET_PW",
+                    "SECRET_QUERY_TOKEN_999",
+                    "SECRET_SIG_TOKEN_888",
+                    "SECRET_API_KEY_777",
+                    "alice",
+                    "badpath",
+                ):
+                    self.assertNotIn(leak, msg)
+
         with self.assertRaises(ValueError):
             numeric_episode(True)
         with self.assertRaises(ValueError):
@@ -600,6 +622,8 @@ class AuthManagerTests(unittest.TestCase):
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                encoding="mbcs",
+                errors="replace",
             )
 
     def test_save_load_refresh_and_acl_status(self):
