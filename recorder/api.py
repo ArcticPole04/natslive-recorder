@@ -823,12 +823,14 @@ class SourceClient:
         counts = {"onAirEpisodes": 0, "scheduledEpisodes": 0, "endedEpisodes": 0}
 
         # Define field mappings: (field_name, is_live, counts_as)
+        # Order matters: onAirEpisodes first so live status takes precedence
+        # over any duplicate entries in archive lists
         field_mappings = [
+            ("onAirEpisodes", True, "onAirEpisodes"),
+            ("scheduledEpisodes", False, "scheduledEpisodes"),
             ("convertingArchiveEpisodes", False, "endedEpisodes"),
             ("freeArchiveEpisodes", False, "endedEpisodes"),
             ("endedEpisodes", False, "endedEpisodes"),  # Legacy fallback
-            ("scheduledEpisodes", False, "scheduledEpisodes"),
-            ("onAirEpisodes", True, "onAirEpisodes"),
         ]
 
         for field_name, is_live, count_key in field_mappings:
@@ -882,13 +884,17 @@ class SourceClient:
                     has_archive=has_archive,
                 )
 
+        # Note: Since 2026-12-25, server uses fixed query limits (4, 2, 4, 4).
+        # The truncated flags compare against user-requested limits for backward
+        # compatibility, but actual truncation depends on fixed server limits.
+        # Official limits: 4 on-air, 2 scheduled, 4 converting + 4 free = 8 ended
         meta = {
             "on_air_count": counts["onAirEpisodes"],
             "scheduled_count": counts["scheduledEpisodes"],
             "ended_count": counts["endedEpisodes"],
-            "on_air_truncated": counts["onAirEpisodes"] >= int(on_air_limit),
-            "scheduled_truncated": counts["scheduledEpisodes"] >= int(scheduled_limit),
-            "ended_truncated": counts["endedEpisodes"] >= int(ended_limit),
+            "on_air_truncated": counts["onAirEpisodes"] >= min(int(on_air_limit), 4),
+            "scheduled_truncated": counts["scheduledEpisodes"] >= min(int(scheduled_limit), 2),
+            "ended_truncated": counts["endedEpisodes"] >= min(int(ended_limit), 8),
         }
         return list(by_eid.values()), meta
 
