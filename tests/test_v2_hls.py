@@ -850,6 +850,269 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             )
             self.assertEqual([g.seq for g in res.gaps], [1, 3])
 
+    def test_vod_high_concurrency_config_validation(self) -> None:
+        HlsConfig(mode="vod", segment_threads=16).validate()
+        HlsConfig(mode="vod", segment_threads=32).validate()
+        with self.assertRaises(ValueError):
+            HlsConfig(mode="vod", segment_threads=33).validate()
+        with self.assertRaises(ValueError):
+            HlsConfig(mode="live", segment_threads=11).validate()
+
+    def test_vod_cancel_and_resume_with_new_signed_query_and_integrity_checks(self) -> None:
+        seg_count = 6
+        payloads = [_make_ts_payload(i, 188 * 8) for i in range(seg_count)]
+        expected_full = b"".join(payloads)
+        run_token = ["sig1"]
+        requested_seqs: list[int] = []
+        cancel_ev = threading.Event()
+        seg3_gate = threading.Event()
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            path_only = req.path.split("?", 1)[0]
+            if path_only == "/vod.m3u8":
+                pl = (
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                    + "".join(
+                        f"#EXTINF:2.0,\nseg_{i}.ts?token={run_token[0]}\n"
+                        for i in range(seg_count)
+                    )
+                    + "#EXT-X-ENDLIST\n"
+                )
+                _send_bytes(req, 200, pl.encode(), "application/vnd.apple.mpegurl")
+                return
+            if path_only.startswith("/seg_") and path_only.endswith(".ts"):
+                seq = int(path_only[len("/seg_") : -len(".ts")])
+                requested_seqs.append(seq)
+                if run_token[0] == "sig1" and seq == 2:
+                    # Wait briefly after seg 0,1 are written, then trigger cancel while seg 2 blocks
+                    seg3_gate.wait(timeout=2.0)
+                    cancel_ev.set()
+                    time.sleep(0.05)
+                _send_bytes(req, 200, payloads[seq], "video/mp2t")
+                return
+            _send_bytes(req, 404, b"")
+
+        with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
+            staging = Path(td) / "vod_job.ts"
+            resume = Path(td) / "vod_job.resume.json"
+
+            def on_prog(info: dict) -> None:
+                if info["segments_written"] >= 2:
+                    seg3_gate.set()
+
+            # Run 1: downloads seg 0 & 1, then cancels
+            res1 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=1),
+                cancel_event=cancel_ev,
+                on_progress=on_prog,
+                resume_state_path=resume,
+            )
+            self.assertTrue(res1.cancelled)
+            self.assertFalse(res1.resumed)
+            self.assertGreaterEqual(res1.segments_written, 2)
+            self.assertLess(res1.segments_written, seg_count)
+            self.assertTrue(staging.is_file())
+            self.assertTrue(resume.is_file())
+            saved_segs = res1.segments_written
+            saved_bytes = res1.bytes_written
+
+            # Append garbage trailing uncheckpointed bytes (simulating abrupt crash) -> must truncate cleanly!
+            with staging.open("ab") as fh:
+                fh.write(b"UNCOMMITTED_TAIL_BYTES")
+
+            # Run 2: new signed URLs (?token=sig2), high concurrency -> must resume from saved_segs!
+            requested_seqs.clear()
+            run_token[0] = "sig2"
+            res2 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=16),
+                resume_state_path=resume,
+            )
+            self.assertFalse(res2.cancelled)
+            self.assertTrue(res2.ended_cleanly)
+            self.assertTrue(res2.resumed)
+            self.assertEqual(res2.resumed_bytes, saved_bytes)
+            self.assertEqual(res2.resumed_segments, saved_segs)
+            self.assertEqual(res2.segments_written, seg_count)
+            # Segments already committed before cancel must NEVER be re-downloaded
+            self.assertEqual(sorted(requested_seqs), list(range(saved_segs, seg_count)))
+            self.assertEqual(staging.read_bytes(), expected_full)
+
+            # Run 3: checkpoint is now at 100% (next_write_seq == seg_count) -> 0 segment downloads!
+            requested_seqs.clear()
+            res3 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=16),
+                resume_state_path=resume,
+            )
+            self.assertTrue(res3.ended_cleanly)
+            self.assertTrue(res3.resumed)
+            self.assertEqual(requested_seqs, [])
+            self.assertEqual(staging.read_bytes(), expected_full)
+
+            # Run 4: corrupted tail bytes in .ts -> must reject checkpoint and re-download fresh
+            corrupt = bytearray(staging.read_bytes())
+            corrupt[-1] ^= 0xFF
+            staging.write_bytes(bytes(corrupt))
+            requested_seqs.clear()
+            res4 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=8),
+                resume_state_path=resume,
+            )
+            self.assertFalse(res4.resumed)
+            self.assertTrue(res4.ended_cleanly)
+            self.assertEqual(sorted(requested_seqs), list(range(seg_count)))
+            self.assertEqual(staging.read_bytes(), expected_full)
+
+    def test_vod_out_of_order_failure_before_cancel_retries_on_resume(self) -> None:
+        seg_count = 4
+        payloads = [_make_ts_payload(i, 188 * 4) for i in range(seg_count)]
+        run_no = [1]
+        cancel_ev = threading.Event()
+        seg2_failed = threading.Event()
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/vod.m3u8":
+                pl = (
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                    + "".join(f"#EXTINF:2.0,\nseg_{i}.ts\n" for i in range(seg_count))
+                    + "#EXT-X-ENDLIST\n"
+                )
+                _send_bytes(req, 200, pl.encode(), "application/vnd.apple.mpegurl")
+                return
+            if req.path.startswith("/seg_"):
+                seq = int(req.path.split("_")[1].split(".")[0])
+                if run_no[0] == 1:
+                    if seq == 2:
+                        seg2_failed.set()
+                        _send_bytes(req, 404, b"transient-miss")
+                        return
+                    if seq == 1:
+                        seg2_failed.wait(timeout=2.0)
+                        cancel_ev.set()
+                        time.sleep(0.05)
+                _send_bytes(req, 200, payloads[seq], "video/mp2t")
+                return
+            _send_bytes(req, 404, b"")
+
+        with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
+            staging = Path(td) / "ooo.ts"
+            resume = Path(td) / "ooo.resume.json"
+            res1 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=3, segment_max_attempts=1),
+                cancel_event=cancel_ev,
+                resume_state_path=resume,
+            )
+            self.assertTrue(res1.cancelled)
+            self.assertGreaterEqual(res1.segments_written, 1)
+
+            # Run 2: seq 2 (which failed out-of-order ahead of next_write_seq) is retried cleanly!
+            run_no[0] = 2
+            res2 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                staging,
+                HlsConfig(mode="vod", segment_threads=4),
+                resume_state_path=resume,
+            )
+            self.assertTrue(res2.resumed)
+            self.assertTrue(res2.ended_cleanly)
+            self.assertEqual(res2.segments_missing, 0)
+            self.assertEqual(staging.read_bytes(), b"".join(payloads))
+
+    def test_vod_checkpoint_storage_error_swallowed_and_zero_byte_cancel_cleans_file(self) -> None:
+        from unittest import mock
+        from recorder.util import StorageError
+
+        payloads = [_make_ts_payload(i, 188 * 2) for i in range(2)]
+        playlist = (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
+            + "".join(f"#EXTINF:2.0,\nseg_{i}.ts\n" for i in range(2))
+            + "#EXT-X-ENDLIST\n"
+        )
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            if req.path == "/vod.m3u8":
+                _send_bytes(req, 200, playlist.encode(), "application/vnd.apple.mpegurl")
+            elif req.path.startswith("/seg_"):
+                seq = int(req.path.split("_")[1].split(".")[0])
+                _send_bytes(req, 200, payloads[seq], "video/mp2t")
+            else:
+                _send_bytes(req, 404, b"")
+
+        with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
+            # 1. StorageError during best-effort checkpoint write must NOT crash recording
+            st1 = Path(td) / "storage_err.ts"
+            rp1 = Path(td) / "storage_err.resume.json"
+            with mock.patch("recorder.hls.write_json_atomic", side_effect=StorageError("DISK_FULL", rp1)):
+                res1 = record_hls(
+                    f"{srv.base_url}/vod.m3u8",
+                    st1,
+                    HlsConfig(mode="vod", segment_threads=2),
+                    resume_state_path=rp1,
+                )
+            self.assertTrue(res1.ended_cleanly)
+            self.assertEqual(st1.read_bytes(), b"".join(payloads))
+            self.assertFalse(rp1.exists())
+
+            # 2. Pre-cancelled 0-byte fresh run must clean up empty .ts file
+            st2 = Path(td) / "zero_cancel.ts"
+            rp2 = Path(td) / "zero_cancel.resume.json"
+            pre_cancel = threading.Event()
+            pre_cancel.set()
+            res2 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                st2,
+                HlsConfig(mode="vod", segment_threads=2),
+                cancel_event=pre_cancel,
+                resume_state_path=rp2,
+            )
+            self.assertTrue(res2.cancelled)
+            self.assertEqual(res2.bytes_written, 0)
+            self.assertFalse(st2.exists())
+            self.assertFalse(rp2.exists())
+
+    def test_hls_config_and_http_client_proxy_modes(self) -> None:
+        import os
+        from unittest import mock
+
+        HlsConfig(mode="vod", proxy_mode="system").validate()
+        HlsConfig(mode="vod", proxy_mode="none").validate()
+        HlsConfig(mode="vod", proxy_mode="custom", proxy_url="http://127.0.0.1:7890").validate()
+        for bad_kw in (
+            {"proxy_mode": "invalid"},
+            {"proxy_mode": "custom", "proxy_url": ""},
+            {"proxy_mode": "custom", "proxy_url": "socks5://127.0.0.1:1080"},
+        ):
+            with self.assertRaises(ValueError):
+                HlsConfig(mode="vod", **bad_kw).validate()
+
+        direct_pool = mock.MagicMock()
+        proxy_pool = mock.MagicMock()
+        with (
+            mock.patch("recorder.hls.urllib3.PoolManager", return_value=direct_pool) as m_pool,
+            mock.patch("recorder.hls.urllib3.ProxyManager", return_value=proxy_pool) as m_proxy,
+            mock.patch("recorder.hls.urllib.request.getproxies", return_value={"https": "http://sys:8080"}),
+            mock.patch.dict(os.environ, {"NO_PROXY": "*"}, clear=False),
+        ):
+            with HlsHttpClient(proxy_mode="none") as c_none:
+                mgr = c_none._manager_for("https://cdn.example/seg.ts")
+                self.assertIs(mgr, direct_pool)
+            m_pool.assert_called_once()
+            m_proxy.assert_not_called()
+
+            with HlsHttpClient(proxy_mode="custom", proxy_url="http://127.0.0.1:7890") as c_custom:
+                mgr2 = c_custom._manager_for("https://cdn.example/seg.ts")
+                self.assertIs(mgr2, proxy_pool)
+            m_proxy.assert_called_once_with("http://127.0.0.1:7890", maxsize=10)
+
 
 if __name__ == "__main__":
     unittest.main()

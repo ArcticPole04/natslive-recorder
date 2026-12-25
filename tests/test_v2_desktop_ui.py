@@ -1544,6 +1544,175 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertEqual(win_on.table.horizontalHeaderItem(0).text(), "时间 ↓")
         self.assertNotEqual(win_on.table.item(0, 1).text(), first_asc)
 
+    def test_22_notice_folder_jump_and_vod_concurrency_setting(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        win.show()
+
+        # 1. Settings dialog exposes and saves vod_segment_threads (1..32, default 16)
+        dlg = dialogs.build_settings_dialog(win, win)
+        try:
+            label_texts = [lbl.text() for lbl in dlg.findChildren(W.QLabel)]
+            self.assertIn("直播分片并发线程数（1–10）", label_texts)
+            self.assertIn("回放(VOD)下载并发线程数（1–32）", label_texts)
+            self.assertEqual(dlg.vod_segment_threads_spin.value(), 16)
+            self.assertEqual(dlg.vod_segment_threads_spin.maximum(), 32)
+            dlg.vod_segment_threads_spin.setValue(24)
+            dlg.save_btn.click()
+            self.app.processEvents()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            self.app.processEvents()
+        self.assertEqual(backend.get_all_settings()["vod_segment_threads"], 24)
+
+        # 2. Notices tab: cancelled VOD notice with staging cache shows folder button & opens staging dir
+        backend.db.upsert_episodes([
+            {
+                "eid": "960101",
+                "gid": "gid-960101",
+                "title": "回放取消跳转目录测试",
+                "program_id": "p-960",
+                "series": "跳转测试系列",
+                "cast": "出演A",
+                "start_ts": int(time.time()) - 7200,
+                "end_ts": int(time.time()) - 3600,
+                "is_live": False,
+                "cameras": ["main"],
+                "has_archive": True,
+            }
+        ])
+        job = backend.db.upsert_job("960101", camera="main", mode="vod", state="CANCELLED")
+        staging_dir = backend.output_dir() / ".natslive_staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / f"{job['job_id']}.ts").write_bytes(b"partial-vod")
+        (staging_dir / f"{job['job_id']}.resume.json").write_text('{"version": 1}', encoding="utf-8")
+        backend.db.add_notice(
+            "info",
+            "已取消回放录制：回放取消跳转目录测试",
+            "任务已按用户请求停止，已保留断点续传缓存。",
+            job_id=job["job_id"],
+        )
+        backend.db.add_notice("error", "纯系统异常通知", "无任务关联")
+
+        win.set_tab("notices")
+        win.render()
+        self.app.processEvents()
+
+        # Select the cancelled VOD notice (row 1 because notices are newest-first)
+        cancel_row = -1
+        sys_row = -1
+        for r in range(win.table.rowCount()):
+            title_txt = win.table.item(r, 1).text()
+            if "已取消回放录制" in title_txt:
+                cancel_row = r
+            elif "纯系统异常通知" in title_txt:
+                sys_row = r
+        self.assertGreaterEqual(cancel_row, 0)
+        self.assertGreaterEqual(sys_row, 0)
+
+        win.table.selectRow(cancel_row)
+        self.app.processEvents()
+        self.assertFalse(win.open_folder_btn.isHidden())
+        self.assertEqual(win.open_folder_btn.text(), "打开下载缓存目录")
+
+        opened_urls: list[str] = []
+        with mock.patch.object(
+            win_mod.G.QDesktopServices,
+            "openUrl",
+            side_effect=lambda qurl: (opened_urls.append(qurl.toLocalFile()), True)[1],
+        ):
+            win.open_folder_btn.click()
+            self.app.processEvents()
+        self.assertEqual(len(opened_urls), 1)
+        self.assertEqual(Path(opened_urls[0]).resolve(), staging_dir.resolve())
+
+        # System notice without job_id/eid must keep open_folder_btn hidden
+        win.table.selectRow(sys_row)
+        self.app.processEvents()
+        self.assertTrue(win.open_folder_btn.isHidden())
+
+        # Episode-only notice (no job_id, series dir absent) falls back to existing output root
+        eid_only_loc = backend.resolve_notice_location({"eid": "960101"})
+        self.assertIsNotNone(eid_only_loc)
+        self.assertEqual(eid_only_loc["kind"], "output")
+        self.assertEqual(Path(eid_only_loc["folder"]).resolve(), backend.output_dir().resolve())
+        self.assertEqual(eid_only_loc["label"], "打开下载目录")
+
+    def test_23_settings_proxy_configuration_validation_hot_reload_and_redaction(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        win.show()
+
+        # 1. Default proxy mode is "system", proxy_url_edit hidden, dialog height <= 600px
+        dlg = dialogs.build_settings_dialog(win, win)
+        try:
+            self.assertEqual(dlg.proxy_mode_combo.currentData(), "system")
+            self.assertTrue(dlg.proxy_url_edit.isHidden())
+            self.assertLessEqual(dlg.sizeHint().height(), 600)
+
+            # Switching to custom reveals proxy_url_edit; empty URL blocked with inline feedback
+            custom_idx = dlg.proxy_mode_combo.findData("custom")
+            self.assertGreaterEqual(custom_idx, 0)
+            dlg.proxy_mode_combo.setCurrentIndex(custom_idx)
+            self.app.processEvents()
+            self.assertFalse(dlg.proxy_url_edit.isHidden())
+
+            dlg.proxy_url_edit.setText("")
+            dlg.save_btn.click()
+            self.app.processEvents()
+            self.assertIn("请填写代理地址", dlg.msg_lbl.text())
+
+            # Unsupported socks5 scheme blocked cleanly
+            dlg.proxy_url_edit.setText("socks5://127.0.0.1:1080")
+            dlg.save_btn.click()
+            self.app.processEvents()
+            self.assertIn("代理地址格式无效", dlg.msg_lbl.text())
+
+            # NFKC malformed URL classifies as PROXY_CONFIG (not DB_CORRUPT) and leaks zero secret
+            dlg.proxy_url_edit.setText("http://user\uff1aTopSecretPw123\uff20127.0.0.1:7890")
+            dlg.save_btn.click()
+            self.app.processEvents()
+            self.assertIn("代理地址配置无效", dlg.msg_lbl.text())
+            self.assertNotIn("TopSecretPw123", dlg.msg_lbl.text())
+            self.assertNotIn("TopSecretPw123", dlg.msg_lbl.toolTip())
+
+            # Valid credentialed HTTP proxy saves and hot-updates backend proxy config
+            dlg.proxy_url_edit.setText("http://alice:SecretPass99@127.0.0.1:7890")
+            dlg.save_btn.click()
+            self.app.processEvents()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            self.app.processEvents()
+
+        saved = backend.get_all_settings()
+        self.assertEqual(saved["proxy_mode"], "custom")
+        self.assertEqual(saved["proxy_url"], "http://alice:SecretPass99@127.0.0.1:7890")
+        self.assertEqual(backend._current_proxy_config(), ("custom", "http://alice:SecretPass99@127.0.0.1:7890"))
+
+        # Diagnostics bundle MUST NOT leak proxy credentials!
+        diag = backend.run_diagnostics(probe_write=False)
+        self.assertEqual(diag["technical"]["proxy"], "custom:http://127.0.0.1:7890(auth)")
+        self.assertNotIn("SecretPass99", diag["bundle"])
+        self.assertNotIn("alice", diag["bundle"])
+
+        # Re-open settings -> switches cleanly to "none" (direct)
+        dlg2 = dialogs.build_settings_dialog(win, win)
+        try:
+            self.assertEqual(dlg2.proxy_mode_combo.currentData(), "custom")
+            none_idx = dlg2.proxy_mode_combo.findData("none")
+            dlg2.proxy_mode_combo.setCurrentIndex(none_idx)
+            self.app.processEvents()
+            self.assertTrue(dlg2.proxy_url_edit.isHidden())
+            dlg2.save_btn.click()
+            self.app.processEvents()
+        finally:
+            dlg2.close()
+            dlg2.deleteLater()
+            self.app.processEvents()
+
+        self.assertEqual(backend.get_all_settings()["proxy_mode"], "none")
+        self.assertEqual(backend._current_proxy_config()[0], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

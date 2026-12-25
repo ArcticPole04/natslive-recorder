@@ -7,6 +7,8 @@ concurrent segment downloads, strictly in-order disk writes, seamless live
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -18,12 +20,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import urllib3
 
 from .api import ProxyConfigError
-from .util import clean_iso_timestamp, redact_error
+from .util import (
+    StorageError,
+    VALID_PROXY_MODES,
+    clean_iso_timestamp,
+    normalize_proxy_url,
+    redact_error,
+    resolve_proxy_for_url,
+    write_json_atomic,
+)
 
 __all__ = [
     "HlsConfig",
@@ -32,6 +42,8 @@ __all__ = [
     "HlsResponse",
     "HlsResult",
     "LiveSegmentIndex",
+    "MAX_LIVE_SEGMENT_THREADS",
+    "MAX_VOD_SEGMENT_THREADS",
     "MasterPlaylist",
     "MediaPlaylist",
     "Segment",
@@ -44,6 +56,15 @@ __all__ = [
     "select_variant",
     "validate_media_uri",
 ]
+
+MAX_LIVE_SEGMENT_THREADS = 10
+MAX_VOD_SEGMENT_THREADS = 32
+_RESUME_VERSION = 1
+_RESUME_TAIL_BYTES = 64 * 1024
+_MAX_RESUME_JSON_BYTES = 2 * 1024 * 1024
+_CHECKPOINT_INTERVAL_S = 2.0
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_GAP_REASONS = frozenset({"FETCH_FAILED", "WINDOW_SKIPPED", "DECLARED_GAP"})
 
 _READ_CHUNK_BYTES = 16 * 1024
 _MAX_REDIRECTS = 5
@@ -213,6 +234,8 @@ class HlsConfig:
     retry_backoff_base_s: float = 0.25
     poll_min_s: float = 0.4
     poll_max_s: float = 3.0
+    proxy_mode: str = "system"
+    proxy_url: str = ""
 
     def validate(self) -> None:
         if self.mode not in ("live", "vod"):
@@ -221,7 +244,8 @@ class HlsConfig:
             self.quality != "best" and not _QUALITY_RE.fullmatch(self.quality)
         ):
             raise ValueError(f"INVALID_QUALITY: {self.quality!r}")
-        if not _is_strict_int(self.segment_threads) or not (1 <= self.segment_threads <= 10):
+        max_threads = MAX_VOD_SEGMENT_THREADS if self.mode == "vod" else MAX_LIVE_SEGMENT_THREADS
+        if not _is_strict_int(self.segment_threads) or not (1 <= self.segment_threads <= max_threads):
             raise ValueError(f"INVALID_SEGMENT_THREADS: {self.segment_threads!r}")
         for name in (
             "connect_timeout_s",
@@ -256,6 +280,12 @@ class HlsConfig:
             val = getattr(self, name)
             if not _is_strict_int(val) or val < 1:
                 raise ValueError(f"INVALID_{name.upper()}: {val!r}")
+        if not isinstance(self.proxy_mode, str) or self.proxy_mode not in VALID_PROXY_MODES:
+            raise ValueError(f"INVALID_PROXY_MODE: {self.proxy_mode!r}")
+        if not isinstance(self.proxy_url, str):
+            raise ValueError(f"INVALID_PROXY_URL: {self.proxy_url!r}")
+        if self.proxy_mode == "custom":
+            normalize_proxy_url(self.proxy_url)
 
 
 @dataclass
@@ -278,6 +308,9 @@ class HlsResult:
     selected_height: int | None = None
     target_duration_s: float | None = None
     error: str = ""
+    resumed: bool = False
+    resumed_bytes: int = 0
+    resumed_segments: int = 0
 
 
 @dataclass(frozen=True)
@@ -547,69 +580,6 @@ def select_variant(master: MasterPlaylist, quality: str = "best") -> Variant:
     return chosen
 
 
-def _should_bypass_proxy(url: str) -> bool:
-    parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return True
-    port = parts.port or (443 if scheme == "https" else 80)
-    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(f"{host}:{port}"):
-        return True
-    raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    if not raw_no_proxy:
-        return False
-    for item in raw_no_proxy.split(","):
-        entry = item.strip().lower()
-        if not entry:
-            continue
-        if entry == "*":
-            return True
-        if ":" in entry:
-            entry_host, entry_port_str = entry.rsplit(":", 1)
-            entry_host = entry_host.strip("[]")
-            if entry_port_str.isdigit() and int(entry_port_str) == port:
-                if entry_host.startswith("."):
-                    if host.endswith(entry_host) or host == entry_host[1:]:
-                        return True
-                elif host == entry_host or host.endswith(f".{entry_host}"):
-                    return True
-        else:
-            entry_host = entry.strip("[]")
-            if entry_host.startswith("."):
-                if host.endswith(entry_host) or host == entry_host[1:]:
-                    return True
-            elif host == entry_host or host.endswith(f".{entry_host}"):
-                return True
-    return False
-
-
-def _normalize_proxy_url(raw_proxy: str) -> tuple[str, dict[str, str] | None]:
-    proxy = raw_proxy.strip()
-    if "://" not in proxy:
-        proxy = f"http://{proxy}"
-    try:
-        parts = urlsplit(proxy)
-    except ValueError as exc:
-        raise ProxyConfigError(f"INVALID_PROXY_URL: {exc}") from exc
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ProxyConfigError(f"UNSUPPORTED_PROXY_SCHEME: {scheme!r}")
-    if not parts.hostname:
-        raise ProxyConfigError("INVALID_PROXY_URL: missing host")
-    host = parts.hostname
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port_part = f":{parts.port}" if parts.port is not None else ""
-    sanitized = f"{scheme}://{host}{port_part}"
-    proxy_headers: dict[str, str] | None = None
-    if parts.username is not None or parts.password is not None:
-        user = unquote(parts.username or "")
-        pwd = unquote(parts.password or "")
-        proxy_headers = urllib3.make_headers(proxy_basic_auth=f"{user}:{pwd}")
-    return sanitized, proxy_headers
-
-
 def _strip_auth_headers(headers: dict[str, str] | None) -> dict[str, str]:
     if not headers:
         return {}
@@ -623,10 +593,18 @@ def _strip_auth_headers(headers: dict[str, str] | None) -> dict[str, str]:
 class HlsHttpClient:
     """Thread-safe, proxy-aware urllib3 HTTP client with validated redirects and bounded reads."""
 
-    def __init__(self, *, pool_maxsize: int = 10) -> None:
+    def __init__(
+        self,
+        *,
+        pool_maxsize: int = 10,
+        proxy_mode: str = "system",
+        proxy_url: str = "",
+    ) -> None:
         self._lock = threading.Lock()
         self._closed = False
         self._pool_maxsize = max(2, int(pool_maxsize))
+        self._proxy_mode = proxy_mode
+        self._proxy_url = proxy_url
         self._direct: urllib3.PoolManager | None = None
         self._proxies: dict[tuple[str, str], urllib3.ProxyManager] = {}
 
@@ -651,14 +629,20 @@ class HlsHttpClient:
 
     def _manager_for(self, url: str) -> urllib3.PoolManager | urllib3.ProxyManager:
         validate_media_uri(url)
-        parts = urlsplit(url)
-        scheme = parts.scheme.lower()
-        raw_proxy = ""
-        if not _should_bypass_proxy(url):
-            proxies = urllib.request.getproxies()
-            raw_proxy = proxies.get(scheme) or ""
-        if raw_proxy:
-            sanitized, proxy_headers = _normalize_proxy_url(raw_proxy)
+        resolved = resolve_proxy_for_url(
+            url,
+            proxy_mode=self._proxy_mode,
+            proxy_url=self._proxy_url,
+            getproxies_fn=urllib.request.getproxies,
+            proxy_bypass_fn=urllib.request.proxy_bypass,
+        )
+        if resolved is not None:
+            sanitized, basic_auth = resolved
+            proxy_headers = (
+                urllib3.make_headers(proxy_basic_auth=basic_auth)
+                if basic_auth is not None
+                else None
+            )
             auth_key = proxy_headers.get("proxy-authorization", "") if proxy_headers else ""
             cache_key = (sanitized, auth_key)
             with self._lock:
@@ -953,6 +937,195 @@ def _fetch_segment_with_retries(
     )
 
 
+def _vod_playlist_fingerprint(playlist: MediaPlaylist) -> str:
+    """Stable SHA-256 fingerprint of a VOD media playlist ignoring signed query params/hosts."""
+    h = hashlib.sha256()
+    h.update(f"mseq={playlist.media_sequence};n={len(playlist.segments)}\n".encode("ascii"))
+    for seg in playlist.segments:
+        path_only = urlsplit(seg.uri).path
+        h.update(
+            f"{seg.seq}|{path_only}|{round(seg.duration, 3):.3f}|{int(seg.discontinuity)}|{int(seg.gap)}\n".encode(
+                "utf-8"
+            )
+        )
+    return h.hexdigest()
+
+
+def _try_load_vod_resume(
+    out_path: Path,
+    resume_path: Path,
+    cfg: HlsConfig,
+    playlist: MediaPlaylist,
+    selected_height: int | None,
+    fingerprint: str,
+) -> dict | None:
+    """Validate and load a VOD resume checkpoint alongside its partial `.ts` file."""
+    if not playlist.segments:
+        return None
+    if out_path.is_symlink() or resume_path.is_symlink():
+        return None
+    if not out_path.is_file() or not resume_path.is_file():
+        return None
+    try:
+        if resume_path.stat().st_size > _MAX_RESUME_JSON_BYTES:
+            return None
+        data = json.loads(resume_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") is not _RESUME_VERSION and (
+        type(data.get("version")) is not int or data.get("version") != _RESUME_VERSION
+    ):
+        return None
+    if data.get("mode") != "vod":
+        return None
+    if data.get("quality") != cfg.quality:
+        return None
+    if data.get("selected_height") != selected_height:
+        return None
+    if data.get("playlist_fingerprint") != fingerprint:
+        return None
+    if not _is_strict_int(data.get("media_sequence")) or data["media_sequence"] != playlist.media_sequence:
+        return None
+    if not _is_strict_int(data.get("total_segments")) or data["total_segments"] != len(playlist.segments):
+        return None
+
+    bytes_written = data.get("bytes_written")
+    segments_written = data.get("segments_written")
+    segments_missing = data.get("segments_missing")
+    discontinuities = data.get("discontinuities")
+    next_write_seq = data.get("next_write_seq")
+    duration_s = data.get("duration_s")
+    expected_duration_s = data.get("expected_duration_s")
+    first_pdt_ts = data.get("first_pdt_ts")
+    last_pdt_end_ts = data.get("last_pdt_end_ts")
+    tail_sha256 = data.get("tail_sha256")
+    raw_gaps = data.get("gaps")
+
+    if not _is_strict_int(bytes_written) or bytes_written <= 0:
+        return None
+    if not _is_strict_int(segments_written) or segments_written < 0:
+        return None
+    if not _is_strict_int(segments_missing) or segments_missing < 0:
+        return None
+    if not _is_strict_int(discontinuities) or discontinuities < 0:
+        return None
+    if not _is_strict_int(next_write_seq):
+        return None
+    first_seq = playlist.segments[0].seq
+    last_seq = playlist.segments[-1].seq
+    if not (first_seq < next_write_seq <= last_seq + 1):
+        return None
+    if segments_written + segments_missing != (next_write_seq - first_seq):
+        return None
+    if not _is_strict_finite_number(duration_s) or float(duration_s) < 0.0:
+        return None
+    if not _is_strict_finite_number(expected_duration_s) or float(expected_duration_s) < 0.0:
+        return None
+    if first_pdt_ts is not None and not _is_strict_finite_number(first_pdt_ts):
+        return None
+    if last_pdt_end_ts is not None and not _is_strict_finite_number(last_pdt_end_ts):
+        return None
+    if not isinstance(tail_sha256, str) or not _HEX64_RE.fullmatch(tail_sha256):
+        return None
+    if not isinstance(raw_gaps, list) or len(raw_gaps) != segments_missing:
+        return None
+
+    gaps: list[SegmentGap] = []
+    seen_gap_seqs: set[int] = set()
+    for entry in raw_gaps:
+        if not isinstance(entry, dict):
+            return None
+        g_seq = entry.get("seq")
+        g_dur = entry.get("duration_s")
+        g_reason = entry.get("reason")
+        if not _is_strict_int(g_seq) or not (first_seq <= g_seq < next_write_seq):
+            return None
+        if g_seq in seen_gap_seqs:
+            return None
+        if not _is_strict_finite_number(g_dur) or float(g_dur) < 0.0:
+            return None
+        if not isinstance(g_reason, str) or g_reason not in _VALID_GAP_REASONS:
+            return None
+        seen_gap_seqs.add(g_seq)
+        gaps.append(SegmentGap(seq=g_seq, duration_s=float(g_dur), reason=g_reason))
+
+    try:
+        file_size = out_path.stat().st_size
+        if file_size < bytes_written:
+            return None
+        tail_len = min(bytes_written, _RESUME_TAIL_BYTES)
+        tail_offset = bytes_written - tail_len
+        with out_path.open("rb") as fh:
+            fh.seek(tail_offset)
+            tail_bytes = fh.read(tail_len)
+        if len(tail_bytes) != tail_len:
+            return None
+    except OSError:
+        return None
+
+    if hashlib.sha256(tail_bytes).hexdigest() != tail_sha256:
+        return None
+
+    return {
+        "bytes_written": bytes_written,
+        "segments_written": segments_written,
+        "segments_missing": segments_missing,
+        "discontinuities": discontinuities,
+        "next_write_seq": next_write_seq,
+        "duration_s": float(duration_s),
+        "expected_duration_s": float(expected_duration_s),
+        "first_pdt_ts": float(first_pdt_ts) if first_pdt_ts is not None else None,
+        "last_pdt_end_ts": float(last_pdt_end_ts) if last_pdt_end_ts is not None else None,
+        "gaps": gaps,
+        "gap_seqs": seen_gap_seqs,
+        "tail_bytes": tail_bytes,
+    }
+
+
+def _write_vod_checkpoint(
+    resume_path: Path,
+    cfg: HlsConfig,
+    playlist: MediaPlaylist,
+    fingerprint: str,
+    result: HlsResult,
+    next_write_seq: int,
+    tail_ring: bytearray,
+) -> None:
+    if resume_path.is_symlink():
+        return
+    committed_gaps = [
+        g for g in sorted(result.gaps, key=lambda x: x.seq) if g.seq < next_write_seq
+    ]
+    committed_missing = len(committed_gaps)
+    committed_expected_dur = result.duration_s + sum(g.duration_s for g in committed_gaps)
+    payload = {
+        "version": _RESUME_VERSION,
+        "mode": "vod",
+        "quality": cfg.quality,
+        "selected_height": result.selected_height,
+        "media_sequence": playlist.media_sequence,
+        "total_segments": len(playlist.segments),
+        "next_write_seq": next_write_seq,
+        "bytes_written": result.bytes_written,
+        "duration_s": result.duration_s,
+        "expected_duration_s": committed_expected_dur,
+        "segments_written": result.segments_written,
+        "segments_missing": committed_missing,
+        "gaps": [
+            {"seq": g.seq, "duration_s": g.duration_s, "reason": g.reason}
+            for g in committed_gaps
+        ],
+        "discontinuities": result.discontinuities,
+        "first_pdt_ts": result.first_pdt_ts,
+        "last_pdt_end_ts": result.last_pdt_end_ts,
+        "playlist_fingerprint": fingerprint,
+        "tail_sha256": hashlib.sha256(tail_ring).hexdigest(),
+    }
+    write_json_atomic(resume_path, payload)
+
+
 def record_hls(
     url: str,
     staging_path: str | Path,
@@ -963,16 +1136,22 @@ def record_hls(
     segment_index: LiveSegmentIndex | None = None,
     on_progress: Callable[[dict], None] | None = None,
     http_client: HlsHttpClient | None = None,
+    resume_state_path: str | Path | None = None,
 ) -> HlsResult:
-    """Record an HLS live or VOD stream into a new exclusive staging file."""
+    """Record an HLS live or VOD stream into a staging file (with optional VOD resume)."""
     cfg.validate()
     initial_url = validate_media_uri(url)
     out_path = Path(staging_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink():
+        raise HlsError("INVALID_STAGING_PATH")
+    resume_path = Path(resume_state_path) if (cfg.mode == "vod" and resume_state_path is not None) else None
 
     own_client = http_client is None
     client = http_client if http_client is not None else HlsHttpClient(
-        pool_maxsize=max(10, cfg.segment_threads * 2 + 2)
+        pool_maxsize=max(10, cfg.segment_threads * 2 + 2),
+        proxy_mode=cfg.proxy_mode,
+        proxy_url=cfg.proxy_url,
     )
 
     result = HlsResult(
@@ -991,6 +1170,7 @@ def record_hls(
     start_mono = time.monotonic()
     last_activity_mono = start_mono
     last_progress_mono = 0.0
+    last_checkpoint_mono = 0.0
     last_re_resolve_mono = -1e9
     url_generation = 0
     max_in_flight = max(2, cfg.segment_threads * 2)
@@ -1001,6 +1181,37 @@ def record_hls(
     executor: ThreadPoolExecutor | None = None
     stop_event = threading.Event()
     stop_signal = _StopSignal(stop_event, cancel_event)
+    tail_ring = bytearray()
+    vod_fingerprint = ""
+    initial_playlist: MediaPlaylist | None = None
+    next_write_seq = 0
+    checkpoint_dirty = False
+
+    def _save_checkpoint_safe() -> None:
+        nonlocal last_checkpoint_mono, checkpoint_dirty
+        if (
+            cfg.mode != "vod"
+            or resume_path is None
+            or initial_playlist is None
+            or not vod_fingerprint
+            or result.bytes_written <= 0
+            or file_obj is None
+        ):
+            return
+        try:
+            _write_vod_checkpoint(
+                resume_path,
+                cfg,
+                initial_playlist,
+                vod_fingerprint,
+                result,
+                next_write_seq,
+                tail_ring,
+            )
+            last_checkpoint_mono = time.monotonic()
+            checkpoint_dirty = False
+        except (OSError, StorageError):
+            pass
 
     try:
         media_url, playlist, selected_height, status = _resolve_media_playlist(
@@ -1025,8 +1236,33 @@ def record_hls(
         if cfg.mode == "vod" and not playlist.is_endlist:
             raise UnsupportedStreamError("FINITE_MEDIA_PLAYLIST_REQUIRED")
 
-        file_obj = out_path.open("xb", buffering=cfg.write_buffer_bytes)
-        created_file = True
+        initial_playlist = playlist
+        resumed_state: dict | None = None
+        if cfg.mode == "vod" and resume_path is not None:
+            vod_fingerprint = _vod_playlist_fingerprint(playlist)
+            resumed_state = _try_load_vod_resume(
+                out_path,
+                resume_path,
+                cfg,
+                playlist,
+                selected_height,
+                vod_fingerprint,
+            )
+            if resumed_state is not None:
+                file_obj = out_path.open("r+b", buffering=cfg.write_buffer_bytes)
+                file_obj.truncate(resumed_state["bytes_written"])
+                file_obj.seek(resumed_state["bytes_written"])
+                tail_ring[:] = resumed_state["tail_bytes"]
+            else:
+                if out_path.exists() and not out_path.is_symlink():
+                    out_path.unlink(missing_ok=True)
+                if resume_path.exists() and not resume_path.is_symlink():
+                    resume_path.unlink(missing_ok=True)
+                file_obj = out_path.open("xb", buffering=cfg.write_buffer_bytes)
+                created_file = True
+        else:
+            file_obj = out_path.open("xb", buffering=cfg.write_buffer_bytes)
+            created_file = True
 
         result.selected_height = selected_height
         result.target_duration_s = playlist.target_duration_s
@@ -1044,7 +1280,23 @@ def record_hls(
         ready_map: dict[int, _FetchedSegment] = {}
         buffer_bytes = 0
 
-        if playlist.segments:
+        if resumed_state is not None:
+            result.bytes_written = resumed_state["bytes_written"]
+            result.duration_s = resumed_state["duration_s"]
+            result.expected_duration_s = resumed_state["expected_duration_s"]
+            result.segments_written = resumed_state["segments_written"]
+            result.segments_missing = resumed_state["segments_missing"]
+            result.discontinuities = resumed_state["discontinuities"]
+            result.first_pdt_ts = resumed_state["first_pdt_ts"]
+            result.last_pdt_end_ts = resumed_state["last_pdt_end_ts"]
+            result.gaps = list(resumed_state["gaps"])
+            result.resumed = True
+            result.resumed_bytes = resumed_state["bytes_written"]
+            result.resumed_segments = resumed_state["segments_written"]
+            recorded_gap_seqs.update(resumed_state["gap_seqs"])
+            next_write_seq = resumed_state["next_write_seq"]
+            highest_seen_seq = next_write_seq - 1
+        elif playlist.segments:
             next_write_seq = playlist.segments[0].seq
             highest_seen_seq = playlist.segments[0].seq - 1
         else:
@@ -1160,16 +1412,26 @@ def record_hls(
                 pass
 
         def _drain_ready() -> None:
-            nonlocal next_write_seq, buffer_bytes, last_activity_mono
+            nonlocal next_write_seq, buffer_bytes, last_activity_mono, checkpoint_dirty
             written_batch: list[WrittenSegment] = []
             wrote_any = False
+            advanced = False
             while next_write_seq in ready_map:
+                if ready_map[next_write_seq].missing_reason == "CANCELLED":
+                    break
                 item = ready_map.pop(next_write_seq)
                 if item.data is not None:
                     byte_offset = result.bytes_written
                     byte_len = len(item.data)
                     buffer_bytes -= byte_len
                     file_obj.write(item.data)
+                    if cfg.mode == "vod" and resume_path is not None:
+                        if byte_len >= _RESUME_TAIL_BYTES:
+                            tail_ring[:] = item.data[-_RESUME_TAIL_BYTES:]
+                        else:
+                            tail_ring.extend(item.data)
+                            if len(tail_ring) > _RESUME_TAIL_BYTES:
+                                del tail_ring[:-_RESUME_TAIL_BYTES]
                     result.bytes_written += byte_len
                     result.duration_s += item.duration
                     result.expected_duration_s += item.duration
@@ -1194,12 +1456,22 @@ def record_hls(
                     last_activity_mono = time.monotonic()
                     wrote_any = True
                 next_write_seq += 1
+                advanced = True
             if wrote_any:
                 file_obj.flush()
+                checkpoint_dirty = True
                 if segment_index is not None:
                     for ws in written_batch:
                         segment_index.append(ws)
                 _emit_progress(force=False)
+                if (
+                    cfg.mode == "vod"
+                    and resume_path is not None
+                    and (time.monotonic() - last_checkpoint_mono) >= _CHECKPOINT_INTERVAL_S
+                ):
+                    _save_checkpoint_safe()
+            elif advanced and result.bytes_written > 0:
+                checkpoint_dirty = True
 
         def _submit_available() -> None:
             if not pending_segments:
@@ -1273,6 +1545,8 @@ def record_hls(
             ready_map[seg.seq] = item
 
         _ingest_playlist(playlist, is_initial=True)
+        if result.resumed:
+            _emit_progress(force=True)
         executor = ThreadPoolExecutor(max_workers=cfg.segment_threads)
         next_poll_mono = time.monotonic() + _clamp(
             (result.target_duration_s or 2.0) / 2.0,
@@ -1373,6 +1647,8 @@ def record_hls(
 
         file_obj.flush()
         os.fsync(file_obj.fileno())
+        if cfg.mode == "vod" and resume_path is not None and result.bytes_written > 0:
+            _save_checkpoint_safe()
         result.gaps.sort(key=lambda g: g.seq)
         _emit_progress(force=True)
         return result
@@ -1384,9 +1660,24 @@ def record_hls(
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         if file_obj is not None:
+            if (
+                failed_with_exception
+                and checkpoint_dirty
+                and cfg.mode == "vod"
+                and resume_path is not None
+                and result.bytes_written > 0
+            ):
+                try:
+                    file_obj.flush()
+                    os.fsync(file_obj.fileno())
+                    _save_checkpoint_safe()
+                except (OSError, StorageError):
+                    pass
             file_obj.close()
-        if failed_with_exception and created_file and result.bytes_written == 0:
+        if created_file and result.bytes_written == 0 and (failed_with_exception or result.cancelled):
             out_path.unlink(missing_ok=True)
+            if resume_path is not None and not resume_path.is_symlink():
+                resume_path.unlink(missing_ok=True)
         if segment_index is not None:
             segment_index.mark_ended()
         if own_client:

@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 if os.name == "nt":
     import msvcrt
@@ -52,7 +53,8 @@ _KV_KEY_SECRET_RE = re.compile(
     r"[\"']?\s*([=:])\s*[\"']?[A-Za-z0-9_\-\.%]{8,}[\"']?"
 )
 _BARE_USERINFO_RE = re.compile(
-    r"(?<![A-Za-z0-9_.+\-:])([A-Za-z0-9_.+\-]{1,64}):([^\s@/:]{1,128})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    r"(?<![A-Za-z0-9_.+\-:\uff1a])([A-Za-z0-9_.+\-]{1,64})[:\uff1a]([^\s@/\uff20:\uff1a]{1,128})[@\uff20]"
+    r"((?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9A-Fa-f:]+\]))"
 )
 
 
@@ -64,6 +66,149 @@ class StorageError(RuntimeError):
         self.kind = kind
         self.path = path
         self.detail = detail
+
+
+class ProxyConfigError(ValueError):
+    """Non-retryable proxy configuration error (e.g. unsupported scheme or malformed URL)."""
+
+
+VALID_PROXY_MODES: frozenset[str] = frozenset({"system", "none", "custom"})
+
+
+def should_bypass_proxy(
+    url: str,
+    *,
+    proxy_bypass_fn=None,
+) -> bool:
+    """Return True if `url` should bypass system/env proxies via OS bypass or NO_PROXY."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return True
+    port = parts.port or (443 if scheme == "https" else 80)
+    bypass_check = proxy_bypass_fn if proxy_bypass_fn is not None else urllib.request.proxy_bypass
+    if bypass_check(host) or bypass_check(f"{host}:{port}"):
+        return True
+    raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if not raw_no_proxy:
+        return False
+    for item in raw_no_proxy.split(","):
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if entry.startswith("[") and "]:" in entry:
+            entry_host, entry_port_str = entry.rsplit(":", 1)
+            entry_host = entry_host.strip("[]")
+            if entry_port_str.isdigit() and int(entry_port_str) == port and host == entry_host:
+                return True
+        elif entry.count(":") == 1:
+            entry_host, entry_port_str = entry.rsplit(":", 1)
+            entry_host = entry_host.strip("[]")
+            if entry_port_str.isdigit() and int(entry_port_str) == port:
+                if entry_host.startswith("."):
+                    if host.endswith(entry_host) or host == entry_host[1:]:
+                        return True
+                elif host == entry_host or host.endswith(f".{entry_host}"):
+                    return True
+        else:
+            entry_host = entry.strip("[]")
+            if entry_host.startswith("."):
+                if host.endswith(entry_host) or host == entry_host[1:]:
+                    return True
+            elif host == entry_host or host.endswith(f".{entry_host}"):
+                return True
+    return False
+
+
+def normalize_proxy_url(raw_proxy: str) -> tuple[str, str | None]:
+    """Validate and normalize an HTTP(S) proxy URL into `(sanitized_url, basic_auth_or_None)`.
+
+    Raises `ProxyConfigError` for empty, malformed, control-char, or unsupported-scheme inputs.
+    """
+    if not isinstance(raw_proxy, str):
+        raise ProxyConfigError("INVALID_PROXY_URL: proxy must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_proxy):
+        raise ProxyConfigError("INVALID_PROXY_URL: control characters not allowed")
+    proxy = raw_proxy.strip()
+    if not proxy:
+        raise ProxyConfigError("INVALID_PROXY_URL: empty proxy URL")
+    if any(ch.isspace() for ch in proxy):
+        raise ProxyConfigError("INVALID_PROXY_URL: whitespace not allowed")
+    if "://" not in proxy:
+        proxy = f"http://{proxy}"
+    try:
+        parts = urlsplit(proxy)
+    except ValueError:
+        raise ProxyConfigError("INVALID_PROXY_URL: malformed URL") from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ProxyConfigError(f"UNSUPPORTED_PROXY_SCHEME: {scheme!r}")
+    if not parts.hostname:
+        raise ProxyConfigError("INVALID_PROXY_URL: missing host")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ProxyConfigError("INVALID_PROXY_URL: invalid port") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ProxyConfigError("INVALID_PROXY_URL: port out of range")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ProxyConfigError("INVALID_PROXY_URL: path/query/fragment not allowed")
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_part = f":{port}" if port is not None else ""
+    sanitized = f"{scheme}://{host}{port_part}"
+    basic_auth: str | None = None
+    if parts.username is not None or parts.password is not None:
+        user = unquote(parts.username or "")
+        pwd = unquote(parts.password or "")
+        basic_auth = f"{user}:{pwd}"
+    return sanitized, basic_auth
+
+
+def resolve_proxy_for_url(
+    url: str,
+    *,
+    proxy_mode: str = "system",
+    proxy_url: str = "",
+    getproxies_fn=None,
+    proxy_bypass_fn=None,
+) -> tuple[str, str | None] | None:
+    """Resolve effective `(sanitized_proxy_url, basic_auth_or_None)` or `None` (direct)."""
+    mode = str(proxy_mode or "system").strip().lower()
+    if mode not in VALID_PROXY_MODES:
+        raise ProxyConfigError(f"INVALID_PROXY_MODE: {proxy_mode!r}")
+    if mode == "none":
+        return None
+    if mode == "custom":
+        return normalize_proxy_url(proxy_url)
+    # mode == "system"
+    if should_bypass_proxy(url, proxy_bypass_fn=proxy_bypass_fn):
+        return None
+    scheme = urlsplit(url).scheme.lower()
+    get_proxies = getproxies_fn if getproxies_fn is not None else urllib.request.getproxies
+    proxies = get_proxies()
+    raw_proxy = proxies.get(scheme) or ""
+    if not raw_proxy:
+        return None
+    return normalize_proxy_url(raw_proxy)
+
+
+def format_proxy_for_diagnostics(proxy_mode: str, proxy_url: str = "") -> str:
+    """Return a credential-free proxy summary safe for logs and diagnostic bundles."""
+    mode = str(proxy_mode or "system").strip().lower()
+    if mode == "none":
+        return "none"
+    if mode == "custom":
+        try:
+            sanitized, auth = normalize_proxy_url(proxy_url)
+            return f"custom:{sanitized}{'(auth)' if auth is not None else ''}"
+        except ProxyConfigError:
+            return "custom:invalid"
+    return "system"
 
 
 def _inject_fault() -> None:

@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import urllib3
 
@@ -33,7 +32,13 @@ from .metadata import (
     parse_iso_epoch,
 )
 from .retry import RetryError, RetryPolicy, request_json
-from .util import build_logger, clean_iso_timestamp, redact_error
+from .util import (
+    ProxyConfigError,
+    build_logger,
+    clean_iso_timestamp,
+    redact_error,
+    resolve_proxy_for_url,
+)
 
 __all__ = [
     "ApiConfig",
@@ -80,10 +85,6 @@ JsonTransport = Callable[
     tuple[int, dict, dict[str, str]],
 ]
 PublicHtmlTransport = Callable[[str, float, int], tuple[int, str]]
-
-
-class ProxyConfigError(ValueError):
-    """Non-retryable proxy configuration error (e.g. unsupported scheme)."""
 
 
 class _FatalAbort(BaseException):
@@ -272,68 +273,21 @@ def _extract_description(node: dict) -> str:
     return ""
 
 
-def _should_bypass_proxy(url: str) -> bool:
-    parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return True
-    port = parts.port or (443 if scheme == "https" else 80)
-    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(f"{host}:{port}"):
-        return True
-    raw_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    if not raw_no_proxy:
-        return False
-    for item in raw_no_proxy.split(","):
-        entry = item.strip().lower()
-        if not entry:
-            continue
-        if entry == "*":
-            return True
-        if ":" in entry:
-            entry_host, entry_port_str = entry.rsplit(":", 1)
-            entry_host = entry_host.strip("[]")
-            if entry_port_str.isdigit() and int(entry_port_str) == port:
-                if entry_host.startswith("."):
-                    if host.endswith(entry_host) or host == entry_host[1:]:
-                        return True
-                elif host == entry_host or host.endswith(f".{entry_host}"):
-                    return True
-    return False
-
-
-def _normalize_proxy_url(raw_proxy: str) -> tuple[str, dict[str, str] | None]:
-    proxy = raw_proxy.strip()
-    if "://" not in proxy:
-        proxy = f"http://{proxy}"
-    try:
-        parts = urlsplit(proxy)
-    except ValueError as exc:
-        raise ProxyConfigError(f"INVALID_PROXY_URL: {exc}") from exc
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ProxyConfigError(f"UNSUPPORTED_PROXY_SCHEME: {scheme!r}")
-    if not parts.hostname:
-        raise ProxyConfigError("INVALID_PROXY_URL: missing host")
-    host = parts.hostname
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port_part = f":{parts.port}" if parts.port is not None else ""
-    sanitized = f"{scheme}://{host}{port_part}"
-    proxy_headers: dict[str, str] | None = None
-    if parts.username is not None or parts.password is not None:
-        user = unquote(parts.username or "")
-        pwd = unquote(parts.password or "")
-        proxy_headers = urllib3.make_headers(proxy_basic_auth=f"{user}:{pwd}")
-    return sanitized, proxy_headers
-
-
 class Urllib3Transport:
     """Proxy-aware, thread-safe urllib3 transport with strict redirect and size controls."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        proxy_mode: str = "system",
+        proxy_url: str = "",
+        proxy_provider: Callable[[], tuple[str, str]] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._closed = False
+        self._proxy_mode = proxy_mode
+        self._proxy_url = proxy_url
+        self._proxy_provider = proxy_provider
         self._direct: urllib3.PoolManager | None = None
         self._proxies: dict[tuple[str, str], urllib3.ProxyManager] = {}
 
@@ -358,14 +312,24 @@ class Urllib3Transport:
 
     def _manager_for(self, url: str) -> urllib3.PoolManager | urllib3.ProxyManager:
         _validate_http_url(url)
-        parts = urlsplit(url)
-        scheme = parts.scheme.lower()
-        raw_proxy = ""
-        if not _should_bypass_proxy(url):
-            proxies = urllib.request.getproxies()
-            raw_proxy = proxies.get(scheme) or ""
-        if raw_proxy:
-            sanitized, proxy_headers = _normalize_proxy_url(raw_proxy)
+        if self._proxy_provider is not None:
+            proxy_mode, proxy_url = self._proxy_provider()
+        else:
+            proxy_mode, proxy_url = self._proxy_mode, self._proxy_url
+        resolved = resolve_proxy_for_url(
+            url,
+            proxy_mode=proxy_mode,
+            proxy_url=proxy_url,
+            getproxies_fn=urllib.request.getproxies,
+            proxy_bypass_fn=urllib.request.proxy_bypass,
+        )
+        if resolved is not None:
+            sanitized, basic_auth = resolved
+            proxy_headers = (
+                urllib3.make_headers(proxy_basic_auth=basic_auth)
+                if basic_auth is not None
+                else None
+            )
             auth_key = proxy_headers.get("proxy-authorization", "") if proxy_headers else ""
             cache_key = (sanitized, auth_key)
             with self._lock:
@@ -567,12 +531,19 @@ class SourceClient:
         public_html_transport: PublicHtmlTransport | None = None,
         retry_policy: RetryPolicy | None = None,
         logger=None,
+        proxy_mode: str = "system",
+        proxy_url: str = "",
+        proxy_provider: Callable[[], tuple[str, str]] | None = None,
     ) -> None:
         self.cfg = cfg or ApiConfig()
         self.tokens = tokens
         self._default_transport: Urllib3Transport | None = None
         if json_transport is None or public_html_transport is None:
-            self._default_transport = Urllib3Transport()
+            self._default_transport = Urllib3Transport(
+                proxy_mode=proxy_mode,
+                proxy_url=proxy_url,
+                proxy_provider=proxy_provider,
+            )
         self._json_transport: JsonTransport = (
             json_transport if json_transport is not None else self._default_transport.request_json  # type: ignore[union-attr]
         )

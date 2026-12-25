@@ -18,11 +18,13 @@ from typing import Any, Callable
 
 from .util import (
     FileLock,
+    ProxyConfigError,
     StorageError,
     build_logger,
     inspect_path_acl_broad_access,
     is_dedicated_private_dir,
     redact_error,
+    resolve_proxy_for_url,
     restrict_path_acl,
     write_json_atomic,
 )
@@ -80,15 +82,46 @@ def decode_jwt_claims(token: str) -> dict:
         return {}
 
 
-def default_transport(url: str, form: dict[str, str], timeout: float = 15.0) -> tuple[int, dict]:
+def default_transport(
+    url: str,
+    form: dict[str, str],
+    timeout: float = 15.0,
+    *,
+    proxy_mode: str = "system",
+    proxy_url: str = "",
+) -> tuple[int, dict]:
     body = urllib.parse.urlencode(form).encode("ascii")
     req = urllib.request.Request(
         url, data=body, method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
+    mode = str(proxy_mode or "system").strip().lower()
+    opener: urllib.request.OpenerDirector | None = None
+    if mode == "none":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    elif mode != "system":
+        resolved = resolve_proxy_for_url(url, proxy_mode=mode, proxy_url=proxy_url)
+        if resolved is None:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        else:
+            sanitized, basic_auth = resolved
+            if basic_auth is not None:
+                user, _, pwd = basic_auth.partition(":")
+                scheme, _, rest = sanitized.partition("://")
+                enc_user = urllib.parse.quote(user, safe="")
+                enc_pwd = urllib.parse.quote(pwd, safe="")
+                proxy_target = f"{scheme}://{enc_user}:{enc_pwd}@{rest}"
+            else:
+                proxy_target = sanitized
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_target, "https": proxy_target})
+            )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        cm = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
+        with cm as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+    except ProxyConfigError:
+        raise
     except urllib.error.HTTPError as e:
         try:
             payload = json.loads(e.read().decode("utf-8"))
@@ -276,6 +309,8 @@ class TokenManager:
             attempt += 1
             try:
                 status, body = self._transport(url, form)
+            except ProxyConfigError:
+                raise
             except CredentialError as e:
                 if e.kind == CredentialErrorKind.TRANSIENT and attempt < self._max_refresh_attempts:
                     time.sleep(min(self._backoff_base_s * (2 ** (attempt - 1)), self._backoff_cap_s))

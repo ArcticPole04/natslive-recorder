@@ -877,6 +877,101 @@ class AppDBTests(unittest.TestCase):
                 finally:
                     db.close()
 
+    def test_vod_segment_threads_setting_and_resumable_vod_staging_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AppDB(root / "data")
+            try:
+                self.assertEqual(db.get_setting("vod_segment_threads"), 16)
+                updated = db.set_settings({"vod_segment_threads": 24})
+                self.assertEqual(updated["vod_segment_threads"], 24)
+                for bad in (0, 33, -1, True, "16"):
+                    with self.assertRaises(ValueError):
+                        db.set_settings({"vod_segment_threads": bad})
+
+                j_vod_cancel = db.upsert_job("4101", camera="main", mode="vod", state="CANCELLED")
+                j_vod_int = db.upsert_job("4102", camera="main", mode="vod", state="RUNNING")
+                j_vod_done = db.upsert_job("4103", camera="main", mode="vod", state="DONE")
+                j_live_cancel = db.upsert_job("4104", camera="main", mode="live", state="CANCELLED")
+
+                staging = root / ".natslive_staging"
+                staging.mkdir()
+                cancel_ts = staging / f"{j_vod_cancel['job_id']}.ts"
+                cancel_res = staging / f"{j_vod_cancel['job_id']}.resume.json"
+                cancel_ts.write_bytes(b"vod-partial")
+                cancel_res.write_text('{"version": 1}', encoding="utf-8")
+
+                int_ts = staging / f"{j_vod_int['job_id']}.ts"
+                int_res = staging / f"{j_vod_int['job_id']}.resume.json"
+                int_ts.write_bytes(b"vod-int")
+                int_res.write_text('{"version": 1}', encoding="utf-8")
+
+                done_ts = staging / f"{j_vod_done['job_id']}.ts"
+                done_res = staging / f"{j_vod_done['job_id']}.resume.json"
+                done_ts.write_bytes(b"vod-done-stale")
+                done_res.write_text('{"version": 1}', encoding="utf-8")
+
+                live_ts = staging / f"{j_live_cancel['job_id']}.ts"
+                live_res = staging / f"{j_live_cancel['job_id']}.resume.json"
+                live_ts.write_bytes(b"live-stale")
+                live_res.write_text('{"version": 1}', encoding="utf-8")
+
+                res = db.recover_crashed_jobs(staging)
+                # Resumable cancelled/interrupted VOD jobs with sidecar MUST stay protected
+                self.assertTrue(cancel_ts.exists())
+                self.assertTrue(cancel_res.exists())
+                self.assertTrue(int_ts.exists())
+                self.assertTrue(int_res.exists())
+                # DONE VOD and CANCELLED live staging + resume sidecars MUST be cleaned
+                self.assertFalse(done_ts.exists())
+                self.assertFalse(done_res.exists())
+                self.assertFalse(live_ts.exists())
+                self.assertFalse(live_res.exists())
+                self.assertIn(done_res.name, res["cleaned_staging"])
+                self.assertIn(live_res.name, res["cleaned_staging"])
+            finally:
+                db.close()
+
+    def test_proxy_settings_validation_and_cross_field_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AppDB(Path(tmp) / "data")
+            try:
+                self.assertEqual(db.get_setting("proxy_mode"), "system")
+                self.assertEqual(db.get_setting("proxy_url"), "")
+
+                # Valid custom HTTP & HTTPS proxy (with and without auth / scheme)
+                saved = db.set_settings({"proxy_mode": "custom", "proxy_url": "http://127.0.0.1:7890"})
+                self.assertEqual(saved["proxy_mode"], "custom")
+                self.assertEqual(saved["proxy_url"], "http://127.0.0.1:7890")
+
+                saved2 = db.set_settings({"proxy_url": "https://user:p%40ss@proxy.example.com:8443"})
+                self.assertEqual(saved2["proxy_url"], "https://user:p%40ss@proxy.example.com:8443")
+
+                # Switching to none or system preserves valid proxy_url cleanly
+                saved3 = db.set_settings({"proxy_mode": "none"})
+                self.assertEqual(saved3["proxy_mode"], "none")
+
+                # Clearing proxy_url while in none mode is allowed; switching back to custom with empty fails
+                db.set_settings({"proxy_url": ""})
+                with self.assertRaises(ValueError):
+                    db.set_settings({"proxy_mode": "custom"})
+
+                # Invalid proxy_mode and invalid proxy_url schemes/formats rejected
+                for bad in (
+                    {"proxy_mode": "socks5"},
+                    {"proxy_mode": 123},
+                    {"proxy_url": "socks5://127.0.0.1:1080"},
+                    {"proxy_url": "http://127.0.0.1:99999"},
+                    {"proxy_url": "http://127.0.0.1:7890/path"},
+                    {"proxy_url": "http://:7890"},
+                    {"proxy_url": "http://127.0.0.1:7890\nX-Inject: 1"},
+                ):
+                    with self.subTest(bad=bad):
+                        with self.assertRaises(ValueError):
+                            db.set_settings(bad)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

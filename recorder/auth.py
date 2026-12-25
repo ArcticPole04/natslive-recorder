@@ -14,6 +14,7 @@ from .credential import (
     CredentialErrorKind,
     TokenManager,
     TokenState,
+    default_transport,
     describe_credential_error,
     parse_auth_input,
     setup_auth_state,
@@ -64,12 +65,22 @@ class AuthManager:
         securetoken_url: str = DEFAULT_SECURETOKEN_URL,
         refresh_margin_s: int = DEFAULT_REFRESH_MARGIN_S,
         transport: Callable[[str, dict[str, str]], tuple[int, dict]] | None = None,
+        proxy_provider: Callable[[], tuple[str, str]] | None = None,
     ):
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
         self.auth_path = Path(auth_path) if auth_path is not None else self.data_dir / DEFAULT_AUTH_FILENAME
         self.securetoken_url = securetoken_url
         self.refresh_margin_s = refresh_margin_s
-        self._transport = transport
+        if transport is not None:
+            self._transport = transport
+        elif proxy_provider is not None:
+            def _proxy_aware_transport(url: str, form: dict[str, str]) -> tuple[int, dict]:
+                p_mode, p_url = proxy_provider()
+                return default_transport(url, form, proxy_mode=p_mode, proxy_url=p_url)
+
+            self._transport = _proxy_aware_transport
+        else:
+            self._transport = None
         self._lock = threading.Lock()
         self._manager: TokenManager | None = None
 

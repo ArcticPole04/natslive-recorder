@@ -23,8 +23,10 @@ from .naming import (
 )
 from .util import (
     FileLock,
+    VALID_PROXY_MODES,
     canonical_lock_key,
     is_dedicated_private_dir,
+    normalize_proxy_url,
     restrict_path_acl,
     utc_stamp,
     write_json_atomic,
@@ -48,7 +50,7 @@ VALID_GRADES = frozenset({"COMPLETE", "USABLE", "FAILED"})
 
 _QUALITY_RE = re.compile(r"^(?:best|[1-9][0-9]*p)$")
 _CAMERA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-_STAGING_FILE_RE = re.compile(r"([0-9a-f]{32})\.(?:ts|part(?:\.[a-z0-9]+)?|tmp)", re.I)
+_STAGING_FILE_RE = re.compile(r"([0-9a-f]{32})\.(?:ts|part(?:\.[a-z0-9]+)?|tmp|resume\.json)", re.I)
 _TERMINAL_JOB_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "INTERRUPTED"})
 _MAX_MIGRATION_JSON_BYTES = 4 * 1024 * 1024
 _INT64_MIN = -(2**63)
@@ -85,6 +87,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "container": "mp4",
     "quality": "best",
     "segment_threads": 4,
+    "vod_segment_threads": 16,
     "max_concurrent": 2,
     "max_runtime_s": 14400,
     "auto_vod_heal": True,
@@ -94,6 +97,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "follows": [],
     "starred_eids": [],
     "ffmpeg_path": "",
+    "proxy_mode": "system",
+    "proxy_url": "",
     "v1_migrated": False,
 }
 
@@ -310,6 +315,8 @@ def validate_setting(key: str, value: object) -> object:
         return _validate_quality(value)
     if key == "segment_threads":
         return _validate_strict_int(key, value, 1, 10)
+    if key == "vod_segment_threads":
+        return _validate_strict_int(key, value, 1, 32)
     if key == "max_concurrent":
         return _validate_strict_int(key, value, 1, 8)
     if key == "max_runtime_s":
@@ -325,6 +332,20 @@ def validate_setting(key: str, value: object) -> object:
         if cleaned not in VALID_THEMES:
             raise ValueError(f"invalid ui_theme: {value!r}")
         return cleaned
+    if key == "proxy_mode":
+        if not isinstance(value, str):
+            raise ValueError("proxy_mode must be a string")
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_PROXY_MODES:
+            raise ValueError(f"invalid proxy_mode: {value!r}")
+        return cleaned
+    if key == "proxy_url":
+        text = _validate_text(key, value).strip()
+        if not text:
+            return ""
+        # Validate syntax & scheme via shared normalizer while preserving user's input string
+        normalize_proxy_url(text)
+        return text
     if key == "follows":
         if not isinstance(value, list):
             raise ValueError("follows must be a list of strings")
@@ -648,6 +669,19 @@ class AppDB:
         validated: dict[str, object] = {}
         for key, value in updates.items():
             validated[key] = validate_setting(key, value)
+        if "proxy_mode" in validated or "proxy_url" in validated:
+            eff_mode = str(
+                validated["proxy_mode"]
+                if "proxy_mode" in validated
+                else self.get_setting("proxy_mode", "system")
+            )
+            eff_url = str(
+                validated["proxy_url"]
+                if "proxy_url" in validated
+                else self.get_setting("proxy_url", "")
+            ).strip()
+            if eff_mode == "custom" and not eff_url:
+                raise ValueError("INVALID_PROXY_URL: custom proxy_mode requires proxy_url")
         now = utc_stamp()
         if validated:
             with self.connection(write=True) as db:
@@ -1321,6 +1355,7 @@ class AppDB:
         now = utc_stamp()
         to_healing_count = 0
         to_interrupted_count = 0
+        resumable_vod_candidates: set[str] = set()
         with self.connection(write=True) as db:
             protected_ids = {
                 r["job_id"].lower()
@@ -1347,9 +1382,28 @@ class AppDB:
                     )
                     protected_ids.discard(row["job_id"].lower())
                     to_interrupted_count += 1
+            resumable_vod_candidates = {
+                r["job_id"].lower()
+                for r in db.execute(
+                    "SELECT job_id FROM jobs WHERE mode='vod' AND state IN ('BOOKED', 'RUNNING', 'HEALING_WAIT', 'CANCELLED', 'INTERRUPTED')"
+                )
+            }
 
         cleaned_staging: list[str] = []
         if staging is not None and staging.is_dir():
+            # Preserve staging + checkpoint for resumable VOD jobs that actually have a valid sidecar
+            for job_hex in resumable_vod_candidates:
+                resume_sidecar = staging / f"{job_hex}.resume.json"
+                if (
+                    not os.path.islink(resume_sidecar)
+                    and not _is_junction(resume_sidecar)
+                    and resume_sidecar.is_file()
+                ):
+                    try:
+                        ensure_within(staging, resume_sidecar)
+                        protected_ids.add(job_hex)
+                    except ValueError:
+                        continue
             for entry in staging.iterdir():
                 if os.path.islink(entry) or _is_junction(entry) or not entry.is_file():
                     continue

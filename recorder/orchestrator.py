@@ -142,6 +142,27 @@ def _pick_secondary_camera(available: list[str]) -> str | None:
     return None
 
 
+def _format_size(num_bytes: int) -> str:
+    n = max(0, int(num_bytes))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _safe_unlink_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists() and not path.is_symlink():
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _episode_row_to_meta(row: dict[str, Any]) -> EpisodeMeta:
     eid = str(row.get("eid") or "")
     gid = str(row.get("gid") or "")
@@ -731,6 +752,7 @@ class JobOrchestrator:
         camera = "main"
         mode = "live"
         staging_path: Path | None = None
+        resume_path: Path | None = None
 
         with self._lock:
             if job_id in self._active:
@@ -993,11 +1015,10 @@ class JobOrchestrator:
             staging_root = (out_dir / STAGING_DIR_NAME) if output_dir_ov is not None else self.staging_dir()
             staging_root.mkdir(parents=True, exist_ok=True)
             staging_path = staging_root / f"{job_id}.ts"
-            if staging_path.exists() and not staging_path.is_symlink():
-                try:
-                    staging_path.unlink()
-                except OSError:
-                    pass
+            resume_path = staging_root / f"{job_id}.resume.json"
+            if mode == "live":
+                _safe_unlink_file(staging_path)
+                _safe_unlink_file(resume_path)
 
             seg_index = LiveSegmentIndex()
             entry = _ActiveEntry(
@@ -1036,13 +1057,29 @@ class JobOrchestrator:
             max_runtime_s = float(
                 job.get("max_runtime_override") or settings.get("max_runtime_s") or 14400
             )
-            segment_threads = int(settings.get("segment_threads") or 4)
+            if mode == "vod":
+                segment_threads = int(settings.get("vod_segment_threads") or 16)
+                max_buffer_bytes = max(
+                    48 * 1024 * 1024,
+                    min(192 * 1024 * 1024, segment_threads * 8 * 1024 * 1024),
+                )
+                read_timeout_s = 10.0
+            else:
+                segment_threads = int(settings.get("segment_threads") or 4)
+                max_buffer_bytes = 48 * 1024 * 1024
+                read_timeout_s = 6.0
             container = container_ov if container_ov is not None else str(settings.get("container") or "mp4").lower()
+            proxy_mode = str(settings.get("proxy_mode") or "system")
+            proxy_url = str(settings.get("proxy_url") or "")
             hls_cfg = HlsConfig(
                 mode=mode,
                 quality=quality,
                 segment_threads=segment_threads,
+                read_timeout_s=read_timeout_s,
+                max_buffer_bytes=max_buffer_bytes,
                 max_runtime_s=max_runtime_s,
+                proxy_mode=proxy_mode,
+                proxy_url=proxy_url,
             )
             re_resolve_cb = (
                 (lambda: self.source.resolve_live(eid, resolved_cam).url)
@@ -1061,7 +1098,63 @@ class JobOrchestrator:
                 re_resolve=re_resolve_cb,
                 segment_index=seg_index,
                 on_progress=_progress,
+                resume_state_path=resume_path if mode == "vod" else None,
             )
+
+            cancelled_now = bool(cancel_event.is_set() or getattr(hls_res, "cancelled", False))
+
+            # Cancelled VOD: preserve staging + resume checkpoint without remuxing orphan partial output
+            if cancelled_now and mode == "vod":
+                bytes_saved = int(getattr(hls_res, "bytes_written", 0) or 0)
+                if bytes_saved <= 0:
+                    _safe_unlink_file(staging_path)
+                    _safe_unlink_file(resume_path)
+                self.db.transition_job(job_id, ("RUNNING",), "CANCELLED", last_error="CANCELLED")
+                if prior_live is not None:
+                    body_msg = "任务已按用户请求停止，已保留现有直播版。"
+                    if bytes_saved > 0:
+                        body_msg += (
+                            f"已保留断点续传缓存（{_format_size(bytes_saved)}），"
+                            "重新开始将自动续传；点击「打开下载缓存目录」可检查文件。"
+                        )
+                    self.db.add_notice(
+                        "info",
+                        f"已取消回放补全：{title}",
+                        body_msg,
+                        job_id=job_id,
+                    )
+                    return JobRunOutcome(
+                        job_id=job_id,
+                        eid=eid,
+                        camera=camera,
+                        mode="vod",
+                        final_state="CANCELLED",
+                        grade="FAILED",
+                        superseded_live=False,
+                        kept_both=False,
+                        summary="已取消",
+                    )
+                body_msg = (
+                    f"任务已按用户请求停止，已保留断点续传缓存（{_format_size(bytes_saved)}），"
+                    "重新开始将自动续传；点击「打开下载缓存目录」可检查文件。"
+                    if bytes_saved > 0
+                    else "任务已按用户请求停止。"
+                )
+                self.db.add_notice(
+                    "info",
+                    f"已取消回放录制：{title}",
+                    body_msg,
+                    job_id=job_id,
+                )
+                return JobRunOutcome(
+                    job_id=job_id,
+                    eid=eid,
+                    camera=camera,
+                    mode="vod",
+                    final_state="CANCELLED",
+                    grade="FAILED",
+                    summary="已取消",
+                )
 
             # 5. Live bounds (best-effort)
             bounds_start_ts: float | None = None
@@ -1090,6 +1183,8 @@ class JobOrchestrator:
                 tools=tools,
                 delete_staging=True,
             )
+            if delivery.ok and mode == "vod":
+                _safe_unlink_file(resume_path)
             verdict = grade_recording(
                 hls_res,
                 delivery,
@@ -1098,85 +1193,41 @@ class JobOrchestrator:
             )
 
             # 7. State machine & Live->VOD self-healing
-            cancelled_now = bool(cancel_event.is_set() or getattr(hls_res, "cancelled", False))
             auto_vod_heal = bool(settings.get("auto_vod_heal", True))
             keep_live = bool(settings.get("keep_live_after_vod_heal", False))
 
-            if cancelled_now:
-                if mode == "live":
-                    art_id: str | None = None
-                    saved_path: Path | None = None
-                    if delivery.ok and delivery.file_path is not None:
-                        art_id = self._record_delivery_artifact(
-                            job,
-                            "live",
-                            delivery,
-                            hls_res,
-                            verdict.grade,
-                            late_start_s=verdict.late_start_s,
-                            note="已手动取消",
-                        )
-                        saved_path = delivery.file_path
-                    self.db.transition_job(job_id, ("RUNNING",), "CANCELLED", last_error="CANCELLED")
-                    self.db.add_notice(
-                        "info",
-                        f"已取消录制：{title}",
-                        "任务已按用户请求停止。",
-                        job_id=job_id,
+            if cancelled_now and mode == "live":
+                art_id: str | None = None
+                saved_path: Path | None = None
+                if delivery.ok and delivery.file_path is not None:
+                    art_id = self._record_delivery_artifact(
+                        job,
+                        "live",
+                        delivery,
+                        hls_res,
+                        verdict.grade,
+                        late_start_s=verdict.late_start_s,
+                        note="已手动取消",
                     )
-                    return JobRunOutcome(
-                        job_id=job_id,
-                        eid=eid,
-                        camera=camera,
-                        mode="live",
-                        final_state="CANCELLED",
-                        grade=verdict.grade,
-                        file_path=saved_path,
-                        artifact_id=art_id,
-                        summary="已取消",
-                    )
-
-                if prior_live is not None:
-                    if delivery.ok and delivery.file_path is not None:
-                        try:
-                            ensure_within(out_dir, delivery.file_path)
-                            if delivery.file_path.exists() and not delivery.file_path.is_symlink():
-                                delivery.file_path.unlink(missing_ok=True)
-                        except (ValueError, OSError):
-                            pass
-                    self.db.transition_job(job_id, ("RUNNING",), "CANCELLED", last_error="CANCELLED")
-                    self.db.add_notice(
-                        "info",
-                        f"已取消回放补全：{title}",
-                        "任务已按用户请求停止，已保留现有直播版。",
-                        job_id=job_id,
-                    )
-                    return JobRunOutcome(
-                        job_id=job_id,
-                        eid=eid,
-                        camera=camera,
-                        mode="vod",
-                        final_state="CANCELLED",
-                        grade=verdict.grade,
-                        superseded_live=False,
-                        kept_both=False,
-                        summary="已取消",
-                    )
-
+                    saved_path = delivery.file_path
                 self.db.transition_job(job_id, ("RUNNING",), "CANCELLED", last_error="CANCELLED")
                 self.db.add_notice(
                     "info",
-                    f"已取消回放录制：{title}",
-                    "任务已按用户请求停止。",
+                    f"已取消录制：{title}",
+                    "任务已按用户请求停止，已保存已录制片段；点击「打开所在文件夹」可查看文件。"
+                    if saved_path is not None
+                    else "任务已按用户请求停止。",
                     job_id=job_id,
                 )
                 return JobRunOutcome(
                     job_id=job_id,
                     eid=eid,
                     camera=camera,
-                    mode="vod",
+                    mode="live",
                     final_state="CANCELLED",
                     grade=verdict.grade,
+                    file_path=saved_path,
+                    artifact_id=art_id,
                     summary="已取消",
                 )
 
@@ -1640,6 +1691,7 @@ class JobOrchestrator:
                 try:
                     if staging_path.stat().st_size == 0:
                         staging_path.unlink(missing_ok=True)
+                        _safe_unlink_file(resume_path)
                 except OSError:
                     pass
             return JobRunOutcome(

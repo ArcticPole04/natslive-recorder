@@ -35,17 +35,21 @@ from recorder.diagnostics import format_diagnostic_bundle, run_diagnostics as ru
 from recorder.naming import ensure_within
 from recorder.orchestrator import JobOrchestrator
 from recorder.util import (
+    ProxyConfigError,
     StorageError,
+    VALID_PROXY_MODES,
     build_logger,
     close_file_logging,
     configure_rotating_file_logging,
     move_to_recycle_bin,
+    normalize_proxy_url,
     redact_error,
     write_json_atomic,
 )
 
 QUALITY_CHOICES: tuple[str, ...] = ("best", "1080p", "720p", "480p", "360p")
 RUNTIME_PRESETS_S: tuple[int, ...] = (86400, 43200, 28800, 21600, 14400, 7200, 3600, 1800)
+PROXY_MODE_CHOICES: tuple[str, ...] = ("system", "none", "custom")
 
 _CAMERA_LABELS: dict[str, str] = {
     "main": "主机位",
@@ -62,6 +66,7 @@ _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x
 _is_junction = getattr(os.path, "isjunction", lambda _p: False)
 _OUTPUT_ROOTS_FILENAME = "output_roots.json"
 _MAX_KNOWN_OUTPUT_ROOTS = 32
+_SAFE_JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.I)
 
 
 def _normalize_output_dir(raw: object) -> str:
@@ -82,6 +87,8 @@ __all__ = [
     "DEFAULT_SETTINGS",
     "DesktopBackend",
     "OFFICIAL_LOGIN_URL",
+    "PROXY_MODE_CHOICES",
+    "ProxyConfigError",
     "QUALITY_CHOICES",
     "RUNTIME_PRESETS_S",
     "StorageError",
@@ -89,10 +96,12 @@ __all__ = [
     "VALID_CONTAINERS",
     "VALID_GRADES",
     "VALID_JOB_STATES",
+    "VALID_PROXY_MODES",
     "camera_display_label",
     "default_data_dir",
     "describe_credential_error",
     "format_bytes",
+    "normalize_proxy_url",
     "grade_display_label",
     "humanize_error",
     "move_to_recycle_bin",
@@ -170,6 +179,16 @@ def humanize_error(exc_or_msg: object) -> UserError:
             detail=detail,
         )
 
+    if isinstance(exc_or_msg, ProxyConfigError) or (
+        "proxy" in low and ("socks" in low or "scheme" in low or "invalid" in low)
+    ):
+        return UserError(
+            summary="代理地址配置无效",
+            suggestion="仅支持 HTTP / HTTPS 代理，请在「设置 → 常规 → 网络代理」或系统代理设置中检查。",
+            code="PROXY_CONFIG",
+            detail=detail,
+        )
+
     if any(kw in low for kw in ("malformed", "corrupt", "not a database")):
         return UserError(
             summary="本地记录文件异常或已损坏",
@@ -223,14 +242,6 @@ def humanize_error(exc_or_msg: object) -> UserError:
             summary="当前为离线预览模式，无法执行联网或写入操作",
             suggestion="正常启动应用后即可使用完整功能。",
             code="OFFLINE_MODE",
-            detail=detail,
-        )
-
-    if "proxy" in low and ("socks" in low or "scheme" in low or "invalid" in low):
-        return UserError(
-            summary="代理地址配置无效",
-            suggestion="仅支持 HTTP / HTTPS 代理，请检查系统环境变量设置。",
-            code="PROXY_CONFIG",
             detail=detail,
         )
 
@@ -414,13 +425,23 @@ class DesktopBackend:
             self.db.pin_connection()
             self._output_roots_path = self.data_dir / _OUTPUT_ROOTS_FILENAME
             self._known_output_roots: list[str] = self._load_output_roots()
+            self._proxy_mode: str = str(self.db.get_setting("proxy_mode", "system") or "system").strip()
+            self._proxy_url: str = str(self.db.get_setting("proxy_url", "") or "").strip()
             self.auth: AuthManager | None = None
             self.source: SourceClient | None = None
             self.orchestrator: JobOrchestrator | None = None
 
             if not self.offline:
-                self.auth = auth if auth is not None else AuthManager(self.data_dir)
-                self.source = source if source is not None else SourceClient(tokens=self.auth)
+                self.auth = (
+                    auth
+                    if auth is not None
+                    else AuthManager(self.data_dir, proxy_provider=self._current_proxy_config)
+                )
+                self.source = (
+                    source
+                    if source is not None
+                    else SourceClient(tokens=self.auth, proxy_provider=self._current_proxy_config)
+                )
                 self.orchestrator = (
                     orchestrator
                     if orchestrator is not None
@@ -457,6 +478,10 @@ class DesktopBackend:
     def _on_orchestrator_event(self, payload: dict[str, Any]) -> None:
         if isinstance(payload, dict):
             self._push_event(dict(payload))
+
+    def _current_proxy_config(self) -> tuple[str, str]:
+        with self._state_lock:
+            return self._proxy_mode, self._proxy_url
 
     def _push_event(self, payload: dict[str, Any]) -> None:
         with self._state_lock:
@@ -936,6 +961,138 @@ class DesktopBackend:
         items.sort(key=lambda item: (item["created_at"], item["artifact_id"]), reverse=True)
         return items
 
+    def resolve_notice_location(self, notice: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Resolve an inspectable local directory for a job/episode notice.
+
+        Returns `{"folder": Path, "file": Path | None, "kind": str, "label": str}`
+        or `None` for non-download notices or when no matching directory exists.
+        """
+        if not isinstance(notice, dict):
+            return None
+        job_id = str(notice.get("job_id") or "").strip()
+        eid = str(notice.get("eid") or "").strip()
+        if not job_id and not eid:
+            return None
+
+        job = self.db.get_job(job_id) if job_id else None
+        if not eid and job is not None:
+            eid = str(job.get("eid") or "").strip()
+        job_state = str(job.get("state") or "").upper() if job is not None else ""
+
+        def _find_staging() -> dict[str, Any] | None:
+            if not job_id or not _SAFE_JOB_ID_RE.fullmatch(job_id):
+                return None
+            out_roots = [self.output_dir()]
+            for root in self.known_output_roots():
+                if root not in out_roots:
+                    out_roots.append(root)
+            for root in out_roots:
+                staging_dir = root / ".natslive_staging"
+                if _is_link_or_reparse(staging_dir) or not staging_dir.is_dir():
+                    continue
+                for suffix in (".ts", ".resume.json"):
+                    cand = staging_dir / f"{job_id}{suffix}"
+                    if _is_link_or_reparse(cand) or not cand.is_file():
+                        continue
+                    try:
+                        ensure_within(staging_dir, cand)
+                    except ValueError:
+                        continue
+                    return {
+                        "folder": staging_dir,
+                        "file": cand,
+                        "kind": "staging",
+                        "label": "打开下载缓存目录",
+                    }
+            return None
+
+        def _find_artifact() -> dict[str, Any] | None:
+            candidates: list[dict[str, Any]] = []
+            if job_id:
+                candidates.extend(
+                    reversed(self.db.list_artifacts(job_id=job_id, active_only=True))
+                )
+                candidates.extend(
+                    reversed(self.db.list_artifacts(job_id=job_id, active_only=False))
+                )
+            if eid:
+                candidates.extend(
+                    reversed(self.db.list_artifacts(eid=eid, active_only=True))
+                )
+            seen_ids: set[str] = set()
+            for art in candidates:
+                art_id = str(art.get("artifact_id") or "")
+                if art_id and art_id in seen_ids:
+                    continue
+                if art_id:
+                    seen_ids.add(art_id)
+                raw_fp = str(art.get("file_path") or "").strip()
+                if not raw_fp:
+                    continue
+                fp = Path(raw_fp)
+                try:
+                    if (
+                        not _is_link_or_reparse(fp)
+                        and fp.is_file()
+                        and not _is_link_or_reparse(fp.parent)
+                    ):
+                        return {
+                            "folder": fp.parent,
+                            "file": fp,
+                            "kind": "artifact",
+                            "label": "打开所在文件夹",
+                        }
+                    if not _is_link_or_reparse(fp.parent) and fp.parent.is_dir():
+                        return {
+                            "folder": fp.parent,
+                            "file": None,
+                            "kind": "artifact",
+                            "label": "打开所在文件夹",
+                        }
+                except OSError:
+                    continue
+            return None
+
+        # For cancelled/failed/interrupted/active jobs, prioritize staging cache so
+        # users inspecting a failed or cancelled download land directly on partial files.
+        if job_state and job_state != "DONE":
+            found = _find_staging() or _find_artifact()
+        else:
+            found = _find_artifact() or _find_staging()
+        if found is not None:
+            return found
+
+        out_dir = self.output_dir()
+        if eid:
+            ep = self.db.get_episode(eid)
+            if ep is not None:
+                try:
+                    series_folder = self.db.resolve_series_folder(
+                        str(ep.get("program_id") or ""),
+                        str(ep.get("series") or ""),
+                        str(ep.get("cast_name") or ""),
+                    )
+                    series_dir = out_dir / series_folder
+                    if not _is_link_or_reparse(series_dir) and series_dir.is_dir():
+                        ensure_within(out_dir, series_dir)
+                        return {
+                            "folder": series_dir,
+                            "file": None,
+                            "kind": "series",
+                            "label": "打开下载目录",
+                        }
+                except (OSError, ValueError):
+                    pass
+
+        if (job_id or eid) and not _is_link_or_reparse(out_dir) and out_dir.is_dir():
+            return {
+                "folder": out_dir,
+                "file": None,
+                "kind": "output",
+                "label": "打开下载目录",
+            }
+        return None
+
     def recycle_artifact(self, artifact_id: str) -> dict[str, Any]:
         """Safely move an active artifact file to the Recycle Bin and hide it from the active library."""
         self._require_open()
@@ -1196,6 +1353,10 @@ class DesktopBackend:
         if output_dir_changed:
             normalized["output_dir"] = _normalize_output_dir(normalized["output_dir"])
         result = self.db.set_settings(normalized)
+        if "proxy_mode" in normalized or "proxy_url" in normalized:
+            with self._state_lock:
+                self._proxy_mode = str(result.get("proxy_mode") or "system").strip()
+                self._proxy_url = str(result.get("proxy_url") or "").strip()
         if output_dir_changed:
             new_root = self.output_dir()
             roots_to_remember = [new_root]
@@ -1303,6 +1464,8 @@ class DesktopBackend:
             self.data_dir,
             self.output_dir(),
             configured_ffmpeg=str(settings.get("ffmpeg_path") or ""),
+            configured_proxy_mode=str(settings.get("proxy_mode") or "system"),
+            configured_proxy_url=str(settings.get("proxy_url") or ""),
             repo_root=self.repo_root,
             probe_write=probe_write,
             auth_manager=self.auth,

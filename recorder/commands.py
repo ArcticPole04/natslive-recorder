@@ -120,6 +120,54 @@ def _invoke_run_job(
     return run_job(job_id, **kwargs)
 
 
+def _read_proxy_settings(data_dir: Path, *, read_only: bool = False) -> tuple[str, str]:
+    db_path = data_dir.resolve() / DB_FILENAME
+    if not db_path.is_file():
+        return "system", ""
+    if read_only:
+        has_live_shm = db_path.with_name(f"{db_path.name}-shm").exists()
+        uris = (
+            (f"{db_path.as_uri()}?mode=ro", f"{db_path.as_uri()}?mode=ro&immutable=1")
+            if has_live_shm
+            else (f"{db_path.as_uri()}?mode=ro&immutable=1",)
+        )
+        rows = None
+        for idx, uri in enumerate(uris):
+            conn = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=5)
+                rows = conn.execute(
+                    "SELECT key, value_json FROM settings WHERE key IN ('proxy_mode', 'proxy_url')"
+                ).fetchall()
+                break
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return "system", ""
+                if idx + 1 < len(uris):
+                    continue
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        if rows is None:
+            return "system", ""
+        vals: dict[str, str] = {}
+        for k, raw in rows:
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                parsed = raw
+            vals[str(k)] = str(parsed or "").strip()
+        return vals.get("proxy_mode") or "system", vals.get("proxy_url") or ""
+    db = AppDB(data_dir)
+    try:
+        mode = str(db.get_setting("proxy_mode", "system") or "system").strip()
+        url = str(db.get_setting("proxy_url", "") or "").strip()
+        return mode, url
+    finally:
+        db.close()
+
+
 def _cmd_record(
     args: argparse.Namespace,
     data_dir: Path,
@@ -133,8 +181,22 @@ def _cmd_record(
     source: Any = None
     orchestrator: Any = None
     try:
-        auth = (auth_factory or AuthManager)(data_dir)
-        source = (source_factory or (lambda a: SourceClient(tokens=a)))(auth)
+        def _proxy_cfg() -> tuple[str, str]:
+            return (
+                str(db.get_setting("proxy_mode", "system") or "system").strip(),
+                str(db.get_setting("proxy_url", "") or "").strip(),
+            )
+
+        auth = (
+            auth_factory(data_dir)
+            if auth_factory is not None
+            else AuthManager(data_dir, proxy_provider=_proxy_cfg)
+        )
+        source = (
+            source_factory(auth)
+            if source_factory is not None
+            else SourceClient(tokens=auth, proxy_provider=_proxy_cfg)
+        )
         orchestrator = (orchestrator_factory or (lambda d, s: JobOrchestrator(d, s)))(db, source)
 
         orchestrator.startup_recovery()
@@ -337,7 +399,11 @@ def _cmd_auth_import(
         raw_text = Path(args.file).read_text(encoding="utf-8-sig")
 
     refresh_token, api_key = parse_auth_input(raw_text)
-    manager = (auth_factory or AuthManager)(data_dir)
+    if auth_factory is not None:
+        manager = auth_factory(data_dir)
+    else:
+        p_mode, p_url = _read_proxy_settings(data_dir, read_only=True)
+        manager = AuthManager(data_dir, proxy_provider=lambda: (p_mode, p_url))
     manager.save(
         refresh_token=refresh_token,
         api_key=api_key,

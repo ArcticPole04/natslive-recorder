@@ -10,7 +10,7 @@ from pathlib import Path
 from recorder.api import StreamTarget
 from recorder.auth import CredentialError, CredentialErrorKind
 from recorder.db import AppDB
-from recorder.hls import HlsResult, SegmentGap
+from recorder.hls import HlsConfig, HlsResult, SegmentGap
 from recorder.metadata import EpisodeMeta, PublicPageMeta, episode_gid
 from recorder.orchestrator import HEAL_RETRY_DELAYS_S, JobOrchestrator, STAGING_DIR_NAME
 from recorder.remux import DeliveryResult, FfmpegTools, MediaMetrics
@@ -1371,6 +1371,114 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNotNone(after)
         self.assertEqual(after["state"], "FAILED")
         self.assertIn("sqlite readonly before claim", after["last_error"])
+
+    def test_vod_uses_high_concurrency_preserves_staging_on_cancel_and_resumes(self) -> None:
+        self.db.set_settings({
+            "segment_threads": 3,
+            "vod_segment_threads": 24,
+            "proxy_mode": "custom",
+            "proxy_url": "http://127.0.0.1:7890",
+        })
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9801",
+                gid=episode_gid("9801"),
+                title="VOD断点续传与高并发测试",
+                program_id="520",
+                series="续传测试系列",
+                start_ts=1_750_170_000,
+                end_ts=1_750_173_600,
+                is_live=False,
+                cameras=("main",),
+                has_archive=True,
+            ),
+        ])
+        self.source.archive_targets[("9801", "main")] = StreamTarget(
+            url="https://cdn.example/vod/9801.m3u8", mode="vod", episode_id="9801", camera="main"
+        )
+
+        seen_cfgs: list[HlsConfig] = []
+        seen_resume_paths: list[Path | None] = []
+        deliver_calls: list[Path] = []
+        attempt = [0]
+
+        def fake_vod_hls(url, staging_path, cfg, **kwargs):
+            attempt[0] += 1
+            seen_cfgs.append(cfg)
+            rp = kwargs.get("resume_state_path")
+            seen_resume_paths.append(Path(rp) if rp is not None else None)
+            sp = Path(staging_path)
+            if attempt[0] == 1:
+                sp.write_bytes(b"partial-vod-bytes")
+                if rp is not None:
+                    Path(rp).write_text('{"version": 1}', encoding="utf-8")
+                return HlsResult(
+                    staging_path=sp,
+                    mode="vod",
+                    ended_cleanly=False,
+                    cancelled=True,
+                    stop_reason="CANCELLED",
+                    bytes_written=17,
+                    duration_s=100.0,
+                    expected_duration_s=100.0,
+                    segments_written=5,
+                    segments_missing=0,
+                )
+            # Run 2: staging + resume sidecar MUST still exist before HLS runs!
+            self.assertTrue(sp.is_file())
+            self.assertEqual(sp.read_bytes(), b"partial-vod-bytes")
+            self.assertIsNotNone(rp)
+            self.assertTrue(Path(rp).is_file())
+            sp.write_bytes(b"partial-vod-bytes-plus-rest")
+            return HlsResult(
+                staging_path=sp,
+                mode="vod",
+                ended_cleanly=True,
+                cancelled=False,
+                stop_reason="VOD_COMPLETE",
+                bytes_written=27,
+                duration_s=3600.0,
+                expected_duration_s=3600.0,
+                segments_written=10,
+                segments_missing=0,
+                resumed=True,
+                resumed_bytes=17,
+                resumed_segments=5,
+            )
+
+        base_deliver = _make_deliver_fn([_make_metrics()])
+
+        def spy_deliver(staging_path, target_path, **kwargs):
+            deliver_calls.append(Path(staging_path))
+            return base_deliver(staging_path, target_path, **kwargs)
+
+        orch = self._make_orch(hls_runner=fake_vod_hls, deliver_fn=spy_deliver)
+        job = orch.book_episode("9801", cameras=("main",), mode="vod")[0]
+
+        # Run 1: cancelled VOD skips deliver_recording and preserves staging + resume checkpoint
+        out1 = orch.run_job(job["job_id"])
+        self.assertEqual(out1.final_state, "CANCELLED")
+        self.assertEqual(deliver_calls, [])
+        self.assertEqual(seen_cfgs[0].segment_threads, 24)
+        self.assertGreaterEqual(seen_cfgs[0].max_buffer_bytes, 192 * 1024 * 1024)
+        self.assertEqual(seen_cfgs[0].proxy_mode, "custom")
+        self.assertEqual(seen_cfgs[0].proxy_url, "http://127.0.0.1:7890")
+        staging_file = orch.staging_dir() / f"{job['job_id']}.ts"
+        resume_file = orch.staging_dir() / f"{job['job_id']}.resume.json"
+        self.assertTrue(staging_file.is_file())
+        self.assertTrue(resume_file.is_file())
+        self.assertEqual(seen_resume_paths[0], resume_file)
+        notices = self.db.list_notices(limit=5)
+        self.assertEqual(notices[0]["job_id"], job["job_id"])
+        self.assertIn("断点续传缓存", notices[0]["body"])
+
+        # Re-book same VOD job (reuses job_id) and run to completion -> cleans resume sidecar on DONE
+        rebooked = orch.book_episode("9801", cameras=("main",), mode="vod")[0]
+        self.assertEqual(rebooked["job_id"], job["job_id"])
+        out2 = orch.run_job(rebooked["job_id"])
+        self.assertEqual(out2.final_state, "DONE")
+        self.assertEqual(len(deliver_calls), 1)
+        self.assertFalse(resume_file.exists())
 
 
 if __name__ == "__main__":

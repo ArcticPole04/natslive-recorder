@@ -1374,6 +1374,7 @@ class Window(W.QMainWindow):
             self.watch_btn.setVisible(False)
             fp = str(item.get("file_path") or "")
             self.open_video_btn.setVisible(bool(fp))
+            self.open_folder_btn.setText("打开所在文件夹")
             self.open_folder_btn.setVisible(bool(fp))
             self.book_btn.setVisible(False)
             self.cancel_btn.setVisible(False)
@@ -1426,10 +1427,16 @@ class Window(W.QMainWindow):
             self.notice_diag_btn.setVisible(show_retry)
             self.watch_btn.setVisible(False)
             self.open_video_btn.setVisible(False)
-            self.open_folder_btn.setVisible(False)
+            notice_loc = self.backend.resolve_notice_location(n)
+            if notice_loc is not None:
+                self.open_folder_btn.setText(str(notice_loc.get("label") or "打开下载目录"))
+                self.open_folder_btn.setVisible(True)
+            else:
+                self.open_folder_btn.setText("打开所在文件夹")
+                self.open_folder_btn.setVisible(False)
             self.book_btn.setVisible(False)
             self.cancel_btn.setVisible(False)
-            self.inspector_actions.setVisible(bool(eid) or show_retry)
+            self.inspector_actions.setVisible(bool(eid) or show_retry or (notice_loc is not None))
             self._sync_follow_buttons(None)
             return
 
@@ -1536,6 +1543,7 @@ class Window(W.QMainWindow):
 
         # Direct open buttons for finished artifacts
         primary_art = self._best_artifact_for_episode(ep_arts)
+        self.open_folder_btn.setText("打开所在文件夹")
         if primary_art is not None:
             cam_lbl = services.camera_display_label(str(primary_art.get("camera") or "main"))
             grade_lbl = services.grade_display_label(str(primary_art.get("grade") or ""))
@@ -1733,6 +1741,18 @@ class Window(W.QMainWindow):
             self.set_status("无法打开视频文件，请检查系统默认播放器", level="error")
 
     def _open_selected_folder(self, _checked: bool = False) -> None:
+        if self.tab == "notices" and self._selected_notice is not None:
+            loc = self.backend.resolve_notice_location(self._selected_notice)
+            if loc is None:
+                self.set_status("未找到对应的下载目录，文件可能已被移动或清理", level="warning")
+                return
+            folder = Path(loc["folder"])
+            if not folder.exists():
+                self.set_status("未找到对应的下载目录，文件可能已被移动或清理", level="warning")
+                return
+            if G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(folder))) is False:
+                self.set_status("无法打开所在文件夹", level="error")
+            return
         p = self._selected_artifact_path()
         if p is None:
             self.set_status("未找到对应的成片目录", level="warning")

@@ -2323,6 +2323,142 @@ class AuthAndTransportTests(unittest.TestCase):
             resp.close.assert_called_once()
             resp.release_conn.assert_not_called()
 
+    def test_urllib3_transport_explicit_proxy_modes_and_dynamic_provider(self):
+        def make_resp():
+            resp = MagicMock()
+            resp.status = 200
+            resp.headers = {}
+            resp.read.side_effect = [b'{"ok": true}', b""]
+            return resp
+
+        direct_pool = MagicMock()
+        direct_pool.request.side_effect = lambda *a, **kw: make_resp()
+        proxy_pool = MagicMock()
+        proxy_pool.request.side_effect = lambda *a, **kw: make_resp()
+
+        cur_proxy = ["none", ""]
+
+        with (
+            patch("recorder.api.urllib3.PoolManager", return_value=direct_pool) as mock_pool,
+            patch("recorder.api.urllib3.ProxyManager", return_value=proxy_pool) as mock_proxy,
+            patch("recorder.api.urllib.request.getproxies", return_value={"https": "http://sys-proxy:8080"}),
+            patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
+            patch.dict(os.environ, {"NO_PROXY": "*"}, clear=False),
+        ):
+            with Urllib3Transport(proxy_provider=lambda: (cur_proxy[0], cur_proxy[1])) as transport:
+                # 1. mode="none" forces direct connection even when system proxy is set
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+                mock_pool.assert_called_once()
+                mock_proxy.assert_not_called()
+
+                # 2. mode="custom" uses explicit proxy EVEN when NO_PROXY=* is active in env
+                cur_proxy[0] = "custom"
+                cur_proxy[1] = "http://alice:s%40cret@127.0.0.1:7890"
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+                expected_hdrs = urllib3.make_headers(proxy_basic_auth="alice:s@cret")
+                mock_proxy.assert_called_once_with("http://127.0.0.1:7890", proxy_headers=expected_hdrs)
+
+                # 3. mode="custom" with socks5 raises ProxyConfigError immediately
+                cur_proxy[1] = "socks5://127.0.0.1:1080"
+                with self.assertRaisesRegex(ProxyConfigError, "UNSUPPORTED_PROXY_SCHEME"):
+                    transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+
+                # 4. mode="system" respects NO_PROXY=* -> reuses direct pool
+                cur_proxy[0] = "system"
+                cur_proxy[1] = ""
+                transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
+                self.assertEqual(mock_pool.call_count, 1)
+                self.assertEqual(mock_proxy.call_count, 1)
+
+    def test_credential_default_transport_proxy_modes_and_zero_retry_on_bad_scheme(self):
+        from recorder.credential import TokenManager, TokenState, default_transport
+
+        seen_handlers: list[dict[str, str]] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"id_token": "tok"}'
+
+        class _FakeOpener:
+            def open(self, req, timeout=15.0):
+                return _FakeResp()
+
+        def fake_build_opener(handler):
+            seen_handlers.append(dict(handler.proxies))
+            return _FakeOpener()
+
+        with patch("recorder.credential.urllib.request.build_opener", side_effect=fake_build_opener):
+            st1, body1 = default_transport(
+                "https://securetoken.googleapis.com/v1/token",
+                {"grant_type": "refresh_token"},
+                proxy_mode="none",
+            )
+            self.assertEqual((st1, body1), (200, {"id_token": "tok"}))
+            self.assertEqual(seen_handlers[-1], {})
+
+            st2, body2 = default_transport(
+                "https://securetoken.googleapis.com/v1/token",
+                {"grant_type": "refresh_token"},
+                proxy_mode="custom",
+                proxy_url="http://alice:p%40ss@127.0.0.1:7890",
+            )
+            self.assertEqual((st2, body2), (200, {"id_token": "tok"}))
+            self.assertEqual(
+                seen_handlers[-1]["https"],
+                "http://alice:p%40ss@127.0.0.1:7890",
+            )
+
+        # TokenManager must NOT retry ProxyConfigError (0 retries)
+        calls = 0
+
+        def bad_proxy_transport(u, f):
+            nonlocal calls
+            calls += 1
+            return default_transport(u, f, proxy_mode="custom", proxy_url="socks5://127.0.0.1:1080")
+
+        tm = TokenManager(
+            TokenState(refresh_token="rt", api_key="ak"),
+            save_path="unused.json",
+            securetoken_url="https://securetoken.googleapis.com/v1/token",
+            transport=bad_proxy_transport,
+            max_refresh_attempts=5,
+            backoff_base_s=0.0,
+        )
+        with self.assertRaises(ProxyConfigError):
+            tm._do_refresh()
+        self.assertEqual(calls, 1)
+
+    def test_proxy_url_nfkc_and_port_errors_never_leak_password(self):
+        from recorder.util import normalize_proxy_url, redact, redact_error, should_bypass_proxy
+
+        secret = "TopSecretPw123"
+        for bad_proxy in (
+            f"http://user\uff1a{secret}\uff20127.0.0.1:7890",
+            f"http://user:{secret}@127.0.0.1:badport",
+        ):
+            with self.assertRaises(ProxyConfigError) as ctx:
+                normalize_proxy_url(bad_proxy)
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertNotIn(secret, redact_error(ctx.exception))
+
+        # Fallback redaction also scrubs unicode-separator and numeric-IP bare netlocs
+        leaked = f"netloc 'user\uff1a{secret}\uff20127.0.0.1:7890' invalid and user:{secret}@127.0.0.1:7890"
+        cleaned = redact(leaked)
+        self.assertNotIn(secret, cleaned)
+        self.assertEqual(redact("alice@example.com"), "alice@example.com")
+
+        # Bare IPv6 NO_PROXY entry matches without port confusion
+        with patch.dict(os.environ, {"NO_PROXY": "::1"}, clear=False):
+            self.assertTrue(should_bypass_proxy("http://[::1]:8080/x", proxy_bypass_fn=lambda _h: False))
+
 
 if __name__ == "__main__":
     unittest.main()

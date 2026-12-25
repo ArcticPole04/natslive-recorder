@@ -302,6 +302,56 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     theme_combo.setMinimumWidth(160)
     theme_row.addWidget(theme_combo)
     g_lay.addLayout(theme_row)
+
+    g_lay.addWidget(widgets.Divider())
+    g_lay.addWidget(widgets.label("网络代理", "subtitle"))
+
+    proxy_mode_row = W.QHBoxLayout()
+    proxy_mode_row.addWidget(widgets.label("代理模式", "muted"))
+    proxy_mode_row.addStretch()
+    proxy_mode_combo = W.QComboBox()
+    proxy_mode_combo.setObjectName("proxy_mode_combo")
+    for text, value in (
+        ("跟随系统代理（默认）", "system"),
+        ("不使用代理（直连）", "none"),
+        ("自定义代理", "custom"),
+    ):
+        proxy_mode_combo.addItem(text, value)
+    cur_proxy_mode = str(settings.get("proxy_mode") or "system").strip().lower()
+    pm_idx = proxy_mode_combo.findData(cur_proxy_mode)
+    proxy_mode_combo.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
+    proxy_mode_combo.setMinimumWidth(200)
+    proxy_mode_row.addWidget(proxy_mode_combo)
+    g_lay.addLayout(proxy_mode_row)
+
+    proxy_url_wrap = W.QWidget()
+    pu_lay = W.QVBoxLayout(proxy_url_wrap)
+    pu_lay.setContentsMargins(0, 0, 0, 0)
+    pu_lay.setSpacing(6)
+    proxy_url_edit = W.QLineEdit(str(settings.get("proxy_url") or ""))
+    proxy_url_edit.setObjectName("proxy_url_edit")
+    proxy_url_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 http://user:pass@127.0.0.1:7890")
+    pu_lay.addWidget(proxy_url_edit)
+    pu_lay.addWidget(
+        widgets.label(
+            "支持 http:// 或 https:// 代理，保存后立即对节目表、账号刷新与录制生效。",
+            "tertiary",
+            wrap=True,
+        )
+    )
+    g_lay.addWidget(proxy_url_wrap)
+
+    def _sync_proxy_url_visibility(_index: int = 0) -> None:
+        is_custom = str(proxy_mode_combo.currentData() or "system") == "custom"
+        proxy_url_wrap.setVisible(is_custom)
+        proxy_url_edit.setVisible(is_custom)
+        proxy_url_edit.setEnabled(is_custom)
+        if not is_custom:
+            widgets.set_field_invalid(proxy_url_edit, False)
+
+    proxy_mode_combo.currentIndexChanged.connect(_sync_proxy_url_visibility)
+    _sync_proxy_url_visibility()
+
     g_lay.addStretch()
     _add_page("常规", page_general)
 
@@ -392,7 +442,14 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     segment_threads_spin.setRange(1, 10)
     segment_threads_spin.setValue(int(settings.get("segment_threads") or 4))
     segment_threads_spin.setSuffix(" 线程")
-    form.addRow("单任务分片并发线程数", segment_threads_spin)
+    form.addRow("直播分片并发线程数（1–10）", segment_threads_spin)
+
+    vod_segment_threads_spin = W.QSpinBox()
+    vod_segment_threads_spin.setObjectName("vod_segment_threads_spin")
+    vod_segment_threads_spin.setRange(1, 32)
+    vod_segment_threads_spin.setValue(int(settings.get("vod_segment_threads") or 16))
+    vod_segment_threads_spin.setSuffix(" 线程")
+    form.addRow("回放(VOD)下载并发线程数（1–32）", vod_segment_threads_spin)
 
     r_lay.addLayout(form)
     r_lay.addStretch()
@@ -496,7 +553,35 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     def _save(_checked: bool = False) -> None:
         widgets.set_field_invalid(out_dir_edit, False)
+        widgets.set_field_invalid(proxy_url_edit, False)
         settings_feedback.clear_feedback()
+        proxy_mode_val = str(proxy_mode_combo.currentData() or "system").strip().lower()
+        proxy_url_raw = proxy_url_edit.text().strip()
+        if proxy_mode_val == "custom":
+            if not proxy_url_raw:
+                nav_buttons[0].setChecked(True)
+                pages.setCurrentIndex(0)
+                widgets.set_field_invalid(proxy_url_edit, True)
+                settings_feedback.set_feedback(
+                    "自定义代理模式下请填写代理地址（例如 http://127.0.0.1:7890）。", "error"
+                )
+                return
+            try:
+                services.normalize_proxy_url(proxy_url_raw)
+            except Exception as exc:
+                nav_buttons[0].setChecked(True)
+                pages.setCurrentIndex(0)
+                widgets.set_field_invalid(proxy_url_edit, True)
+                uerr = services.humanize_error(exc)
+                settings_feedback.set_feedback(
+                    f"代理地址格式无效：{uerr.summary}", "error", tooltip=uerr.detail
+                )
+                return
+        elif proxy_url_raw:
+            try:
+                services.normalize_proxy_url(proxy_url_raw)
+            except Exception:
+                proxy_url_raw = ""
         out_dir_raw = out_dir_edit.text().strip()
         if out_dir_raw:
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in out_dir_raw):
@@ -535,10 +620,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             "max_runtime_s": max_rt,
             "max_concurrent": int(max_concurrent_spin.value()),
             "segment_threads": int(segment_threads_spin.value()),
+            "vod_segment_threads": int(vod_segment_threads_spin.value()),
             "container": str(container_combo.currentData() or "mp4"),
             "auto_vod_heal": bool(auto_vod_heal_chk.isChecked()),
             "keep_live_after_vod_heal": bool(keep_live_chk.isChecked()),
             "ffmpeg_path": ffmpeg_edit.text().strip(),
+            "proxy_mode": proxy_mode_val,
+            "proxy_url": proxy_url_raw,
             "follows": new_follows,
         }
         try:
@@ -575,6 +663,12 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             settings_feedback.clear_feedback(),
         )
     )
+    proxy_url_edit.textChanged.connect(
+        lambda _t: (
+            widgets.set_field_invalid(proxy_url_edit, False),
+            settings_feedback.clear_feedback(),
+        )
+    )
     footer_lay.addWidget(settings_feedback, 1)
     footer_lay.addWidget(widgets.button("取消", dlg.reject))
     save_btn = widgets.button("保存", _save, "primary")
@@ -582,6 +676,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     save_btn.setProperty("action_id", "settings_save")
     save_btn.setDefault(True)
     out_dir_edit.returnPressed.connect(_save)
+    proxy_url_edit.returnPressed.connect(_save)
     ffmpeg_edit.returnPressed.connect(_save)
     footer_lay.addWidget(save_btn)
 
@@ -595,10 +690,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.runtime_spin = runtime_spin  # type: ignore[attr-defined]
     dlg.max_concurrent_spin = max_concurrent_spin  # type: ignore[attr-defined]
     dlg.segment_threads_spin = segment_threads_spin  # type: ignore[attr-defined]
+    dlg.vod_segment_threads_spin = vod_segment_threads_spin  # type: ignore[attr-defined]
     dlg.container_combo = container_combo  # type: ignore[attr-defined]
     dlg.auto_vod_heal_chk = auto_vod_heal_chk  # type: ignore[attr-defined]
     dlg.keep_live_chk = keep_live_chk  # type: ignore[attr-defined]
     dlg.ffmpeg_edit = ffmpeg_edit  # type: ignore[attr-defined]
+    dlg.proxy_mode_combo = proxy_mode_combo  # type: ignore[attr-defined]
+    dlg.proxy_url_edit = proxy_url_edit  # type: ignore[attr-defined]
     dlg.theme_combo = theme_combo  # type: ignore[attr-defined]
     dlg.stay_awake_chk = stay_awake_chk  # type: ignore[attr-defined]
     dlg.startup_chk = startup_chk  # type: ignore[attr-defined]

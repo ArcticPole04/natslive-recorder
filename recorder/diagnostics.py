@@ -1,6 +1,7 @@
 """V2 environment self-check (4 items incl. DB write probe) and redacted support bundle."""
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -14,7 +15,7 @@ from pathlib import Path
 from .auth import AuthManager, CredentialError
 from .db import DB_FILENAME, SCHEMA_VERSION
 from .remux import FfmpegTools, find_ffmpeg_tools
-from .util import redact, utc_stamp
+from .util import format_proxy_for_diagnostics, redact, utc_stamp
 
 _GiB = 1024**3
 LOW_DISK_WARN_BYTES = 2 * _GiB
@@ -545,11 +546,51 @@ def _check_database(
     )
 
 
+def _read_proxy_summary(data_dir: Path) -> str:
+    db_path = data_dir.resolve() / DB_FILENAME
+    if not db_path.is_file():
+        return "system"
+    has_live_shm = db_path.with_name(f"{db_path.name}-shm").exists()
+    uris = (
+        (f"{db_path.as_uri()}?mode=ro", f"{db_path.as_uri()}?mode=ro&immutable=1")
+        if has_live_shm
+        else (f"{db_path.as_uri()}?mode=ro&immutable=1",)
+    )
+    rows = None
+    for idx, uri in enumerate(uris):
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=3)
+            rows = conn.execute(
+                "SELECT key, value_json FROM settings WHERE key IN ('proxy_mode', 'proxy_url')"
+            ).fetchall()
+            break
+        except (OSError, sqlite3.Error):
+            if idx + 1 < len(uris):
+                continue
+            return "system"
+        finally:
+            if conn is not None:
+                conn.close()
+    if rows is None:
+        return "system"
+    vals: dict[str, str] = {}
+    for k, raw in rows:
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = raw
+        vals[str(k)] = str(parsed or "").strip()
+    return format_proxy_for_diagnostics(vals.get("proxy_mode", "system"), vals.get("proxy_url", ""))
+
+
 def run_diagnostics(
     data_dir: str | Path,
     output_dir: str | Path | None = None,
     *,
     configured_ffmpeg: str = "",
+    configured_proxy_mode: str | None = None,
+    configured_proxy_url: str | None = None,
     repo_root: str | Path | None = None,
     probe_write: bool = True,
     auth_manager: AuthManager | None = None,
@@ -598,6 +639,11 @@ def run_diagnostics(
     else:
         overall = "ready"
 
+    proxy_summary = (
+        format_proxy_for_diagnostics(configured_proxy_mode, configured_proxy_url or "")
+        if configured_proxy_mode is not None
+        else _read_proxy_summary(resolved_data_dir)
+    )
     technical: dict[str, object] = {
         "checked_at": utc_stamp(),
         "python": sys.version.split()[0],
@@ -606,6 +652,7 @@ def run_diagnostics(
         "data_dir": str(resolved_data_dir),
         "schema_version": SCHEMA_VERSION,
         "db_version": _read_db_version(resolved_data_dir),
+        "proxy": proxy_summary,
     }
     technical.update(auth_tech)
     technical.update(ffmpeg_tech)

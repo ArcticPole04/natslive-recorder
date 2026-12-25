@@ -606,6 +606,42 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("<redacted_path>/data", bundle)
         self.assertIn("<redacted_path>/file.log", bundle)
 
+    def test_read_only_proxy_readers_see_live_wal_and_stay_zero_write_when_closed(self):
+        from recorder.commands import _read_proxy_settings
+        from recorder.db import AppDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            out_dir = root / "recordings"
+            out_dir.mkdir()
+
+            db = AppDB(data_dir)
+            db.pin_connection()
+            try:
+                db.set_settings({"proxy_mode": "custom", "proxy_url": "http://alice:Secret123@127.0.0.1:1111"})
+                # Force checkpoint, then write an uncheckpointed WAL update while connection stays pinned
+                with db.connection() as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                db.set_settings({"proxy_mode": "none"})
+                # Live WAL (-shm present): both read-only readers MUST observe latest "none"
+                mode, _url = _read_proxy_settings(data_dir, read_only=True)
+                self.assertEqual(mode, "none")
+                rep = run_diagnostics(data_dir, out_dir, repo_root=root, probe_write=False)
+                self.assertEqual(rep.technical["proxy"], "none")
+                self.assertNotIn("Secret123", format_diagnostic_bundle(rep))
+            finally:
+                db.close()
+
+            # Cleanly closed DB (no -shm): read-only readers must create ZERO -wal/-shm files
+            before_files = sorted(p.name for p in data_dir.iterdir())
+            mode_closed, _ = _read_proxy_settings(data_dir, read_only=True)
+            self.assertEqual(mode_closed, "none")
+            rep_closed = run_diagnostics(data_dir, out_dir, repo_root=root, probe_write=False)
+            self.assertEqual(rep_closed.technical["proxy"], "none")
+            after_files = sorted(p.name for p in data_dir.iterdir())
+            self.assertEqual(before_files, after_files)
+
 
 if __name__ == "__main__":
     unittest.main()
