@@ -562,6 +562,1088 @@ class FetchScheduleTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_fetch_schedule_expands_scheduled_favorites_and_categories_with_pagination(self):
+        calls: list[tuple[str | None, dict, str]] = []
+
+        def _ep(
+            eid: int,
+            title: str,
+            *,
+            starts_at: str,
+            started_at: str | None = None,
+            ends_at: str | None = None,
+            ended_at: str | None = None,
+            has_archive: bool | None = False,
+            live_streamings: list[dict] | None = None,
+            program_title: str = "",
+            teacher: str = "",
+        ) -> dict:
+            node: dict = {
+                "id": episode_gid(eid),
+                "title": title,
+                "startsAt": starts_at,
+                "hasArchive": has_archive,
+            }
+            if started_at is not None:
+                node["startedAt"] = started_at
+            if ends_at is not None:
+                node["endsAt"] = ends_at
+            if ended_at is not None:
+                node["endedAt"] = ended_at
+            if live_streamings is not None:
+                node["liveStreamings"] = live_streamings
+            if program_title:
+                node["program"] = {"id": _program_gid(10500 + (eid % 100)), "title": program_title}
+            if teacher:
+                node["teachers"] = [{"name": teacher}]
+            return {"node": node}
+
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            variables = payload.get("variables") or {}
+            query = payload["query"]
+            calls.append((op, variables, query))
+
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"__typename": "User", "id": "User-1"},
+                        "categories": {
+                            "edges": [
+                                {"node": {"id": "Cat-1", "name": "声優", "sortNo": 1}},
+                                {"node": {"id": "Cat-2", "name": "アイドル", "sortNo": 2}},
+                            ]
+                        },
+                        "onAirEpisodes": {
+                            "edges": [
+                                _ep(
+                                    18326,
+                                    "Live Main",
+                                    starts_at="2026-06-01T11:00:00Z",
+                                    started_at="2026-06-01T11:00:00Z",
+                                    live_streamings=[
+                                        {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/m.m3u8"},
+                                        {"streamingType": "SECONDARY", "streamingUrl": "https://cdn.example/s.m3u8"},
+                                    ],
+                                    program_title="Series Live",
+                                    teacher="Cast Live",
+                                )
+                            ]
+                        },
+                        "scheduledEpisodes": {
+                            "edges": [
+                                _ep(18401, "Sched 1", starts_at="2026-06-02T11:00:00Z"),
+                                _ep(18402, "Sched 2", starts_at="2026-06-03T11:00:00Z"),
+                            ]
+                        },
+                        "convertingArchiveEpisodes": {"edges": []},
+                        "freeArchiveEpisodes": {
+                            "edges": [
+                                _ep(
+                                    18300,
+                                    "Top Free Archive",
+                                    starts_at="2026-05-30T11:00:00Z",
+                                    started_at="2026-05-30T11:00:00Z",
+                                    ended_at="2026-05-30T12:00:00Z",
+                                    has_archive=True,
+                                )
+                            ]
+                        },
+                    }
+                }, {}
+
+            if op == "ScheduledEpisodes":
+                if variables.get("cursor") is None:
+                    self.assertTrue(variables.get("includeOnAirEpisodes"))
+                    return 200, {
+                        "data": {
+                            "onAirEpisodes": {
+                                "edges": [
+                                    # Duplicate live without liveStreamings must NOT wipe TopPage cameras
+                                    _ep(
+                                        18326,
+                                        "Live Main",
+                                        starts_at="2026-06-01T11:00:00Z",
+                                        started_at="2026-06-01T11:00:00Z",
+                                    ),
+                                    _ep(
+                                        18327,
+                                        "Extra Live 5th",
+                                        starts_at="2026-06-01T11:05:00Z",
+                                        started_at="2026-06-01T11:05:00Z",
+                                    ),
+                                ]
+                            },
+                            "scheduledEpisodes": {
+                                "edges": [
+                                    _ep(18401, "Sched 1", starts_at="2026-06-02T11:00:00Z"),
+                                    _ep(18402, "Sched 2", starts_at="2026-06-03T11:00:00Z"),
+                                    _ep(18403, "Sched 3", starts_at="2026-06-04T11:00:00Z"),
+                                ],
+                                "pageInfo": {"endCursor": "cur-1", "hasNextPage": True},
+                            },
+                        }
+                    }, {}
+                self.assertEqual(variables.get("cursor"), "cur-1")
+                self.assertFalse(variables.get("includeOnAirEpisodes"))
+                return 200, {
+                    "data": {
+                        "scheduledEpisodes": {
+                            "edges": [
+                                _ep(
+                                    18404,
+                                    "Sched 4 90min",
+                                    starts_at="2026-06-05T11:00:00Z",
+                                    ends_at="2026-06-05T12:30:00Z",
+                                )
+                            ],
+                            "pageInfo": {"endCursor": "cur-2", "hasNextPage": False},
+                        }
+                    }
+                }, {}
+
+            if op == "FavoriteEpisodeList":
+                if variables.get("cursor") is None:
+                    self.assertTrue(variables.get("includeOnAirEpisodes"))
+                    self.assertTrue(variables.get("includeScheduledEpisodes"))
+                    return 200, {
+                        "data": {
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": []},
+                            "endedEpisodes": {
+                                "edges": [
+                                    _ep(
+                                        18201,
+                                        "Fav Ended 1",
+                                        starts_at="2026-05-29T11:00:00Z",
+                                        started_at="2026-05-29T11:00:00Z",
+                                        ended_at="2026-05-29T12:00:00Z",
+                                        has_archive=True,
+                                    )
+                                ],
+                                "pageInfo": {"endCursor": "fav-1", "hasNextPage": True},
+                            },
+                        }
+                    }, {}
+                self.assertEqual(variables.get("cursor"), "fav-1")
+                self.assertFalse(variables.get("includeOnAirEpisodes"))
+                self.assertFalse(variables.get("includeScheduledEpisodes"))
+                return 200, {
+                    "data": {
+                        "endedEpisodes": {
+                            "edges": [
+                                _ep(
+                                    18202,
+                                    "Fav Ended 2",
+                                    starts_at="2026-05-28T11:00:00Z",
+                                    started_at="2026-05-28T11:00:00Z",
+                                    ended_at="2026-05-28T12:00:00Z",
+                                    has_archive=False,
+                                )
+                            ],
+                            "pageInfo": {"endCursor": "fav-2", "hasNextPage": False},
+                        }
+                    }
+                }, {}
+
+            if op == "Category":
+                cid = variables.get("categoryId")
+                if cid == "Cat-1":
+                    return 200, {
+                        "data": {
+                            "node": {
+                                "id": "Cat-1",
+                                "convertingArchiveEpisodes": {
+                                    "edges": [
+                                        _ep(
+                                            18102,
+                                            "Converting Ep",
+                                            starts_at="2026-05-31T10:00:00Z",
+                                            started_at="2026-05-31T10:00:00Z",
+                                            ended_at="2026-05-31T11:00:00Z",
+                                            has_archive=False,
+                                        )
+                                    ]
+                                },
+                                "freeArchiveEpisodes": {
+                                    "edges": [
+                                        _ep(
+                                            18300,
+                                            "Top Free Archive",
+                                            starts_at="2026-05-30T11:00:00Z",
+                                            started_at="2026-05-30T11:00:00Z",
+                                            ended_at="2026-05-30T12:00:00Z",
+                                            has_archive=True,
+                                        )
+                                    ]
+                                },
+                                "goldArchiveEpisodes": {
+                                    "edges": [
+                                        _ep(
+                                            18101,
+                                            "Gold Archive 1",
+                                            starts_at="2026-05-25T11:00:00Z",
+                                            started_at="2026-05-25T11:00:00Z",
+                                            ended_at="2026-05-25T12:00:00Z",
+                                            has_archive=True,
+                                            # Stale liveStreamings on ended episode must NOT populate cameras
+                                            live_streamings=[
+                                                {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/stale.m3u8"}
+                                            ],
+                                        )
+                                    ]
+                                },
+                                "scheduledEpisodes": {"edges": []},
+                            }
+                        }
+                    }, {}
+                if cid == "Cat-2":
+                    return 200, {
+                        "data": {
+                            "node": {
+                                "id": "Cat-2",
+                                "convertingArchiveEpisodes": {"edges": []},
+                                "freeArchiveEpisodes": {"edges": []},
+                                "goldArchiveEpisodes": {
+                                    "edges": [
+                                        _ep(
+                                            18103,
+                                            "Gold Archive 2",
+                                            starts_at="2026-05-24T11:00:00Z",
+                                            started_at="2026-05-24T11:00:00Z",
+                                            ended_at="2026-05-24T12:00:00Z",
+                                            has_archive=True,
+                                        )
+                                    ]
+                                },
+                                "scheduledEpisodes": {
+                                    "edges": [_ep(18405, "Cat-2 Sched", starts_at="2026-06-06T11:00:00Z")]
+                                },
+                            }
+                        }
+                    }, {}
+            raise AssertionError(f"Unexpected call: {op} {variables}")
+
+        client = _make_client(fake_json)
+        eps, meta = client.fetch_schedule()
+        ops = [c[0] for c in calls]
+        self.assertEqual(
+            ops,
+            [
+                "TopPage",
+                "ScheduledEpisodes",
+                "ScheduledEpisodes",
+                "FavoriteEpisodeList",
+                "FavoriteEpisodeList",
+                "Category",
+                "Category",
+            ],
+        )
+        # Verify exact official query constants are sent verbatim
+        self.assertEqual(calls[0][2], SourceClient.TOPPAGE_QUERY)
+        self.assertEqual(calls[1][2], SourceClient.SCHEDULED_EPISODES_QUERY)
+        self.assertEqual(calls[3][2], SourceClient.FAVORITE_EPISODE_LIST_QUERY)
+        self.assertEqual(calls[5][2], SourceClient.CATEGORY_QUERY)
+
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(len(by_eid), 13)
+        # TopPage liveStreamings cameras preserved despite ScheduledEpisodes overlap
+        self.assertTrue(by_eid["18326"].is_live)
+        self.assertEqual(by_eid["18326"].cameras, ("main", "secondary"))
+        self.assertTrue(by_eid["18327"].is_live)
+        # endsAt honored for 90-min scheduled episode
+        self.assertEqual(by_eid["18404"].end_ts - by_eid["18404"].start_ts, 5400)
+        # Gold archive has has_archive=True and ignores stale liveStreamings
+        self.assertFalse(by_eid["18101"].is_live)
+        self.assertTrue(by_eid["18101"].has_archive)
+        self.assertEqual(by_eid["18101"].cameras, ())
+        self.assertIn("18405", by_eid)
+        self.assertIn("18201", by_eid)
+        self.assertIn("18202", by_eid)
+        self.assertIn("18102", by_eid)
+        self.assertIn("18103", by_eid)
+        self.assertEqual(meta["on_air_count"], 2)
+        self.assertEqual(meta["scheduled_count"], 5)
+        self.assertEqual(meta["ended_count"], 6)
+        self.assertFalse(meta["on_air_truncated"])
+        self.assertFalse(meta["scheduled_truncated"])
+        self.assertFalse(meta["ended_truncated"])
+
+    def test_fetch_schedule_guards_duplicate_cursor_and_page_and_category_caps(self):
+        sched_calls = 0
+        fav_calls = 0
+        cat_calls = 0
+
+        def fake_json(method, url, headers, body, timeout):
+            nonlocal sched_calls, fav_calls, cat_calls
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            if op == "TopPage":
+                cats = [
+                    {"node": {"id": f"Cat-{i}", "name": f"C{i}", "sortNo": i}}
+                    for i in range(SourceClient.MAX_CATEGORIES + 2)
+                ]
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "User-1"},
+                        "categories": {"edges": cats},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                        "convertingArchiveEpisodes": {"edges": []},
+                        "freeArchiveEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                sched_calls += 1
+                # Repeating cursor must terminate loop after 2nd page
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(20000 + sched_calls),
+                                        "title": f"S{sched_calls}",
+                                        "startsAt": "2026-06-05T11:00:00Z",
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": "stuck-cursor", "hasNextPage": True},
+                        },
+                    }
+                }, {}
+            if op == "FavoriteEpisodeList":
+                fav_calls += 1
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                        "endedEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(21000 + fav_calls),
+                                        "title": f"F{fav_calls}",
+                                        "startsAt": "2026-05-01T11:00:00Z",
+                                        "endedAt": "2026-05-01T12:00:00Z",
+                                        "hasArchive": True,
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": f"fav-cur-{fav_calls}", "hasNextPage": True},
+                        },
+                    }
+                }, {}
+            if op == "Category":
+                cat_calls += 1
+                return 200, {
+                    "data": {
+                        "node": {
+                            "id": f"Cat-{cat_calls}",
+                            "convertingArchiveEpisodes": {"edges": []},
+                            "freeArchiveEpisodes": {"edges": []},
+                            "goldArchiveEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": []},
+                        }
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        client = _make_client(fake_json)
+        eps, meta = client.fetch_schedule()
+        self.assertEqual(sched_calls, 2)
+        self.assertEqual(fav_calls, SourceClient.MAX_FAVORITE_PAGES)
+        self.assertEqual(cat_calls, SourceClient.MAX_CATEGORIES)
+        self.assertTrue(meta["scheduled_truncated"])
+        self.assertTrue(meta["ended_truncated"])
+        self.assertGreaterEqual(len(eps), 2 + SourceClient.MAX_FAVORITE_PAGES)
+
+    def test_fetch_schedule_supplemental_errors_degrade_and_fatal_errors_propagate(self):
+        def fake_partial_fail(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            variables = payload.get("variables") or {}
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "User-1"},
+                        "categories": {
+                            "edges": [
+                                {"node": {"id": "Cat-Bad"}},
+                                {"node": {"id": "Cat-Ok"}},
+                            ]
+                        },
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(18501),
+                                        "title": "Top Sched",
+                                        "startsAt": "2026-06-05T11:00:00Z",
+                                        "hasArchive": None,
+                                    }
+                                }
+                            ]
+                        },
+                        "convertingArchiveEpisodes": {"edges": []},
+                        "freeArchiveEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 400, {"errors": [{"message": "Operation is not allowed"}]}, {}
+            if op == "FavoriteEpisodeList":
+                raise OSError("transient network error")
+            if op == "Category" and variables.get("categoryId") == "Cat-Bad":
+                return 200, {"errors": [{"message": "category temporarily unavailable"}]}, {}
+            if op == "Category" and variables.get("categoryId") == "Cat-Ok":
+                return 200, {
+                    "data": {
+                        "node": {
+                            "id": "Cat-Ok",
+                            "goldArchiveEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": episode_gid(18502),
+                                            "title": "Recovered Gold",
+                                            "startsAt": "2026-05-20T11:00:00Z",
+                                            "endedAt": "2026-05-20T12:00:00Z",
+                                            "hasArchive": True,
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected call: {op} {variables}")
+
+        eps, meta = _make_client(fake_partial_fail).fetch_schedule()
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(set(by_eid.keys()), {"18501", "18502"})
+        # JSON null hasArchive must normalize to strict bool False
+        self.assertIs(by_eid["18501"].has_archive, False)
+        self.assertTrue(meta["scheduled_truncated"])
+        self.assertTrue(meta["ended_truncated"])
+
+        # CredentialError during supplemental query MUST propagate
+        def fake_cred_fail(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            if payload.get("operationName") == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "User-1"},
+                        "categories": {"edges": [{"node": {"id": "Cat-1"}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            raise CredentialError(CredentialErrorKind.NEEDS_REAUTH, "revoked")
+
+        with self.assertRaises(CredentialError):
+            _make_client(fake_cred_fail).fetch_schedule()
+
+        # ProxyConfigError during supplemental query MUST propagate
+        def fake_proxy_fail(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            if payload.get("operationName") == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "User-1"},
+                        "categories": {"edges": [{"node": {"id": "Cat-1"}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            raise ProxyConfigError("UNSUPPORTED_PROXY_SCHEME")
+
+        with self.assertRaises(ProxyConfigError):
+            _make_client(fake_proxy_fail).fetch_schedule()
+
+    def test_fetch_schedule_upgrades_scheduled_to_live_and_skips_favorites_when_viewer_null(self):
+        ops_seen: list[str | None] = []
+
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            ops_seen.append(op)
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": None,
+                        "categories": {"edges": [{"node": {"id": "Cat-1"}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(18600),
+                                        "title": "Soon Live",
+                                        "startsAt": "2026-06-01T11:00:00Z",
+                                        "program": {"id": _program_gid(10999), "title": "My Series"},
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(18600),
+                                        "title": "",
+                                        "startedAt": "2026-06-01T11:00:05Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                    }
+                }, {}
+            if op == "Category":
+                return 200, {"data": {"node": {"id": "Cat-1"}}}, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        eps, meta = _make_client(fake_json).fetch_schedule()
+        self.assertEqual(ops_seen, ["TopPage", "ScheduledEpisodes", "Category"])
+        self.assertEqual(len(eps), 1)
+        ep = eps[0]
+        self.assertEqual(ep.eid, "18600")
+        self.assertTrue(ep.is_live)
+        self.assertEqual(ep.title, "Soon Live")
+        self.assertEqual(ep.series, "My Series")
+        self.assertEqual(ep.program_id, "10999")
+        self.assertEqual(meta["on_air_count"], 1)
+        self.assertEqual(meta["scheduled_count"], 0)
+
+    def test_fetch_schedule_enforces_limits_zero_negative_and_category_early_stop(self):
+        # 1. Empty TopPage with (0, 0, 0): zero items, all truncated flags MUST be False
+        def fake_empty(method, url, headers, body, timeout):
+            return 200, {
+                "data": {
+                    "onAirEpisodes": {"edges": []},
+                    "scheduledEpisodes": {"edges": []},
+                    "convertingArchiveEpisodes": {"edges": []},
+                    "freeArchiveEpisodes": {"edges": []},
+                }
+            }, {}
+
+        eps0, meta0 = _make_client(fake_empty).fetch_schedule(0, 0, 0)
+        self.assertEqual(eps0, [])
+        self.assertEqual(meta0["on_air_count"], 0)
+        self.assertEqual(meta0["scheduled_count"], 0)
+        self.assertEqual(meta0["ended_count"], 0)
+        self.assertFalse(meta0["on_air_truncated"])
+        self.assertFalse(meta0["scheduled_truncated"])
+        self.assertFalse(meta0["ended_truncated"])
+
+        # 2. Non-empty TopPage with negative/zero limits clips output and sets truncated=True
+        cat_calls = 0
+
+        def fake_rich_with_12_cats(method, url, headers, body, timeout):
+            nonlocal cat_calls
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "U1"},
+                        "categories": {
+                            "edges": [{"node": {"id": f"Cat-{i}"}} for i in range(12)]
+                        },
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(22001),
+                                        "title": "Live 1",
+                                        "startedAt": "2026-06-01T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(22101),
+                                        "title": "Sched 1",
+                                        "startsAt": "2026-06-02T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "convertingArchiveEpisodes": {"edges": []},
+                        "freeArchiveEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(22200 + i),
+                                        "title": f"Ended {i}",
+                                        "startsAt": "2026-05-01T11:00:00Z",
+                                        "endedAt": "2026-05-01T12:00:00Z",
+                                        "hasArchive": True,
+                                    }
+                                }
+                                for i in range(8)
+                            ]
+                        },
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                    }
+                }, {}
+            if op == "FavoriteEpisodeList":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                        "endedEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                    }
+                }, {}
+            if op == "Category":
+                cat_calls += 1
+                return 200, {"data": {"node": {"id": "Cat-X"}}}, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        # ended_limit=1 with 8 ended already in TopPage -> 0 Category calls, clipped to 1
+        eps1, meta1 = _make_client(fake_rich_with_12_cats).fetch_schedule(
+            on_air_limit=10, scheduled_limit=-5, ended_limit=1
+        )
+        self.assertEqual(cat_calls, 0)
+        self.assertEqual(meta1["on_air_count"], 1)
+        self.assertEqual(meta1["scheduled_count"], 0)
+        self.assertEqual(meta1["ended_count"], 1)
+        self.assertTrue(meta1["scheduled_truncated"])
+        self.assertTrue(meta1["ended_truncated"])
+        self.assertEqual(len(eps1), 2)  # 1 on_air + 0 scheduled + 1 ended
+
+    def test_fetch_schedule_triggers_without_categories_and_with_ended_limit_zero(self):
+        # Case A: viewer present, NO categories -> ScheduledEpisodes & FavoriteEpisodeList still run
+        ops_a: list[str | None] = []
+
+        def fake_no_cats(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            ops_a.append(op)
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "U1"},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23001),
+                                        "title": "Top S1",
+                                        "startsAt": "2026-06-02T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23002),
+                                        "title": "Supp S2",
+                                        "startsAt": "2026-06-03T11:00:00Z",
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": None, "hasNextPage": False},
+                        },
+                    }
+                }, {}
+            if op == "FavoriteEpisodeList":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23003),
+                                        "title": "Fav Live",
+                                        "startedAt": "2026-06-01T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {"edges": []},
+                        "endedEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        eps_a, meta_a = _make_client(fake_no_cats).fetch_schedule()
+        self.assertEqual(ops_a, ["TopPage", "ScheduledEpisodes", "FavoriteEpisodeList"])
+        self.assertEqual({e.eid for e in eps_a}, {"23001", "23002", "23003"})
+        self.assertEqual(meta_a["on_air_count"], 1)
+        self.assertEqual(meta_a["scheduled_count"], 2)
+
+        # Case B: viewer present, categories present, ended_limit=0 -> FavoriteEpisodeList still collects live/sched
+        ops_b: list[tuple[str | None, dict]] = []
+
+        def fake_ended_zero(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            ops_b.append((op, payload.get("variables") or {}))
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "U1"},
+                        "categories": {"edges": [{"node": {"id": "Cat-1"}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                    }
+                }, {}
+            if op == "FavoriteEpisodeList":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23101),
+                                        "title": "Fav Live 0",
+                                        "startedAt": "2026-06-01T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23102),
+                                        "title": "Fav Sched 0",
+                                        "startsAt": "2026-06-04T11:00:00Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "endedEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(23103),
+                                        "title": "Should Not Return",
+                                        "startsAt": "2026-05-01T11:00:00Z",
+                                        "endedAt": "2026-05-01T12:00:00Z",
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": "c1", "hasNextPage": True},
+                        },
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        eps_b, meta_b = _make_client(fake_ended_zero).fetch_schedule(ended_limit=0)
+        self.assertEqual([o[0] for o in ops_b], ["TopPage", "ScheduledEpisodes", "FavoriteEpisodeList"])
+        self.assertEqual({e.eid for e in eps_b}, {"23101", "23102"})
+        self.assertEqual(meta_b["ended_count"], 0)
+        self.assertFalse(meta_b["ended_truncated"])
+
+    def test_fetch_schedule_marks_truncated_on_abnormal_cursor_and_malformed_data(self):
+        # 1. Whitespace cursor "   " must NOT be sent as next cursor and must set truncated=True
+        sent_cursors: list[object] = []
+
+        def fake_blank_cursor(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"id": "U1"},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                sent_cursors.append((payload.get("variables") or {}).get("cursor"))
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": episode_gid(24001),
+                                        "title": "S1",
+                                        "startsAt": "2026-06-02T11:00:00Z",
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": "   ", "hasNextPage": True},
+                        },
+                    }
+                }, {}
+            if op == "FavoriteEpisodeList":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                        "endedEpisodes": {
+                            "edges": [],
+                            "pageInfo": {"endCursor": "non-empty-but-empty-edges", "hasNextPage": True},
+                        },
+                    }
+                }, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        _, meta = _make_client(fake_blank_cursor).fetch_schedule()
+        self.assertEqual(sent_cursors, [None])
+        self.assertTrue(meta["scheduled_truncated"])
+        self.assertTrue(meta["ended_truncated"])
+
+        # 2. Malformed ScheduledEpisodes {"data": {}} must set scheduled_truncated=True
+        def fake_malformed_sched(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": None,
+                        "categories": {"edges": []},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {"data": {}}, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        _, meta_bad = _make_client(fake_malformed_sched).fetch_schedule()
+        self.assertTrue(meta_bad["scheduled_truncated"])
+
+        # 3. Missing/non-bool pageInfo.hasNextPage on non-empty pages must set truncated=True
+        for bad_page_info in (None, {}, {"hasNextPage": None}, {"hasNextPage": "true"}, {"hasNextPage": 1}):
+            def fake_bad_pageinfo(method, url, headers, body, timeout, _pi=bad_page_info):
+                payload = json.loads((body or b"{}").decode("utf-8"))
+                op = payload.get("operationName")
+                if op == "TopPage":
+                    return 200, {
+                        "data": {
+                            "viewer": {"id": "U1"},
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": []},
+                        }
+                    }, {}
+                if op == "ScheduledEpisodes":
+                    sched_conn: dict = {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": episode_gid(24101),
+                                    "title": "S-PI",
+                                    "startsAt": "2026-06-02T11:00:00Z",
+                                }
+                            }
+                        ]
+                    }
+                    if _pi is not None:
+                        sched_conn["pageInfo"] = _pi
+                    return 200, {
+                        "data": {
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": sched_conn,
+                        }
+                    }, {}
+                if op == "FavoriteEpisodeList":
+                    ended_conn: dict = {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": episode_gid(24102),
+                                    "title": "E-PI",
+                                    "startsAt": "2026-05-02T11:00:00Z",
+                                    "endedAt": "2026-05-02T12:00:00Z",
+                                    "hasArchive": True,
+                                }
+                            }
+                        ]
+                    }
+                    if _pi is not None:
+                        ended_conn["pageInfo"] = _pi
+                    return 200, {
+                        "data": {
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": []},
+                            "endedEpisodes": ended_conn,
+                        }
+                    }, {}
+                raise AssertionError(f"Unexpected op: {op}")
+
+            _, meta_pi = _make_client(fake_bad_pageinfo).fetch_schedule()
+            self.assertTrue(meta_pi["scheduled_truncated"], f"failed for pageInfo={bad_page_info!r}")
+            self.assertTrue(meta_pi["ended_truncated"], f"failed for pageInfo={bad_page_info!r}")
+
+        # 4. Malformed Category archive connections must NOT clear ended_truncated
+        for bad_cat_node in (
+            {"id": "C1", "goldArchiveEpisodes": {"edges": "bad"}},
+            {"id": "C1", "convertingArchiveEpisodes": {"edges": []}, "freeArchiveEpisodes": None, "goldArchiveEpisodes": {"edges": []}},
+            {"id": "C1"},
+        ):
+            def fake_bad_cat(method, url, headers, body, timeout, _node=bad_cat_node):
+                payload = json.loads((body or b"{}").decode("utf-8"))
+                op = payload.get("operationName")
+                if op == "TopPage":
+                    return 200, {
+                        "data": {
+                            "viewer": None,
+                            "categories": {"edges": [{"node": {"id": "C1"}}]},
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": []},
+                            "convertingArchiveEpisodes": {"edges": []},
+                            "freeArchiveEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": episode_gid(24200 + i),
+                                            "title": f"TopEnded {i}",
+                                            "startsAt": "2026-05-01T11:00:00Z",
+                                            "endedAt": "2026-05-01T12:00:00Z",
+                                            "hasArchive": True,
+                                        }
+                                    }
+                                    for i in range(8)
+                                ]
+                            },
+                        }
+                    }, {}
+                if op == "ScheduledEpisodes":
+                    return 200, {
+                        "data": {
+                            "onAirEpisodes": {"edges": []},
+                            "scheduledEpisodes": {"edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False}},
+                        }
+                    }, {}
+                if op == "Category":
+                    return 200, {"data": {"node": _node}}, {}
+                raise AssertionError(f"Unexpected op: {op}")
+
+            _, meta_cat = _make_client(fake_bad_cat).fetch_schedule()
+            self.assertEqual(meta_cat["ended_count"], 8)
+            self.assertTrue(meta_cat["ended_truncated"], f"failed for cat_node={bad_cat_node!r}")
+
+    def test_fetch_schedule_preserves_explicit_end_ts_and_rejects_negative_ended_at(self):
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName")
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": None,
+                        "categories": {"edges": [{"node": {"id": "Cat-1"}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                # 90-min episode with explicit endsAt
+                                {
+                                    "node": {
+                                        "id": episode_gid(25001),
+                                        "title": "90min Show",
+                                        "startsAt": "2026-06-01T11:00:00Z",
+                                        "endsAt": "2026-06-01T12:30:00Z",
+                                    }
+                                },
+                                # Missing endsAt initially -> fallback +3600
+                                {
+                                    "node": {
+                                        "id": episode_gid(25002),
+                                        "title": "Initially No End",
+                                        "startsAt": "2026-06-02T11:00:00Z",
+                                    }
+                                },
+                            ]
+                        },
+                        "freeArchiveEpisodes": {
+                            "edges": [
+                                # Invalid endedAt < startsAt must be ignored
+                                {
+                                    "node": {
+                                        "id": episode_gid(25003),
+                                        "title": "Bad EndedAt",
+                                        "startsAt": "2026-05-01T11:00:00Z",
+                                        "endedAt": "2026-05-01T10:00:00Z",
+                                        "hasArchive": True,
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }, {}
+            if op == "ScheduledEpisodes":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {
+                            "edges": [
+                                # Transitions 25001 to live WITHOUT endsAt -> must keep 12:30:00Z!
+                                {
+                                    "node": {
+                                        "id": episode_gid(25001),
+                                        "title": "90min Show",
+                                        "startedAt": "2026-06-01T11:00:05Z",
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {
+                            "edges": [
+                                # Supplies explicit 2-hour endsAt for 25002 -> must upgrade fallback!
+                                {
+                                    "node": {
+                                        "id": episode_gid(25002),
+                                        "title": "Initially No End",
+                                        "startsAt": "2026-06-02T11:00:00Z",
+                                        "endsAt": "2026-06-02T13:00:00Z",
+                                    }
+                                }
+                            ],
+                            "pageInfo": {"endCursor": None, "hasNextPage": False},
+                        },
+                    }
+                }, {}
+            if op == "Category":
+                return 200, {"data": {"node": {"id": "Cat-1"}}}, {}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        eps, _ = _make_client(fake_json).fetch_schedule()
+        by_eid = {e.eid: e for e in eps}
+        # 25001 upgraded to live AND preserved explicit 12:30:00Z end (5395s from 11:00:05Z)
+        self.assertTrue(by_eid["25001"].is_live)
+        self.assertEqual(by_eid["25001"].end_ts - by_eid["25001"].start_ts, 5395)
+        # 25002 upgraded from fallback +3600 to explicit +7200
+        self.assertEqual(by_eid["25002"].end_ts - by_eid["25002"].start_ts, 7200)
+        # 25003 rejected endedAt < start_ts and fell back to +3600
+        self.assertEqual(by_eid["25003"].end_ts - by_eid["25003"].start_ts, 3600)
+
 
 class LookupEpisodeTests(unittest.TestCase):
     def test_ended_episode_with_stale_live_streams_is_not_live(self):

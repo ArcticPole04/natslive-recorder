@@ -49,20 +49,23 @@ python -B -m unittest discover -s tests -v
 
 ## GraphQL 查询格式兼容性（2026-12-25 更新）
 
-### 官方客户端查询格式
+### 官方客户端查询白名单
 
-自 2026-12-25 起，服务端启用了基于查询结构的白名单校验。旧版简化查询会返回：
+自 2026-12-25 起，服务端启用了基于精确查询字符串的白名单校验。任何改写字段、参数或空白符的自定义查询都会返回：
 
 ```json
 {"errors": [{"message": "Operation is not allowed"}]}
 ```
 
-本项目的 `recorder/api.py` 已更新为官方 Android 客户端（v26.12.5）的查询格式：
+本项目的 `recorder/api.py` 已内置官方 Android 客户端（v26.12.5）逐字提取的白名单查询，并按职责组合使用：
 
-- **必须包含 `viewer` 字段**：所有查询必须请求 `viewer { __typename ...userFields }`
-- **必须包含 `__typename`**：所有节点必须包含 `__typename` 元字段
-- **使用 fragment 定义**：字段通过 fragment 定义，而非内联展开
-- **固定字段顺序**：查询字段顺序需与官方客户端一致
+- **排期与过往回放刷新（`fetch_schedule`）**：
+  1. `TopPage`：获取首页正在直播（含 `liveStreamings` 机位）、即将开播、转换中/免费回放，以及官方分类列表（`categories`）；
+  2. `ScheduledEpisodes`：按游标分页补全全部即将开播场次及完整正在直播列表（有界分页 + 重复游标防环）；
+  3. `FavoriteEpisodeList`：按游标分页获取当前账号已关注节目的开播、预约与过往场次（未登录时自动跳过）；
+  4. `Category`：按首页返回的分类逐一补充各分类下的 Gold / 免费 / 转换中回放与排期场次。
+  - 上述补充查询均采用 best-effort 降级策略：单个补充查询遇到临时网络/服务端异常时记录脱敏告警并保留已获取结果；`CredentialError` 与 `ProxyConfigError` 则立即向上抛出。
+- **单场详情与流取址**：`EpisodeDetail`（节目详情、边界与直播回退）、`ArchiveDetail`（回放流与机位枚举）。
 
 ### 诊断 400 错误
 
@@ -75,14 +78,4 @@ GraphQL 400 (operation rejected): message='Operation is not allowed',
 ```
 
 - `query_hash`：查询内容的 SHA256 前 16 位，用于追踪问题查询
-- 若官方客户端更新导致查询格式变化，需重新反编译 APK 提取新查询
-
-### 验证工具
-
-可使用探针脚本验证新旧查询格式：
-
-```powershell
-python $env:TEMP\natslive_query_probe.py --token <firebase_id_token>
-```
-
-该脚本会同时测试旧格式和新格式，并报告哪个被服务端接受。
+- 若官方客户端更新导致查询白名单变化，需从新版官方 APK 重新提取逐字查询字符串

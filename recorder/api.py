@@ -33,7 +33,7 @@ from .metadata import (
     parse_iso_epoch,
 )
 from .retry import RetryError, RetryPolicy, request_json
-from .util import build_logger, clean_iso_timestamp
+from .util import build_logger, clean_iso_timestamp, redact_error
 
 __all__ = [
     "ApiConfig",
@@ -524,6 +524,25 @@ class SourceClient:
         "query EpisodeDetail($episodeId: ID!) { viewer { __typename ...userFields } node(id: $episodeId) { __typename ... on Episode { __typename ...episodeFields socialShareText hasArchive hasSpecialTime hasStudioView hasSpecialVideo hasPlatinumVideo hasSpecialShopProduct isGmStampEnabled viewerHasSubscribed socialShareText guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields episodes(orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , liveStatus: ENDED, first: 2) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } } } pageInfo { endCursor hasNextPage } } } liveStreamings { __typename ...liveStreamingFields } archiveStreamings { __typename ...archiveStreamingFields } recipes { __typename ...recipeFields imageUrl(geometry: { width: 1280 } , format: JPG) serving tips ingredients { __typename ...ingredientFields } steps { __typename ...stepFields } specialShopProducts { __typename ...specialShopProductFields } } specialVideos { __typename ...specialVideoFields } } } }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }  fragment recipeFields on Recipe { id name description }  fragment ingredientFields on Ingredient { id name position quantity }  fragment stepFields on Step { id position text }  fragment baseSpecialShopProductFields on SpecialShopProduct { id name summary description postage price publicationStatus gmBenefits gmBenefitsDescription storageType shipping warning }  fragment specialShopProductFields on SpecialShopProduct { __typename ...baseSpecialShopProductFields images { id imageUrl(geometry: {  } , format: JPG) } openedAt closedAt }  fragment specialVideoFields on SpecialVideo { id streamingUrl thumbnailUrl publishesAt }"
     )
 
+    # Official ScheduledEpisodes query - paginated full upcoming schedule + all on-air episodes
+    SCHEDULED_EPISODES_QUERY = (
+        "query ScheduledEpisodes($cursor: String, $includeOnAirEpisodes: Boolean!) { onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: ASC episodeOrderField: STARTED_AT } ) @include(if: $includeOnAirEpisodes) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , after: $cursor) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { endCursor hasNextPage } } }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }"
+    )
+
+    # Official FavoriteEpisodeList query - viewer's subscribed on-air/scheduled/ended episodes
+    FAVORITE_EPISODE_LIST_QUERY = (
+        "query FavoriteEpisodeList($cursor: String, $includeOnAirEpisodes: Boolean!, $includeScheduledEpisodes: Boolean!) { onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , viewerHasSubscribed: true) @include(if: $includeOnAirEpisodes) { edges { node { __typename ...episodeFields hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , viewerHasSubscribed: true) @include(if: $includeScheduledEpisodes) { edges { node { __typename ...episodeFields hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } endedEpisodes: episodes(liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTS_AT } , viewerHasSubscribed: true, after: $cursor) { edges { node { __typename ...episodeFields hasArchive hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { endCursor hasNextPage } } viewer { __typename ...userFields } }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }"
+    )
+
+    # Official Category query - per-category converting/free/gold archives + scheduled episodes
+    CATEGORY_QUERY = (
+        "query Category($categoryId: ID!) { node(id: $categoryId) { __typename ... on Category { __typename ...categoryFields convertingArchiveEpisodes: episodes(archiveKind: CONVERTING, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } freeArchiveEpisodes: episodes(archiveKind: FREE, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } goldArchiveEpisodes: episodes(archiveKind: GOLD, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } specialVideos(orderBy: { orderDirection: DESC specialVideoOrderField: PUBLISHES_AT } , first: 30) { edges { node { __typename ...specialVideoFields episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } } specialShopProducts(orderBy: { orderDirection: DESC specialShopProductOrderField: OPENED_AT } , publicationStatus: OPEN, stockStatus: IN_STOCK_AND_NOT_CLOSED, first: 3) { edges { node { __typename ...specialShopProductFields episode { __typename ...episodeFields teachers { __typename ...teacherFields } } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } ) { edges { cursor node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { hasNextPage } } planningEpisodes: episodes(liveStatus: PLANNING, orderBy: { orderDirection: DESC episodeOrderField: ID } ) { edges { cursor node { __typename ...episodeFields planningText teachers { __typename ...teacherFields } program { __typename ...programFields teachers { __typename ...teacherFields } latestRecipes { __typename ...recipeFields imageUrl(geometry: { width: 200 } , format: JPG) } } } } pageInfo { hasNextPage } } endedArchivePrograms: programs(orderBy: { orderDirection: DESC programOrderField: LATEST_ARCHIVED_AT } ) { edges { cursor node { __typename ...programFields teachers { __typename ...teacherFields } latestRecipes { __typename ...recipeFields imageUrl(geometry: { width: 200 } , format: JPG) } } } pageInfo { hasNextPage endCursor } } liveCafeLotteries(first: 3, lotteryKind: NORMAL, lotteryStatus: OPEN, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } ) { edges { node { id url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } } } } }  fragment categoryFields on Category { id name sortNo }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment specialVideoFields on SpecialVideo { id streamingUrl thumbnailUrl publishesAt }  fragment baseSpecialShopProductFields on SpecialShopProduct { id name summary description postage price publicationStatus gmBenefits gmBenefitsDescription storageType shipping warning }  fragment specialShopProductFields on SpecialShopProduct { __typename ...baseSpecialShopProductFields images { id imageUrl(geometry: {  } , format: JPG) } openedAt closedAt }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment recipeFields on Recipe { id name description }"
+    )
+
+    MAX_SCHEDULED_PAGES = 5
+    MAX_FAVORITE_PAGES = 3
+    MAX_CATEGORIES = 10
+
     # ----- LEGACY ALIASES (for backward compatibility) -----
     # These point to the fixed queries above. The old parameterized templates
     # no longer work with the server's strict allowlist.
@@ -782,29 +801,225 @@ class SourceClient:
 
         return self._graphql(basic_query, variables)
 
+    def _graphql_supplemental(
+        self,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        op_name: str,
+    ) -> dict | None:
+        """Run a best-effort supplemental GraphQL query for schedule expansion.
+
+        Auth and proxy configuration errors propagate immediately; transient
+        HTTP/network/schema errors are logged and return None so callers keep
+        episodes already collected from TopPage.
+        """
+        try:
+            status, payload = self._graphql(
+                query,
+                variables,
+                return_400_payload=True,
+                operation_name=op_name,
+            )
+        except (CredentialError, ProxyConfigError):
+            raise
+        except Exception as exc:
+            self.log.warning(
+                "Supplemental GraphQL %s failed: %s",
+                op_name,
+                redact_error(exc),
+            )
+            return None
+        if status != 200 or not isinstance(payload, dict):
+            self.log.warning(
+                "Supplemental GraphQL %s returned HTTP %s",
+                op_name,
+                status,
+            )
+            return None
+        errors = payload.get("errors")
+        if errors:
+            first_msg = ""
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                first_msg = str(errors[0].get("message") or "")[:200]
+            self.log.warning(
+                "Supplemental GraphQL %s returned errors: %r",
+                op_name,
+                first_msg,
+            )
+            return None
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            self.log.warning("Supplemental GraphQL %s returned invalid data", op_name)
+            return None
+        return data
+
+    @staticmethod
+    def _parse_schedule_node(
+        node: object,
+        *,
+        is_live: bool,
+        is_ended_source: bool,
+    ) -> tuple[EpisodeMeta, bool] | None:
+        if not isinstance(node, dict) or not node.get("id"):
+            return None
+        try:
+            eid = str(numeric_episode(str(node["id"])))
+        except ValueError:
+            return None
+        gid = episode_gid(eid)
+        start_ts = parse_iso_epoch(node.get("startedAt"))
+        if start_ts is None:
+            start_ts = parse_iso_epoch(node.get("startsAt"))
+        if start_ts is None:
+            return None
+        end_ts = parse_iso_epoch(node.get("endedAt"))
+        if end_ts is not None and end_ts < start_ts:
+            end_ts = None
+        if end_ts is None:
+            candidate_end = parse_iso_epoch(node.get("endsAt"))
+            if candidate_end is not None and candidate_end >= start_ts:
+                end_ts = candidate_end
+        has_explicit_end = end_ts is not None
+        if end_ts is None:
+            end_ts = start_ts + LIVE_ESTIMATE_SECONDS
+        program_id, series, cast = extract_program_fields(node)
+        description = _extract_description(node)
+        archive_cams = normalize_cameras(node.get("archiveStreamings"))
+        raw_has_archive = node.get("hasArchive")
+        has_archive = bool(archive_cams) or (raw_has_archive is True)
+        cameras = archive_cams if is_ended_source else normalize_cameras(node.get("liveStreamings"))
+        title = str(node.get("title") or "标题待公布")[:250]
+        return (
+            EpisodeMeta(
+                eid=eid,
+                gid=gid,
+                title=title,
+                program_id=program_id,
+                series=series,
+                cast=cast,
+                description=description,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                is_live=is_live,
+                cameras=cameras,
+                has_archive=has_archive,
+            ),
+            has_explicit_end,
+        )
+
+    @staticmethod
+    def _merge_schedule_episode(
+        existing: EpisodeMeta,
+        incoming: EpisodeMeta,
+        *,
+        existing_explicit_end: bool = False,
+        incoming_explicit_end: bool = False,
+    ) -> tuple[EpisodeMeta, bool]:
+        if existing.is_live and not incoming.is_live:
+            return existing, existing_explicit_end
+
+        if not existing.is_live and incoming.is_live:
+            title = (
+                existing.title
+                if incoming.title == "标题待公布" and existing.title != "标题待公布"
+                else incoming.title
+            )
+            start_ts = incoming.start_ts if incoming.start_ts is not None else existing.start_ts
+            if (
+                incoming_explicit_end
+                and incoming.end_ts is not None
+                and (start_ts is None or incoming.end_ts >= start_ts)
+            ):
+                end_ts, explicit_end = incoming.end_ts, True
+            elif (
+                existing_explicit_end
+                and existing.end_ts is not None
+                and (start_ts is None or existing.end_ts >= start_ts)
+            ):
+                end_ts, explicit_end = existing.end_ts, True
+            else:
+                end_ts = incoming.end_ts if incoming.end_ts is not None else existing.end_ts
+                explicit_end = False
+            return (
+                EpisodeMeta(
+                    eid=incoming.eid,
+                    gid=incoming.gid,
+                    title=title,
+                    program_id=incoming.program_id or existing.program_id,
+                    series=incoming.series or existing.series,
+                    cast=incoming.cast or existing.cast,
+                    description=incoming.description or existing.description,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    is_live=True,
+                    cameras=incoming.cameras,
+                    has_archive=incoming.has_archive,
+                ),
+                explicit_end,
+            )
+
+        title = (
+            incoming.title
+            if existing.title == "标题待公布" and incoming.title != "标题待公布"
+            else existing.title
+        )
+        start_ts = existing.start_ts if existing.start_ts is not None else incoming.start_ts
+        if (
+            existing_explicit_end
+            and existing.end_ts is not None
+            and (start_ts is None or existing.end_ts >= start_ts)
+        ):
+            end_ts, explicit_end = existing.end_ts, True
+        elif (
+            incoming_explicit_end
+            and incoming.end_ts is not None
+            and (start_ts is None or incoming.end_ts >= start_ts)
+        ):
+            end_ts, explicit_end = incoming.end_ts, True
+        else:
+            end_ts = existing.end_ts if existing.end_ts is not None else incoming.end_ts
+            explicit_end = False
+        return (
+            EpisodeMeta(
+                eid=existing.eid,
+                gid=existing.gid,
+                title=title,
+                program_id=existing.program_id or incoming.program_id,
+                series=existing.series or incoming.series,
+                cast=existing.cast or incoming.cast,
+                description=existing.description or incoming.description,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                is_live=existing.is_live,
+                cameras=existing.cameras or incoming.cameras,
+                has_archive=existing.has_archive or incoming.has_archive,
+            ),
+            explicit_end,
+        )
+
     def fetch_schedule(
         self,
         on_air_limit: int = 30,
-        scheduled_limit: int = 50,
-        ended_limit: int = 40,
+        scheduled_limit: int = 100,
+        ended_limit: int = 120,
     ) -> tuple[list[EpisodeMeta], dict]:
-        """Fetch ENDED, SCHEDULED, and ON_AIR episodes with automatic field degradation.
+        """Fetch ON_AIR, SCHEDULED, and ENDED episodes using official allowlisted queries.
 
-        Note: Since 2026-12-25, the server uses strict query allowlisting.
-        The limit parameters are ignored; we use the fixed official TopPage query
-        which returns: 4 on-air, 2 scheduled, 4 converting, 4 free archive episodes.
-        Results are filtered client-side if needed.
+        Starts with `TopPage` (preserving `liveStreamings` cameras for on-air
+        episodes and discovering category IDs), then enriches best-effort with
+        paginated `ScheduledEpisodes`, `FavoriteEpisodeList`, and per-category
+        `Category` archive queries while staying 100% character-for-character
+        compliant with the NATSLIVE v26.12.5 APK allowlist.
         """
-        # Server requires exact query match - use fixed official queries
-        # (limit parameters ignored - official query has fixed limits)
-        _ = on_air_limit, scheduled_limit, ended_limit  # Silence unused warnings
-        rich_query = self.TOPPAGE_QUERY
-        no_desc_query = self.TOPPAGE_QUERY
-        basic_query = self.TOPPAGE_QUERY
+        on_air_lim = max(0, int(on_air_limit))
+        scheduled_lim = max(0, int(scheduled_limit))
+        ended_lim = max(0, int(ended_limit))
+
         status, payload = self._graphql_with_program_fallback(
-            rich_query,
-            basic_query,
-            no_desc_query=no_desc_query,
+            self.TOPPAGE_QUERY,
+            self.TOPPAGE_QUERY,
+            no_desc_query=self.TOPPAGE_QUERY,
             remember_fallback=True,
         )
         if status != 200 or not isinstance(payload, dict) or payload.get("errors"):
@@ -814,89 +1029,414 @@ class SourceClient:
             raise RuntimeError("SCHEDULE_DATA_INVALID")
 
         by_eid: dict[str, EpisodeMeta] = {}
-        # Official TopPage query returns different field names than old format:
-        # - onAirEpisodes: live broadcasts (is_live=True)
-        # - scheduledEpisodes: upcoming (is_live=False)
-        # - convertingArchiveEpisodes: recently ended, archive processing
-        # - freeArchiveEpisodes: ended with available archive
-        # We merge converting+free as "ended" for backward compatibility
-        counts = {"onAirEpisodes": 0, "scheduledEpisodes": 0, "endedEpisodes": 0}
+        explicit_end_by_eid: dict[str, bool] = {}
+        top_counts = {"onAirEpisodes": 0, "scheduledEpisodes": 0, "endedEpisodes": 0}
+        bucket_sets: dict[str, set[str]] = {
+            "on_air": set(),
+            "scheduled": set(),
+            "ended": set(),
+        }
+        bucket_order: dict[str, list[str]] = {
+            "on_air": [],
+            "scheduled": [],
+            "ended": [],
+        }
 
-        # Define field mappings: (field_name, is_live, counts_as)
-        # Order matters: onAirEpisodes first so live status takes precedence
-        # over any duplicate entries in archive lists
-        field_mappings = [
-            ("onAirEpisodes", True, "onAirEpisodes"),
-            ("scheduledEpisodes", False, "scheduledEpisodes"),
-            ("convertingArchiveEpisodes", False, "endedEpisodes"),
-            ("freeArchiveEpisodes", False, "endedEpisodes"),
-            ("endedEpisodes", False, "endedEpisodes"),  # Legacy fallback
-        ]
+        def add_to_bucket(bucket: str, eid: str) -> None:
+            if eid not in bucket_sets[bucket]:
+                bucket_sets[bucket].add(eid)
+                bucket_order[bucket].append(eid)
 
-        for field_name, is_live, count_key in field_mappings:
-            page = data.get(field_name)
-            if page is None:
-                continue
-            edges = page.get("edges") if isinstance(page, dict) else None
+        def remove_from_bucket(bucket: str, eid: str) -> None:
+            if eid in bucket_sets[bucket]:
+                bucket_sets[bucket].discard(eid)
+                bucket_order[bucket] = [item for item in bucket_order[bucket] if item != eid]
+
+        def ingest_connection(
+            container: dict,
+            field_name: str,
+            *,
+            is_live: bool,
+            bucket: str,
+            top_count_key: str | None = None,
+        ) -> tuple[bool, int, dict | None]:
+            page = container.get(field_name)
+            if not isinstance(page, dict):
+                return False, 0, None
+            edges = page.get("edges")
             if not isinstance(edges, list):
-                # Skip missing fields gracefully (official query may not have all)
-                continue
-            counts[count_key] += len(edges)
+                return False, 0, None
+            if top_count_key is not None:
+                top_counts[top_count_key] += len(edges)
             for edge in edges:
                 node = edge.get("node") if isinstance(edge, dict) else None
-                if not isinstance(node, dict) or not node.get("id"):
-                    continue  # Skip invalid nodes
-                raw_gid = str(node["id"])
-                eid = str(numeric_episode(raw_gid))
-                if eid in by_eid:
-                    continue  # Avoid duplicates
-                gid = episode_gid(eid)
-                start_ts = parse_iso_epoch(node.get("startedAt"))
-                if start_ts is None:
-                    start_ts = parse_iso_epoch(node.get("startsAt"))
-                if start_ts is None:
-                    continue  # Skip episodes without valid timestamps
-                end_ts = parse_iso_epoch(node.get("endedAt"))
-                if end_ts is None:
-                    end_ts = start_ts + LIVE_ESTIMATE_SECONDS
-                program_id, series, cast = extract_program_fields(node)
-                description = _extract_description(node)
-                archive_cams = normalize_cameras(node.get("archiveStreamings"))
-                # Use hasArchive field from official query if available
-                has_archive = node.get("hasArchive", bool(archive_cams))
-                if count_key == "endedEpisodes":
-                    cameras = archive_cams
-                else:
-                    cameras = normalize_cameras(node.get("liveStreamings"))
-                title = str(node.get("title") or "标题待公布")[:250]
-                by_eid[eid] = EpisodeMeta(
-                    eid=eid,
-                    gid=gid,
-                    title=title,
-                    program_id=program_id,
-                    series=series,
-                    cast=cast,
-                    description=description,
-                    start_ts=start_ts,
-                    end_ts=end_ts,
+                parsed_pair = self._parse_schedule_node(
+                    node,
                     is_live=is_live,
-                    cameras=cameras,
-                    has_archive=has_archive,
+                    is_ended_source=(bucket == "ended"),
                 )
+                if parsed_pair is None:
+                    continue
+                parsed, inc_explicit_end = parsed_pair
+                existing = by_eid.get(parsed.eid)
+                if existing is None:
+                    by_eid[parsed.eid] = parsed
+                    explicit_end_by_eid[parsed.eid] = inc_explicit_end
+                    add_to_bucket(bucket, parsed.eid)
+                else:
+                    merged, merged_explicit_end = self._merge_schedule_episode(
+                        existing,
+                        parsed,
+                        existing_explicit_end=explicit_end_by_eid.get(parsed.eid, False),
+                        incoming_explicit_end=inc_explicit_end,
+                    )
+                    by_eid[parsed.eid] = merged
+                    explicit_end_by_eid[parsed.eid] = merged_explicit_end
+                    if merged.is_live:
+                        add_to_bucket("on_air", parsed.eid)
+                        remove_from_bucket("scheduled", parsed.eid)
+                        remove_from_bucket("ended", parsed.eid)
+                    elif (
+                        parsed.eid not in bucket_sets["scheduled"]
+                        and parsed.eid not in bucket_sets["ended"]
+                    ):
+                        add_to_bucket(bucket, parsed.eid)
+            page_info = page.get("pageInfo")
+            return True, len(edges), page_info if isinstance(page_info, dict) else None
 
-        # Note: Since 2026-12-25, server uses fixed query limits (4, 2, 4, 4).
-        # The truncated flags compare against user-requested limits for backward
-        # compatibility, but actual truncation depends on fixed server limits.
-        # Official limits: 4 on-air, 2 scheduled, 4 converting + 4 free = 8 ended
+        # Step 1: Parse TopPage (onAirEpisodes first so live status & cameras win)
+        for field_name, is_live, bucket, count_key in (
+            ("onAirEpisodes", True, "on_air", "onAirEpisodes"),
+            ("scheduledEpisodes", False, "scheduled", "scheduledEpisodes"),
+            ("convertingArchiveEpisodes", False, "ended", "endedEpisodes"),
+            ("freeArchiveEpisodes", False, "ended", "endedEpisodes"),
+            ("endedEpisodes", False, "ended", "endedEpisodes"),
+        ):
+            ingest_connection(
+                data,
+                field_name,
+                is_live=is_live,
+                bucket=bucket,
+                top_count_key=count_key,
+            )
+
+        # Extract official category IDs and envelope indicators returned by TopPage
+        categories_conn = data.get("categories")
+        categories_edges = (
+            categories_conn.get("edges") if isinstance(categories_conn, dict) else None
+        )
+        has_categories_field = isinstance(categories_edges, list)
+        has_top_envelope = has_categories_field or ("viewer" in data)
+        viewer_logged_in = isinstance(data.get("viewer"), dict)
+        category_ids: list[str] = []
+        if has_categories_field:
+            seen_cids: set[str] = set()
+            for edge in categories_edges:
+                node = edge.get("node") if isinstance(edge, dict) else None
+                cid = node.get("id") if isinstance(node, dict) else None
+                if isinstance(cid, str):
+                    cid_clean = cid.strip()
+                    if cid_clean and cid_clean not in seen_cids:
+                        seen_cids.add(cid_clean)
+                        category_ids.append(cid_clean)
+
+        # Step 2: Best-effort paginated ScheduledEpisodes (full schedule + all on-air)
+        need_scheduled = (
+            (scheduled_lim > 2 and top_counts["scheduledEpisodes"] >= 2)
+            or (on_air_lim > 4 and top_counts["onAirEpisodes"] >= 4)
+            or (has_top_envelope and (scheduled_lim > 0 or on_air_lim > 0))
+        )
+        scheduled_on_air_ran = False
+        on_air_supplement_failed = False
+        scheduled_ran = False
+        scheduled_supplement_failed = False
+        scheduled_has_more = False
+        if need_scheduled:
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for page_idx in range(self.MAX_SCHEDULED_PAGES):
+                include_on_air = page_idx == 0 and on_air_lim > 0
+                sub_data = self._graphql_supplemental(
+                    self.SCHEDULED_EPISODES_QUERY,
+                    {"cursor": cursor, "includeOnAirEpisodes": include_on_air},
+                    op_name="ScheduledEpisodes",
+                )
+                if sub_data is None:
+                    if include_on_air:
+                        on_air_supplement_failed = True
+                    if scheduled_lim > 0:
+                        scheduled_supplement_failed = True
+                    break
+                if include_on_air:
+                    on_air_ok, _, _ = ingest_connection(
+                        sub_data, "onAirEpisodes", is_live=True, bucket="on_air"
+                    )
+                    if on_air_ok:
+                        scheduled_on_air_ran = True
+                    else:
+                        on_air_supplement_failed = True
+                if scheduled_lim == 0:
+                    break
+                sched_ok, edge_count, page_info = ingest_connection(
+                    sub_data, "scheduledEpisodes", is_live=False, bucket="scheduled"
+                )
+                if not sched_ok:
+                    scheduled_supplement_failed = True
+                    break
+                scheduled_ran = True
+                if not isinstance(page_info, dict) or not isinstance(
+                    page_info.get("hasNextPage"), bool
+                ):
+                    scheduled_supplement_failed = True
+                    break
+                if not page_info["hasNextPage"]:
+                    break
+                raw_cursor = page_info.get("endCursor")
+                next_cursor = raw_cursor.strip() if isinstance(raw_cursor, str) else ""
+                if not next_cursor or edge_count == 0 or next_cursor in seen_cursors:
+                    scheduled_has_more = True
+                    break
+                if len(bucket_sets["scheduled"]) >= scheduled_lim:
+                    scheduled_has_more = True
+                    break
+                if page_idx + 1 >= self.MAX_SCHEDULED_PAGES:
+                    scheduled_has_more = True
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+
+        # Step 3: Best-effort FavoriteEpisodeList (subscribed live/scheduled/ended)
+        favorites_on_air_ran = False
+        favorites_sched_ran = False
+        favorites_ended_ran = False
+        favorite_has_more = False
+        ended_supplement_failed = False
+        need_favorites = viewer_logged_in and (
+            on_air_lim > 0 or scheduled_lim > 0 or ended_lim > 0
+        )
+        if need_favorites:
+            cursor = None
+            seen_cursors = set()
+            for page_idx in range(self.MAX_FAVORITE_PAGES):
+                include_on_air = page_idx == 0 and on_air_lim > 0
+                include_sched = page_idx == 0 and scheduled_lim > 0
+                if (
+                    page_idx == 0
+                    and not include_on_air
+                    and not include_sched
+                    and len(bucket_sets["ended"]) >= ended_lim
+                ):
+                    favorite_has_more = True
+                    break
+                fav_data = self._graphql_supplemental(
+                    self.FAVORITE_EPISODE_LIST_QUERY,
+                    {
+                        "cursor": cursor,
+                        "includeOnAirEpisodes": include_on_air,
+                        "includeScheduledEpisodes": include_sched,
+                    },
+                    op_name="FavoriteEpisodeList",
+                )
+                if fav_data is None:
+                    if include_on_air and not scheduled_on_air_ran:
+                        on_air_supplement_failed = True
+                    if include_sched and not scheduled_ran:
+                        scheduled_supplement_failed = True
+                    if ended_lim > 0:
+                        ended_supplement_failed = True
+                    break
+                if include_on_air:
+                    fav_air_ok, _, _ = ingest_connection(
+                        fav_data, "onAirEpisodes", is_live=True, bucket="on_air"
+                    )
+                    if fav_air_ok:
+                        favorites_on_air_ran = True
+                if include_sched:
+                    fav_sched_ok, _, _ = ingest_connection(
+                        fav_data, "scheduledEpisodes", is_live=False, bucket="scheduled"
+                    )
+                    if fav_sched_ok:
+                        favorites_sched_ran = True
+                if ended_lim == 0:
+                    break
+                ended_ok, edge_count, page_info = ingest_connection(
+                    fav_data, "endedEpisodes", is_live=False, bucket="ended"
+                )
+                if not ended_ok:
+                    ended_supplement_failed = True
+                    break
+                favorites_ended_ran = True
+                if not isinstance(page_info, dict) or not isinstance(
+                    page_info.get("hasNextPage"), bool
+                ):
+                    ended_supplement_failed = True
+                    break
+                if not page_info["hasNextPage"]:
+                    break
+                raw_cursor = page_info.get("endCursor")
+                next_cursor = raw_cursor.strip() if isinstance(raw_cursor, str) else ""
+                if not next_cursor or edge_count == 0 or next_cursor in seen_cursors:
+                    favorite_has_more = True
+                    break
+                if len(bucket_sets["ended"]) >= ended_lim:
+                    favorite_has_more = True
+                    break
+                if page_idx + 1 >= self.MAX_FAVORITE_PAGES:
+                    favorite_has_more = True
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+
+        # Step 4: Best-effort Category queries (gold/free/converting archives + fallback scheduled)
+        categories_ran = False
+        categories_sched_ran = False
+        category_truncated = len(category_ids) > self.MAX_CATEGORIES
+        if category_ids and ended_lim > 0:
+            for idx, cid in enumerate(category_ids[: self.MAX_CATEGORIES]):
+                if len(bucket_sets["ended"]) >= ended_lim:
+                    category_truncated = True
+                    break
+                cat_data = self._graphql_supplemental(
+                    self.CATEGORY_QUERY,
+                    {"categoryId": cid},
+                    op_name="Category",
+                )
+                if cat_data is None:
+                    ended_supplement_failed = True
+                    continue
+                cat_node = cat_data.get("node")
+                if not isinstance(cat_node, dict):
+                    self.log.warning(
+                        "Supplemental GraphQL Category returned invalid node for category index=%d",
+                        idx,
+                    )
+                    ended_supplement_failed = True
+                    continue
+                cat_archive_ok = True
+                any_archive_conn = False
+                for field_name in (
+                    "convertingArchiveEpisodes",
+                    "freeArchiveEpisodes",
+                    "goldArchiveEpisodes",
+                ):
+                    ok, _, _ = ingest_connection(
+                        cat_node, field_name, is_live=False, bucket="ended"
+                    )
+                    if ok:
+                        any_archive_conn = True
+                    else:
+                        cat_archive_ok = False
+                if any_archive_conn:
+                    categories_ran = True
+                if not cat_archive_ok:
+                    ended_supplement_failed = True
+                if scheduled_lim > 0:
+                    cat_sched_ok, _, _ = ingest_connection(
+                        cat_node, "scheduledEpisodes", is_live=False, bucket="scheduled"
+                    )
+                    if cat_sched_ok:
+                        categories_sched_ran = True
+
+        # Enforce caller-requested bucket limits consistently on returned episodes
+        on_air_all = bucket_order["on_air"]
+        scheduled_all = bucket_order["scheduled"]
+        ended_all = bucket_order["ended"]
+
+        on_air_clipped = len(on_air_all) > on_air_lim
+        scheduled_clipped = len(scheduled_all) > scheduled_lim
+        ended_clipped = len(ended_all) > ended_lim
+
+        kept_on_air = on_air_all[:on_air_lim]
+        kept_scheduled = scheduled_all[:scheduled_lim]
+        kept_ended = ended_all[:ended_lim]
+
+        supplemental_ended_ran = favorites_ended_ran or categories_ran
+
+        if on_air_lim == 0:
+            on_air_count = 0
+            on_air_truncated = (
+                on_air_clipped
+                or top_counts["onAirEpisodes"] > 0
+                or on_air_supplement_failed
+            )
+        elif scheduled_on_air_ran or favorites_on_air_ran:
+            on_air_count = len(kept_on_air)
+            if scheduled_on_air_ran:
+                on_air_truncated = on_air_clipped or on_air_supplement_failed
+            else:
+                on_air_truncated = (
+                    on_air_clipped
+                    or on_air_supplement_failed
+                    or top_counts["onAirEpisodes"] >= min(on_air_lim, 4)
+                )
+        else:
+            on_air_count = len(kept_on_air) if on_air_clipped else top_counts["onAirEpisodes"]
+            on_air_truncated = (
+                on_air_clipped
+                or on_air_supplement_failed
+                or top_counts["onAirEpisodes"] >= min(on_air_lim, 4)
+            )
+
+        if scheduled_lim == 0:
+            scheduled_count = 0
+            scheduled_truncated = (
+                scheduled_clipped
+                or top_counts["scheduledEpisodes"] > 0
+                or scheduled_supplement_failed
+            )
+        elif scheduled_ran:
+            scheduled_count = len(kept_scheduled)
+            scheduled_truncated = (
+                scheduled_clipped or scheduled_has_more or scheduled_supplement_failed
+            )
+        else:
+            if favorites_sched_ran or categories_sched_ran:
+                scheduled_count = len(kept_scheduled)
+            else:
+                scheduled_count = (
+                    len(kept_scheduled)
+                    if scheduled_clipped
+                    else top_counts["scheduledEpisodes"]
+                )
+            scheduled_truncated = (
+                scheduled_clipped
+                or scheduled_supplement_failed
+                or top_counts["scheduledEpisodes"] >= min(scheduled_lim, 2)
+            )
+
+        if ended_lim == 0:
+            ended_count = 0
+            ended_truncated = (
+                ended_clipped
+                or top_counts["endedEpisodes"] > 0
+                or ended_supplement_failed
+            )
+        elif supplemental_ended_ran:
+            ended_count = len(kept_ended)
+            ended_truncated = (
+                ended_clipped
+                or favorite_has_more
+                or category_truncated
+                or ended_supplement_failed
+            )
+        else:
+            ended_count = len(kept_ended) if ended_clipped else top_counts["endedEpisodes"]
+            ended_truncated = (
+                ended_clipped
+                or ended_supplement_failed
+                or top_counts["endedEpisodes"] >= min(ended_lim, 8)
+            )
+
         meta = {
-            "on_air_count": counts["onAirEpisodes"],
-            "scheduled_count": counts["scheduledEpisodes"],
-            "ended_count": counts["endedEpisodes"],
-            "on_air_truncated": counts["onAirEpisodes"] >= min(int(on_air_limit), 4),
-            "scheduled_truncated": counts["scheduledEpisodes"] >= min(int(scheduled_limit), 2),
-            "ended_truncated": counts["endedEpisodes"] >= min(int(ended_limit), 8),
+            "on_air_count": on_air_count,
+            "scheduled_count": scheduled_count,
+            "ended_count": ended_count,
+            "on_air_truncated": on_air_truncated,
+            "scheduled_truncated": scheduled_truncated,
+            "ended_truncated": ended_truncated,
         }
-        return list(by_eid.values()), meta
+        ordered_eps = [by_eid[eid] for eid in (*kept_on_air, *kept_scheduled, *kept_ended)]
+        return ordered_eps, meta
 
     def fetch_public_metadata(self, eid: str | int) -> PublicPageMeta:
         """Fetch and parse a NATSLIVE public episode page without credential headers."""
