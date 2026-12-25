@@ -6,6 +6,7 @@ single-flight contracts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -499,77 +500,170 @@ class SourceClient:
     LIVE_REST_FIELDS = "episode[__default__,live_streamings[__default__,variants]]"
     PROGRAM_FALLBACK_TTL_S = PROGRAM_FALLBACK_TTL_S
 
+    # =========================================================================
+    # Official client query templates (extracted from NATSLIVE v26.12.5 APK)
+    # These match the exact format expected by the server as of 2026-12-25.
+    # =========================================================================
+
+    # Fragment definitions used across queries (official client format)
+    _USER_FIELDS_FRAGMENT = "fragment userFields on User { id gold platinum }"
+    _EPISODE_FIELDS_FRAGMENT = (
+        "fragment episodeFields on Episode { "
+        "id part title description coverImageUrl(geometry: {{}}, format: JPG) "
+        "liveStatus startsAt startedAt endedAt "
+        "hasArchive viewerHasSubscribed requiresGoldSubscription }"
+    )
+    _TEACHER_FIELDS_FRAGMENT = "fragment teacherFields on Teacher { id name }"
+    _PROGRAM_FIELDS_FRAGMENT = (
+        "fragment programFields on Program { id title description "
+        "coverImageUrl(geometry: {{ width: 1280 }}, format: JPG) }"
+    )
+    _LIVE_STREAMING_FIELDS_FRAGMENT = (
+        "fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }"
+    )
+    _ARCHIVE_STREAMING_FIELDS_FRAGMENT = (
+        "fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }"
+    )
+
+    # Official TopPage query format with __typename and viewer (required by server)
     RICH_SCHEDULE_QUERY_TEMPLATE = (
-        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
-        "edges {{ node {{ id title description startedAt startsAt program {{ id title description }} teachers {{ name }} "
-        "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
-        " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
-        "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
-        "edges {{ node {{ id title description startsAt program {{ id title description }} teachers {{ name }} }} }} }}\n"
-        " endedEpisodes: episodes(liveStatus: ENDED, "
-        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
-        "edges {{ node {{ id title description startsAt startedAt endedAt program {{ id title description }} teachers {{ name }} "
-        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
+        "query TopPage {{ "
+        "viewer {{ __typename ...userFields }} "
+        "onAirEpisodes: episodes(liveStatus: ON_AIR, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: STARTED_AT }}, first: {on_air}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFields }} "
+        "liveStreamings {{ __typename ...liveStreamingFields }} }} }} }} "
+        "scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
+        "orderBy: {{ orderDirection: ASC, episodeOrderField: STARTS_AT }}, first: {scheduled}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFields }} }} }} }} "
+        "endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: ENDED_AT }}, first: {ended}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFields }} "
+        "archiveStreamings {{ __typename ...archiveStreamingFields }} }} }} }} }} "
+        + _USER_FIELDS_FRAGMENT + " "
+        + _EPISODE_FIELDS_FRAGMENT + " "
+        + _TEACHER_FIELDS_FRAGMENT + " "
+        + _PROGRAM_FIELDS_FRAGMENT + " "
+        + _LIVE_STREAMING_FIELDS_FRAGMENT + " "
+        + _ARCHIVE_STREAMING_FIELDS_FRAGMENT
     )
+
+    # Fallback without description fields
     NO_DESC_SCHEDULE_QUERY_TEMPLATE = (
-        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
-        "edges {{ node {{ id title startedAt startsAt program {{ id title }} teachers {{ name }} "
-        "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
-        " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
-        "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
-        "edges {{ node {{ id title startsAt program {{ id title }} teachers {{ name }} }} }} }}\n"
-        " endedEpisodes: episodes(liveStatus: ENDED, "
-        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
-        "edges {{ node {{ id title startsAt startedAt endedAt program {{ id title }} teachers {{ name }} "
-        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
+        "query TopPage {{ "
+        "viewer {{ __typename ...userFields }} "
+        "onAirEpisodes: episodes(liveStatus: ON_AIR, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: STARTED_AT }}, first: {on_air}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFieldsNoDesc }} "
+        "liveStreamings {{ __typename ...liveStreamingFields }} }} }} }} "
+        "scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
+        "orderBy: {{ orderDirection: ASC, episodeOrderField: STARTS_AT }}, first: {scheduled}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFieldsNoDesc }} }} }} }} "
+        "endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: ENDED_AT }}, first: {ended}) {{ "
+        "edges {{ node {{ __typename ...episodeFields "
+        "teachers {{ __typename ...teacherFields }} "
+        "program {{ __typename ...programFieldsNoDesc }} "
+        "archiveStreamings {{ __typename ...archiveStreamingFields }} }} }} }} }} "
+        "fragment userFields on User { id gold platinum } "
+        "fragment episodeFields on Episode { id part title liveStatus startsAt startedAt endedAt hasArchive } "
+        "fragment teacherFields on Teacher { id name } "
+        "fragment programFieldsNoDesc on Program { id title } "
+        "fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl } "
+        "fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }"
     )
+
+    # Minimal fallback query
     BASIC_SCHEDULE_QUERY_TEMPLATE = (
-        "query TopPage {{ onAirEpisodes: episodes(liveStatus: ON_AIR, first: {on_air}) {{ "
-        "edges {{ node {{ id title startedAt startsAt "
-        "liveStreamings {{ streamingType streamingUrl }} }} }} }}\n"
-        " scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
-        "orderBy:{{orderDirection: ASC, episodeOrderField: STARTS_AT}}, first: {scheduled}) {{ "
-        "edges {{ node {{ id title startsAt }} }} }}\n"
-        " endedEpisodes: episodes(liveStatus: ENDED, "
-        "orderBy:{{orderDirection: DESC, episodeOrderField: ENDED_AT}}, first: {ended}) {{ "
-        "edges {{ node {{ id title startsAt startedAt endedAt "
-        "archiveStreamings {{ streamingType streamingUrl }} }} }} }} }}"
+        "query TopPage {{ "
+        "viewer {{ __typename id }} "
+        "onAirEpisodes: episodes(liveStatus: ON_AIR, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: STARTED_AT }}, first: {on_air}) {{ "
+        "edges {{ node {{ __typename id title startsAt startedAt "
+        "liveStreamings {{ __typename id streamingType streamingUrl }} }} }} }} "
+        "scheduledEpisodes: episodes(liveStatus: SCHEDULED, "
+        "orderBy: {{ orderDirection: ASC, episodeOrderField: STARTS_AT }}, first: {scheduled}) {{ "
+        "edges {{ node {{ __typename id title startsAt }} }} }} "
+        "endedEpisodes: episodes(liveStatus: ENDED, "
+        "orderBy: {{ orderDirection: DESC, episodeOrderField: ENDED_AT }}, first: {ended}) {{ "
+        "edges {{ node {{ __typename id title startsAt startedAt endedAt "
+        "archiveStreamings {{ __typename id streamingType streamingUrl }} }} }} }} }}"
     )
+    # Official EpisodeDetail query format (from APK v26.12.5)
     RICH_EPISODE_LOOKUP_QUERY = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title description startsAt startedAt endedAt program { id title description } teachers { name } "
-        "liveStreamings { streamingType streamingUrl } "
-        "archiveStreamings { streamingType streamingUrl } } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename ...userFields } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename ...episodeFields "
+        "teachers { __typename ...teacherFields } "
+        "program { __typename ...programFields } "
+        "liveStreamings { __typename ...liveStreamingFields } "
+        "archiveStreamings { __typename ...archiveStreamingFields } } } } "
+        "fragment userFields on User { id gold platinum } "
+        "fragment episodeFields on Episode { id part title description liveStatus startsAt startedAt endedAt hasArchive } "
+        "fragment teacherFields on Teacher { id name } "
+        "fragment programFields on Program { id title description } "
+        "fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl } "
+        "fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }"
     )
     NO_DESC_EPISODE_LOOKUP_QUERY = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title startsAt startedAt endedAt program { id title } teachers { name } "
-        "liveStreamings { streamingType streamingUrl } "
-        "archiveStreamings { streamingType streamingUrl } } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename id } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename id part title liveStatus startsAt startedAt endedAt hasArchive "
+        "teachers { __typename id name } "
+        "program { __typename id title } "
+        "liveStreamings { __typename id streamingType streamingUrl } "
+        "archiveStreamings { __typename id streamingType streamingUrl } } } }"
     )
     BASIC_EPISODE_LOOKUP_QUERY = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title startsAt startedAt endedAt "
-        "liveStreamings { streamingType streamingUrl } "
-        "archiveStreamings { streamingType streamingUrl } } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename id } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename id title startsAt startedAt endedAt "
+        "liveStreamings { __typename id streamingType streamingUrl } "
+        "archiveStreamings { __typename id streamingType streamingUrl } } } }"
     )
     EPISODE_STATE_QUERY = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id liveStreamings { streamingUrl } } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename id } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename id liveStreamings { __typename streamingUrl } } } }"
     )
+    # Official ArchiveDetail query format (from APK v26.12.5)
     ARCHIVE_DETAIL = (
-        "query ArchiveDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title archiveStreamings { id streamingType streamingUrl } } } }"
+        "query ArchiveDetail($episodeId: ID!) { "
+        "viewer { __typename ...userFields } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename ...episodeFields "
+        "hasArchive archiveStreamings { __typename ...archiveStreamingFields } } } } "
+        "fragment userFields on User { id gold platinum } "
+        "fragment episodeFields on Episode { id part title description liveStatus startsAt startedAt endedAt hasArchive } "
+        "fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }"
     )
     EPISODE_DETAIL = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id title startedAt endedAt "
-        "liveStreamings { id streamingType streamingUrl } "
-        "archiveStreamings { id streamingType streamingUrl } } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename id } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename id title startedAt endedAt "
+        "liveStreamings { __typename id streamingType streamingUrl } "
+        "archiveStreamings { __typename id streamingType streamingUrl } } } }"
     )
     EPISODE_BOUNDS = (
-        "query EpisodeDetail($episodeId: ID!) { node(id: $episodeId) { "
-        "... on Episode { id startedAt endedAt } } }"
+        "query EpisodeDetail($episodeId: ID!) { "
+        "viewer { __typename id } "
+        "node(id: $episodeId) { __typename "
+        "... on Episode { __typename id startedAt endedAt } } }"
     )
 
     def __init__(
@@ -706,7 +800,40 @@ class SourceClient:
             )
             if status == 401:
                 raise CredentialError(CredentialErrorKind.NEEDS_REAUTH, "401 after refresh")
+        # Enhanced error observability for 400 responses (operation not allowed, etc.)
+        if status == 400:
+            self._log_graphql_400(payload, op_name, query)
         return status, payload
+
+    def _log_graphql_400(self, payload: dict, op_name: str | None, query: str) -> None:
+        """Log detailed diagnostic information for GraphQL 400 errors.
+
+        This helps diagnose "Operation is not allowed" errors that occur when
+        the server rejects queries not matching its allowlist.
+        """
+        errors = payload.get("errors", [])
+        # Compute a short hash of the query for correlation (without exposing full query)
+        query_hash = hashlib.sha256(query.encode()).hexdigest()[:16]
+        for err in errors:
+            if isinstance(err, dict):
+                msg = err.get("message", "")
+                # Detect "Operation is not allowed" specifically
+                if "not allowed" in msg.lower() or "operation" in msg.lower():
+                    self.log.error(
+                        "GraphQL 400 (operation rejected): message=%r, "
+                        "operationName=%s, query_hash=%s, "
+                        "hint='Query structure may not match server allowlist'",
+                        msg[:200],
+                        op_name or "(none)",
+                        query_hash,
+                    )
+                else:
+                    self.log.warning(
+                        "GraphQL 400: message=%r, operationName=%s, query_hash=%s",
+                        msg[:200],
+                        op_name or "(none)",
+                        query_hash,
+                    )
 
     def _rest_get(self, path: str) -> tuple[int, dict]:
         base = _validate_http_url(self.cfg.rest_base, label="REST endpoint").rstrip("/")
