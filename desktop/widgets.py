@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from PySide6 import QtCore as C
@@ -9,6 +10,25 @@ from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
 from . import icons, theme
+
+BOOKING_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("自动判断（推荐）", "auto"),
+    ("直播录制", "live"),
+    ("回放补录", "vod"),
+)
+
+BOOKING_CAMERA_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("仅主机位", "main"),
+    ("双机位（主+副）", "both"),
+    ("仅副机位", "secondary"),
+)
+
+DIALOG_SIZE_PRESETS: dict[str, tuple[int, int]] = {
+    "compact": (500, 340),
+    "standard": (700, 500),
+    "wide": (760, 540),
+}
+MAX_DIALOG_HEIGHT = 600
 
 
 @dataclass(frozen=True)
@@ -63,8 +83,12 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("info", "film", False, "st-info", "st-info-tint"),
     ),
     (
-        ("已预约", "待开播"),
+        ("已预约",),
         StatusSpec("info", "calendar", False, "st-info", "st-info-tint"),
+    ),
+    (
+        ("待开播",),
+        StatusSpec("neutral", "", False, "st-neutral", "st-neutral-tint"),
     ),
     (
         ("已取消", "已结束"),
@@ -191,7 +215,7 @@ def _paint_row_bg(
 
 
 class TimeOrReadDelegate(W.QStyledItemDelegate):
-    """Column 0: monospace local/JST time (or read/unread badge on Notices tab)."""
+    """Column 0: single-line monospace local time (JST in tooltip) or read/unread badge."""
 
     def sizeHint(
         self,
@@ -204,19 +228,14 @@ class TimeOrReadDelegate(W.QStyledItemDelegate):
             f.setPixelSize(12)
             f.setWeight(G.QFont.DemiBold)
             fm = G.QFontMetrics(f)
-            w = max(92, fm.horizontalAdvance(text) + 40)
-            return C.QSize(w, 56)
-        sub = str(index.data(C.Qt.UserRole + 2) or "")
+            w = max(84, fm.horizontalAdvance(text) + 36)
+            return C.QSize(w, 52)
         mono = G.QFont("Cascadia Mono")
         mono.setStyleHint(G.QFont.Monospace)
         mono.setPixelSize(13)
         main_w = G.QFontMetrics(mono).horizontalAdvance(text)
-        sub_w = 0
-        if sub:
-            mono.setPixelSize(11)
-            sub_w = G.QFontMetrics(mono).horizontalAdvance(sub)
-        w = max(140, max(main_w, sub_w) + 36)
-        return C.QSize(w, 56)
+        w = max(116, main_w + 26)
+        return C.QSize(w, 52)
 
     def paint(
         self,
@@ -231,24 +250,14 @@ class TimeOrReadDelegate(W.QStyledItemDelegate):
             paint_status_pill(painter, inner, text, height=22, align_left=True)
             return
         m = theme.current_mode()
-        sub = str(index.data(C.Qt.UserRole + 2) or "")
         painter.save()
-        rect = option.rect.adjusted(14, 6, -6, -6)
+        rect = option.rect.adjusted(12, 4, -6, -4)
         mono = G.QFont("Cascadia Mono")
         mono.setStyleHint(G.QFont.Monospace)
         mono.setPixelSize(13)
         painter.setFont(mono)
         painter.setPen(G.QColor(theme.token(m, "text-primary")))
-        if sub:
-            top_r = C.QRect(rect.left(), rect.top() + 2, rect.width(), rect.height() // 2)
-            bot_r = C.QRect(rect.left(), rect.top() + rect.height() // 2 + 2, rect.width(), rect.height() // 2)
-            painter.drawText(top_r, C.Qt.AlignLeft | C.Qt.AlignVCenter, text)
-            mono.setPixelSize(11)
-            painter.setFont(mono)
-            painter.setPen(G.QColor(theme.token(m, "text-tertiary")))
-            painter.drawText(bot_r, C.Qt.AlignLeft | C.Qt.AlignVCenter, sub)
-        else:
-            painter.drawText(rect, C.Qt.AlignLeft | C.Qt.AlignVCenter, text)
+        painter.drawText(rect, C.Qt.AlignLeft | C.Qt.AlignVCenter, text)
         painter.restore()
 
 
@@ -480,7 +489,7 @@ class SwitchCheckBox(W.QCheckBox):
 
 
 class MetricCard(W.QFrame):
-    """Clickable KPI card for the top monitor bar."""
+    """Clickable KPI card for the top monitor bar with subtle chevron affordance."""
 
     clicked = C.Signal()
 
@@ -490,18 +499,21 @@ class MetricCard(W.QFrame):
         icon_name: str,
         *,
         accent_token: str = "text-secondary",
+        tooltip: str = "",
         parent: W.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("metric_card")
         self.setCursor(C.Qt.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
         self._icon_name = icon_name
         self._accent_token = accent_token
         self._danger = False
 
         lay = W.QHBoxLayout(self)
-        lay.setContentsMargins(16, 10, 16, 10)
-        lay.setSpacing(10)
+        lay.setContentsMargins(14, 9, 12, 9)
+        lay.setSpacing(8)
 
         text_col = W.QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
@@ -517,17 +529,37 @@ class MetricCard(W.QFrame):
         self._title_lbl.setObjectName("metric_label")
         top_row.addWidget(self._title_lbl)
         top_row.addStretch()
+        self._chevron_lbl = W.QLabel()
+        self._chevron_lbl.setFixedSize(12, 12)
+        top_row.addWidget(self._chevron_lbl)
         text_col.addLayout(top_row)
 
+        val_row = W.QHBoxLayout()
+        val_row.setContentsMargins(0, 0, 0, 0)
+        val_row.setSpacing(6)
         self._value_lbl = W.QLabel("0")
         self._value_lbl.setObjectName("metric_value")
-        text_col.addWidget(self._value_lbl)
+        val_row.addWidget(self._value_lbl)
+        self._sub_lbl = W.QLabel("")
+        self._sub_lbl.setObjectName("metric_sub")
+        self._sub_lbl.setVisible(False)
+        val_row.addWidget(self._sub_lbl, 0, C.Qt.AlignBottom)
+        val_row.addStretch()
+        text_col.addLayout(val_row)
         lay.addLayout(text_col, 1)
 
         self.refresh_icons()
 
-    def set_value(self, value: str, *, danger: bool = False) -> None:
+    def set_value(
+        self,
+        value: str,
+        *,
+        danger: bool = False,
+        sub_text: str = "",
+    ) -> None:
         self._value_lbl.setText(value)
+        self._sub_lbl.setText(sub_text)
+        self._sub_lbl.setVisible(bool(sub_text))
         if self._danger != danger:
             self._danger = danger
             self.setProperty("danger", "true" if danger else "false")
@@ -541,6 +573,13 @@ class MetricCard(W.QFrame):
         name = "warning" if self._danger else self._icon_name
         color = "st-danger" if self._danger else self._accent_token
         self._icon_lbl.setPixmap(icons.pixmap(name, 16, color=color))
+        self._chevron_lbl.setPixmap(
+            icons.pixmap(
+                "chevron_right",
+                12,
+                color="st-danger" if self._danger else "text-tertiary",
+            )
+        )
 
     def mouseReleaseEvent(self, event: G.QMouseEvent) -> None:
         if event.button() == C.Qt.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -565,13 +604,33 @@ class MonitorBar(W.QFrame):
         # Expanded row
         self._expanded_wrap = W.QWidget()
         exp_lay = W.QHBoxLayout(self._expanded_wrap)
-        exp_lay.setContentsMargins(0, 6, 0, 6)
-        exp_lay.setSpacing(12)
+        exp_lay.setContentsMargins(0, 4, 0, 4)
+        exp_lay.setSpacing(10)
 
-        self.card_active = MetricCard("录制中", "record", accent_token="st-live-dot")
-        self.card_pending = MetricCard("已预约", "clock", accent_token="st-warning")
-        self.card_error = MetricCard("异常", "warning", accent_token="text-secondary")
-        self.card_disk = MetricCard("磁盘剩余", "folder_open", accent_token="text-secondary")
+        self.card_active = MetricCard(
+            "录制中",
+            "record",
+            accent_token="st-live-dot",
+            tooltip="点击查看正在录制的任务（按录制流路数计）",
+        )
+        self.card_pending = MetricCard(
+            "录制队列",
+            "clock",
+            accent_token="st-warning",
+            tooltip="点击查看录制队列（按场次计，与列表行数严格一致）",
+        )
+        self.card_error = MetricCard(
+            "异常",
+            "warning",
+            accent_token="text-secondary",
+            tooltip="点击前往通知页查看异常详情与处理建议",
+        )
+        self.card_disk = MetricCard(
+            "磁盘剩余",
+            "folder_open",
+            accent_token="text-secondary",
+            tooltip="点击查看成片与存储占用",
+        )
 
         for key, card in (
             ("active", self.card_active),
@@ -585,7 +644,8 @@ class MonitorBar(W.QFrame):
         self._collapse_btn = W.QPushButton()
         self._collapse_btn.setObjectName("icon_btn")
         self._collapse_btn.setFixedSize(26, 26)
-        self._collapse_btn.setToolTip("折叠监控条")
+        self._collapse_btn.setToolTip("收起概览")
+        self._collapse_btn.setAccessibleName("收起概览")
         self._collapse_btn.setCursor(C.Qt.PointingHandCursor)
         self._collapse_btn.clicked.connect(lambda: self.set_collapsed(True))
         exp_lay.addWidget(self._collapse_btn, 0, C.Qt.AlignTop)
@@ -600,13 +660,14 @@ class MonitorBar(W.QFrame):
         self._dot_lbl = W.QLabel("●")
         self._dot_lbl.setObjectName("teal")
         col_lay.addWidget(self._dot_lbl)
-        self._summary_lbl = W.QLabel("0 路录制中 · 0 已预约")
+        self._summary_lbl = W.QLabel("0 路录制中 · 0 场队列")
         self._summary_lbl.setObjectName("muted")
         col_lay.addWidget(self._summary_lbl, 1)
         self._expand_btn = W.QPushButton()
         self._expand_btn.setObjectName("icon_btn")
         self._expand_btn.setFixedSize(24, 24)
-        self._expand_btn.setToolTip("展开监控条")
+        self._expand_btn.setToolTip("展开概览")
+        self._expand_btn.setAccessibleName("展开概览")
         self._expand_btn.setCursor(C.Qt.PointingHandCursor)
         self._expand_btn.clicked.connect(lambda: self.set_collapsed(False))
         col_lay.addWidget(self._expand_btn)
@@ -625,14 +686,29 @@ class MonitorBar(W.QFrame):
         *,
         active: int,
         pending: int,
+        pending_jobs: int | None = None,
         errors: int,
         disk_text: str,
     ) -> None:
-        self.card_active.set_value(str(active), danger=False)
-        self.card_pending.set_value(str(pending), danger=False)
-        self.card_error.set_value(str(errors), danger=errors > 0)
+        active_sub = "路流" if active > 0 else ""
+        pending_sub = ""
+        if pending_jobs is not None and pending_jobs > pending:
+            pending_sub = f"场 · {pending_jobs} 路"
+        elif pending > 0:
+            pending_sub = "场"
+        err_sub = "点击排查" if errors > 0 else ""
+
+        self.card_active.set_value(str(active), danger=False, sub_text=active_sub)
+        self.card_pending.set_value(str(pending), danger=False, sub_text=pending_sub)
+        self.card_error.set_value(str(errors), danger=errors > 0, sub_text=err_sub)
         self.card_disk.set_value(disk_text, danger=False)
-        parts = [f"{active} 路录制中", f"{pending} 已预约"]
+
+        pending_part = (
+            f"{pending} 场队列（{pending_jobs} 路）"
+            if pending_jobs is not None and pending_jobs > pending
+            else f"{pending} 场队列"
+        )
+        parts = [f"{active} 路录制中", pending_part]
         if errors > 0:
             parts.append(f"{errors} 异常")
         if disk_text and disk_text != "—":
@@ -647,6 +723,192 @@ class MonitorBar(W.QFrame):
             card.refresh_icons()
         self._collapse_btn.setIcon(icons.icon("chevron_up", 14, color="text-tertiary"))
         self._expand_btn.setIcon(icons.icon("chevron_down", 14, color="text-tertiary"))
+
+
+class InlineBanner(W.QFrame):
+    """Actionable, dismissible top-level alert banner (error/warning/info/success)."""
+
+    dismissed = C.Signal()
+
+    def __init__(self, parent: W.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("inline_banner")
+        self._severity = "info"
+        self.setVisible(False)
+
+        lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 10, 8)
+        lay.setSpacing(10)
+
+        self._icon_lbl = W.QLabel()
+        self._icon_lbl.setFixedSize(18, 18)
+        lay.addWidget(self._icon_lbl, 0, C.Qt.AlignVCenter)
+
+        text_col = W.QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        self._summary_lbl = W.QLabel("")
+        self._summary_lbl.setObjectName("feedback_msg")
+        self._summary_lbl.setTextFormat(C.Qt.PlainText)
+        self._summary_lbl.setWordWrap(True)
+        text_col.addWidget(self._summary_lbl)
+
+        self._suggestion_lbl = W.QLabel("")
+        self._suggestion_lbl.setObjectName("muted")
+        self._suggestion_lbl.setTextFormat(C.Qt.PlainText)
+        self._suggestion_lbl.setWordWrap(True)
+        self._suggestion_lbl.setVisible(False)
+        text_col.addWidget(self._suggestion_lbl)
+        lay.addLayout(text_col, 1)
+
+        self._actions_lay = W.QHBoxLayout()
+        self._actions_lay.setContentsMargins(0, 0, 0, 0)
+        self._actions_lay.setSpacing(6)
+        lay.addLayout(self._actions_lay)
+
+        self._close_btn = W.QPushButton()
+        self._close_btn.setObjectName("icon_btn")
+        self._close_btn.setFixedSize(26, 26)
+        self._close_btn.setToolTip("关闭提示")
+        self._close_btn.setAccessibleName("关闭提示")
+        self._close_btn.setCursor(C.Qt.PointingHandCursor)
+        self._close_btn.clicked.connect(self._on_dismiss)
+        lay.addWidget(self._close_btn, 0, C.Qt.AlignVCenter)
+
+    def _on_dismiss(self, _checked: bool = False) -> None:
+        self.setVisible(False)
+        self.dismissed.emit()
+
+    def set_content(
+        self,
+        severity: str,
+        summary: str,
+        *,
+        suggestion: str = "",
+        tooltip: str = "",
+        actions: Sequence[tuple[str, Callable[..., object]]] = (),
+        dismissible: bool = True,
+    ) -> None:
+        sev = severity if severity in ("info", "warning", "error", "success") else "info"
+        self._severity = sev
+        self.setProperty("severity", sev)
+        self._summary_lbl.setProperty("severity", sev)
+        for w in (self, self._summary_lbl):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+        self._summary_lbl.setText(summary)
+        self._suggestion_lbl.setText(suggestion)
+        self._suggestion_lbl.setVisible(bool(suggestion))
+        self.setToolTip(tooltip)
+
+        while self._actions_lay.count():
+            item = self._actions_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        for text, cb in actions:
+            btn = button(text, cb)
+            self._actions_lay.addWidget(btn)
+
+        self._close_btn.setVisible(dismissible)
+        self.refresh_icons()
+        self.setVisible(True)
+
+    def clear_banner(self) -> None:
+        self.setVisible(False)
+        self._summary_lbl.setText("")
+        self._suggestion_lbl.setText("")
+        self.setToolTip("")
+
+    def summary_text(self) -> str:
+        return self._summary_lbl.text()
+
+    def refresh_icons(self) -> None:
+        icon_map = {
+            "error": ("dismiss_circle", "st-danger"),
+            "warning": ("warning", "st-warning"),
+            "success": ("checkmark_circle", "st-success"),
+            "info": ("info", "st-info"),
+        }
+        icon_name, color = icon_map.get(self._severity, ("info", "st-info"))
+        self._icon_lbl.setPixmap(icons.pixmap(icon_name, 16, color=color))
+        self._close_btn.setIcon(icons.icon("dismiss", 14, color="text-secondary"))
+
+
+class FieldFeedbackLabel(W.QWidget):
+    """Severity-graded inline form feedback widget (info/warning/error/success)."""
+
+    def __init__(self, parent: W.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._severity = "info"
+        lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(6)
+
+        self._icon_lbl = W.QLabel()
+        self._icon_lbl.setFixedSize(16, 16)
+        self._icon_lbl.setVisible(False)
+        lay.addWidget(self._icon_lbl, 0, C.Qt.AlignTop)
+
+        self._text_lbl = W.QLabel("")
+        self._text_lbl.setObjectName("feedback_msg")
+        self._text_lbl.setTextFormat(C.Qt.PlainText)
+        self._text_lbl.setWordWrap(True)
+        self._text_lbl.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        lay.addWidget(self._text_lbl, 1)
+
+    def set_feedback(
+        self,
+        text: str,
+        severity: str = "info",
+        *,
+        tooltip: str = "",
+    ) -> None:
+        sev = severity if severity in ("info", "warning", "error", "success") else "info"
+        self._severity = sev
+        self._text_lbl.setProperty("severity", sev)
+        self._text_lbl.style().unpolish(self._text_lbl)
+        self._text_lbl.style().polish(self._text_lbl)
+        self._text_lbl.setText(text)
+        self._text_lbl.setToolTip(tooltip)
+        self.setToolTip(tooltip)
+        if text:
+            icon_map = {
+                "error": ("dismiss_circle", "st-danger"),
+                "warning": ("warning", "st-warning"),
+                "success": ("checkmark_circle", "st-success"),
+                "info": ("info", "st-info"),
+            }
+            icon_name, color = icon_map[sev]
+            self._icon_lbl.setPixmap(icons.pixmap(icon_name, 15, color=color))
+            self._icon_lbl.setVisible(True)
+        else:
+            self._icon_lbl.setVisible(False)
+
+    def clear_feedback(self) -> None:
+        self.set_feedback("", "info", tooltip="")
+
+    def severity(self) -> str:
+        return self._severity
+
+    # QLabel-compatible accessors for existing tests/callers
+    def text(self) -> str:
+        return self._text_lbl.text()
+
+    def setText(self, text: str) -> None:
+        self.set_feedback(text, self._severity)
+
+
+def set_field_invalid(widget: W.QWidget | None, invalid: bool) -> None:
+    """Highlight or clear an invalid form input using the theme's [invalid=true] rule."""
+    if widget is None:
+        return
+    widget.setProperty("invalid", "true" if invalid else "false")
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    if invalid:
+        widget.setFocus()
 
 
 class EmptyStateWidget(W.QWidget):
@@ -780,18 +1042,47 @@ def apply_dialog_shadow(dialog: W.QDialog) -> None:
         pass
 
 
+def _screen_max_dialog_height(parent: W.QWidget | None = None) -> int:
+    screen = None
+    if parent is not None:
+        try:
+            screen = parent.screen()
+        except Exception:
+            screen = None
+    if screen is None:
+        app = G.QGuiApplication.instance()
+        if app is not None:
+            screen = app.primaryScreen()
+    if screen is not None:
+        avail_h = int(screen.availableGeometry().height())
+        if avail_h > 300:
+            return min(MAX_DIALOG_HEIGHT, max(360, avail_h - 48))
+    return MAX_DIALOG_HEIGHT
+
+
 def build_dialog_chrome(
     dlg: W.QDialog,
     title_text: str,
     *,
     min_width: int = 520,
     min_height: int = 0,
+    preset: str | None = None,
 ) -> tuple[W.QVBoxLayout, W.QHBoxLayout]:
-    """Apply Fluent 3 dialog skeleton: 56px header + body + 64px footer."""
+    """Apply Fluent 3 dialog skeleton with unified grid sizing & screen-height clamping."""
     dlg.setWindowTitle(title_text)
-    dlg.setMinimumWidth(min_width)
-    if min_height:
-        dlg.setMinimumHeight(min_height)
+    max_h = _screen_max_dialog_height(dlg.parentWidget())
+    if preset and preset in DIALOG_SIZE_PRESETS:
+        pw, ph = DIALOG_SIZE_PRESETS[preset]
+        target_w = max(min_width, pw)
+        target_h = min(max_h, max(min_height, ph))
+        dlg.setMinimumWidth(min(target_w, 640))
+        dlg.setMinimumHeight(min(target_h, max_h))
+        dlg.resize(target_w, target_h)
+    else:
+        dlg.setMinimumWidth(min_width)
+        if min_height:
+            dlg.setMinimumHeight(min(min_height, max_h))
+    dlg.setMaximumHeight(max_h)
     apply_dialog_shadow(dlg)
 
     outer = W.QVBoxLayout(dlg)
@@ -812,7 +1103,8 @@ def build_dialog_chrome(
     close_btn.setObjectName("icon_btn")
     close_btn.setFixedSize(30, 30)
     close_btn.setIcon(icons.icon("dismiss", 16, color="text-secondary"))
-    close_btn.setToolTip("关闭")
+    close_btn.setToolTip("关闭（Esc）")
+    close_btn.setAccessibleName("关闭")
     close_btn.setCursor(C.Qt.PointingHandCursor)
     close_btn.setAutoDefault(False)
     close_btn.setDefault(False)
@@ -835,6 +1127,99 @@ def build_dialog_chrome(
     outer.addWidget(footer)
 
     return body_lay, f_lay
+
+
+def build_message_dialog(
+    parent: W.QWidget | None,
+    title: str,
+    text: str,
+    *,
+    severity: str = "info",
+    confirm_text: str = "确定",
+    cancel_text: str = "",
+    danger: bool = False,
+) -> W.QDialog:
+    """Build a localized Fluent 3 alert/confirm dialog (zero native QMessageBox)."""
+    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    dlg.setObjectName("fluent_message_dialog")
+    body_lay, footer_lay = build_dialog_chrome(dlg, title, min_width=420, min_height=0)
+
+    row = W.QHBoxLayout()
+    row.setSpacing(12)
+    icon_map = {
+        "error": ("dismiss_circle", "st-danger"),
+        "warning": ("warning", "st-warning"),
+        "question": ("question_circle", "st-info"),
+        "info": ("info", "st-info"),
+    }
+    icon_name, color = icon_map.get(severity, ("info", "st-info"))
+    icon_lbl = W.QLabel()
+    icon_lbl.setFixedSize(24, 24)
+    icon_lbl.setPixmap(icons.pixmap(icon_name, 22, color=color))
+    row.addWidget(icon_lbl, 0, C.Qt.AlignTop)
+
+    msg_lbl = label(text, "", wrap=True)
+    msg_lbl.setObjectName("fluent_message_text")
+    row.addWidget(msg_lbl, 1)
+    body_lay.addLayout(row)
+
+    footer_lay.addStretch()
+    cancel_btn: W.QPushButton | None = None
+    if cancel_text:
+        cancel_btn = button(cancel_text, dlg.reject)
+        cancel_btn.setObjectName("fluent_cancel_btn")
+        footer_lay.addWidget(cancel_btn)
+    ok_role = "danger" if danger else "primary"
+    ok_btn = button(confirm_text, dlg.accept, ok_role)
+    ok_btn.setObjectName(ok_role)
+    if danger and cancel_btn is not None:
+        cancel_btn.setDefault(True)
+    else:
+        ok_btn.setDefault(True)
+    footer_lay.addWidget(ok_btn)
+
+    dlg.message_lbl = msg_lbl  # type: ignore[attr-defined]
+    dlg.ok_btn = ok_btn  # type: ignore[attr-defined]
+    dlg.cancel_btn = cancel_btn  # type: ignore[attr-defined]
+    return dlg
+
+
+def build_input_dialog(
+    parent: W.QWidget | None,
+    title: str,
+    prompt: str,
+    *,
+    initial_text: str = "",
+    placeholder: str = "",
+    confirm_text: str = "保存",
+    cancel_text: str = "取消",
+) -> W.QDialog:
+    """Build a localized Fluent 3 single-line text input dialog (zero native QInputDialog)."""
+    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    dlg.setObjectName("fluent_input_dialog")
+    body_lay, footer_lay = build_dialog_chrome(dlg, title, min_width=440, min_height=0)
+
+    body_lay.addWidget(label(prompt, "muted", wrap=True))
+    text_edit = W.QLineEdit(initial_text)
+    text_edit.setObjectName("fluent_input_edit")
+    if placeholder:
+        text_edit.setPlaceholderText(placeholder)
+    body_lay.addWidget(text_edit)
+
+    footer_lay.addStretch()
+    cancel_btn = button(cancel_text, dlg.reject)
+    footer_lay.addWidget(cancel_btn)
+    ok_btn = button(confirm_text, dlg.accept, "primary")
+    ok_btn.setDefault(True)
+    text_edit.returnPressed.connect(dlg.accept)
+    footer_lay.addWidget(ok_btn)
+
+    dlg.text_edit = text_edit  # type: ignore[attr-defined]
+    dlg.ok_btn = ok_btn  # type: ignore[attr-defined]
+    dlg.cancel_btn = cancel_btn  # type: ignore[attr-defined]
+    return dlg
 
 
 def add_password_toggle(edit: W.QLineEdit) -> None:

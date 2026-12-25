@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import stat
 import threading
 import time
@@ -82,6 +85,7 @@ __all__ = [
     "QUALITY_CHOICES",
     "RUNTIME_PRESETS_S",
     "StorageError",
+    "UserError",
     "VALID_CONTAINERS",
     "VALID_GRADES",
     "VALID_JOB_STATES",
@@ -90,10 +94,227 @@ __all__ = [
     "describe_credential_error",
     "format_bytes",
     "grade_display_label",
+    "humanize_error",
     "move_to_recycle_bin",
     "parse_auth_input",
     "redact_error",
 ]
+
+
+@dataclass(frozen=True)
+class UserError:
+    """Localized, secret-free, actionable user error representation."""
+
+    summary: str
+    suggestion: str
+    code: str
+    detail: str = ""
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "summary": self.summary,
+            "suggestion": self.suggestion,
+            "code": self.code,
+            "detail": self.detail,
+        }
+
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([1-5][0-9]{2})\b", re.IGNORECASE)
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z_]{3,}|[A-Za-z0-9_-]{8,}|\[REDACTED\]|\[USERINFO_REDACTED\]")
+
+
+def humanize_error(exc_or_msg: object) -> UserError:
+    """Translate raw exceptions or error strings into redacted, actionable Chinese text."""
+    detail = redact_error(exc_or_msg, limit=300)
+    low = detail.casefold()
+
+    if isinstance(exc_or_msg, CredentialError):
+        return UserError(
+            summary=describe_credential_error(exc_or_msg),
+            suggestion="请打开「账号接入」重新导入或刷新凭据。",
+            code=f"AUTH_{exc_or_msg.kind.name}",
+            detail=detail,
+        )
+
+    if (
+        isinstance(exc_or_msg, sqlite3.OperationalError)
+        or "readonly database" in low
+        or "attempt to write a readonly" in low
+    ):
+        if "readonly" in low:
+            return UserError(
+                summary="本地记录暂时无法写入（文件只读或被占用）",
+                suggestion="请确认没有重复开启程序，并打开「环境自检」检查数据目录权限。",
+                code="DB_READONLY",
+                detail=detail,
+            )
+        if "locked" in low or "busy" in low:
+            return UserError(
+                summary="本地记录正忙，请稍后重试",
+                suggestion="若持续出现，请关闭其他录制实例后重试。",
+                code="DB_LOCKED",
+                detail=detail,
+            )
+        return UserError(
+            summary="本地记录读写异常",
+            suggestion="请打开「环境自检」查看诊断建议并重试。",
+            code="DB_ERROR",
+            detail=detail,
+        )
+
+    if isinstance(exc_or_msg, sqlite3.IntegrityError) or "constraint failed" in low:
+        return UserError(
+            summary="本地记录存在冲突或重复项",
+            suggestion="请刷新列表后重试，无需重复添加相同任务。",
+            code="DB_CONFLICT",
+            detail=detail,
+        )
+
+    if any(kw in low for kw in ("malformed", "corrupt", "not a database")):
+        return UserError(
+            summary="本地记录文件异常或已损坏",
+            suggestion="请打开「环境自检」复制排障报告，或检查磁盘状态。",
+            code="DB_CORRUPT",
+            detail=detail,
+        )
+
+    if isinstance(exc_or_msg, sqlite3.DatabaseError):
+        return UserError(
+            summary="本地记录读写异常",
+            suggestion="请打开「环境自检」查看诊断建议并重试。",
+            code="DB_ERROR",
+            detail=detail,
+        )
+
+    if "invalid episode url port" in low or "invalid episode reference" in low:
+        return UserError(
+            summary="场次号或链接格式无效",
+            suggestion="请输入纯数字场次号、natslive.jp/episodes/ 链接或完整 GID。",
+            code="INVALID_REF",
+            detail=detail,
+        )
+
+    if "unbound_episode" in low or "episode not found" in low:
+        return UserError(
+            summary="未找到对应场次或无访问权限",
+            suggestion="请核对场次号是否正确，或确认当前账号已登录。",
+            code="EPISODE_NOT_FOUND",
+            detail=detail,
+        )
+
+    if "archive_not_ready" in low:
+        return UserError(
+            summary="该场次回放暂未上架",
+            suggestion="请稍后重试，或保持任务排队等待系统自动补录。",
+            code="ARCHIVE_NOT_READY",
+            detail=detail,
+        )
+
+    if "job_running" in low:
+        return UserError(
+            summary="该任务正在录制中，暂不可执行此操作",
+            suggestion="请先停止录制后再试。",
+            code="JOB_RUNNING",
+            detail=detail,
+        )
+
+    if "offline_mode" in low:
+        return UserError(
+            summary="当前为离线预览模式，无法执行联网或写入操作",
+            suggestion="正常启动应用后即可使用完整功能。",
+            code="OFFLINE_MODE",
+            detail=detail,
+        )
+
+    if "proxy" in low and ("socks" in low or "scheme" in low or "invalid" in low):
+        return UserError(
+            summary="代理地址配置无效",
+            suggestion="仅支持 HTTP / HTTPS 代理，请检查系统环境变量设置。",
+            code="PROXY_CONFIG",
+            detail=detail,
+        )
+
+    http_m = _HTTP_STATUS_RE.search(detail)
+    if http_m:
+        code_num = int(http_m.group(1))
+        if code_num in (401, 403):
+            return UserError(
+                summary=f"账号认证未通过（HTTP {code_num}）",
+                suggestion="请打开「账号接入」重新导入有效凭据。",
+                code=f"HTTP_{code_num}",
+                detail=detail,
+            )
+        if code_num == 429:
+            return UserError(
+                summary="请求过于频繁，已被服务端限流（HTTP 429）",
+                suggestion="请等待 1 分钟后再试。",
+                code="HTTP_429",
+                detail=detail,
+            )
+        if code_num >= 500:
+            return UserError(
+                summary=f"服务暂时繁忙或不可达（HTTP {code_num}）",
+                suggestion="请稍后点击重试，或检查网络与代理设置。",
+                code=f"HTTP_{code_num}",
+                detail=detail,
+            )
+        return UserError(
+            summary=f"请求未被服务接受（HTTP {code_num}）",
+            suggestion="请稍后重试；如持续失败，请打开「环境自检」导出排障报告。",
+            code=f"HTTP_{code_num}",
+            detail=detail,
+        )
+
+    if (
+        isinstance(exc_or_msg, (TimeoutError, ConnectionError))
+        or any(
+            kw in low
+            for kw in (
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection refused",
+                "name or service not known",
+                "getaddrinfo failed",
+                "network is unreachable",
+                "schedule_query_failed",
+            )
+        )
+    ):
+        return UserError(
+            summary="网络连接异常或服务响应超时",
+            suggestion="请检查网络连接与代理设置后点击重试。",
+            code="NET_ERROR",
+            detail=detail,
+        )
+
+    if isinstance(exc_or_msg, (PermissionError, StorageError)) or "permission denied" in low:
+        return UserError(
+            summary="文件或目录访问权限不足",
+            suggestion="请检查成片保存目录权限及磁盘剩余空间。",
+            code="STORAGE_ERROR",
+            detail=detail,
+        )
+
+    if (
+        any("\u4e00" <= ch <= "\u9fff" for ch in detail)
+        and len(detail) <= 80
+        and _ASCII_TOKEN_RE.search(detail) is None
+        and not any(ch in detail for ch in ("=", ":", "@", "/", "\\"))
+    ):
+        return UserError(
+            summary=detail,
+            suggestion="请核对输入内容后重试。",
+            code="OP_ERROR",
+            detail=detail,
+        )
+
+    return UserError(
+        summary="操作未能完成，请稍后重试",
+        suggestion="如问题持续出现，请打开「环境自检」复制排障报告。",
+        code=type(exc_or_msg).__name__.upper() if isinstance(exc_or_msg, BaseException) else "UNKNOWN_ERROR",
+        detail=detail,
+    )
 
 
 def format_bytes(num_bytes: int | None) -> str:
@@ -468,13 +689,14 @@ class DesktopBackend:
                 orch.sync_schedule(enrich_public=enrich_public)
             except Exception as exc:
                 error_text = redact_error(exc)
+                user_err = humanize_error(exc)
                 with self._state_lock:
                     closing = self._closing
                 if not closing:
                     self.log.warning("background schedule sync failed: %s", error_text)
                     try:
                         notice_title = "刷新节目表失败"
-                        notice_body = f"获取节目表时发生异常：{error_text}"
+                        notice_body = f"{user_err.summary}。{user_err.suggestion}（{user_err.code}）"
                         recent = self.db.list_notices(limit=1)
                         is_dup = bool(
                             recent
@@ -646,6 +868,7 @@ class DesktopBackend:
             "auth_acl_warn": bool(auth_info.get("file_broad") or auth_info.get("dir_broad")),
             "syncing": syncing,
             "sync_error": sync_error,
+            "sync_error_user": humanize_error(sync_error).as_dict() if sync_error else None,
             "last_sync_at": last_sync_at,
         }
 

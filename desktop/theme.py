@@ -50,9 +50,9 @@ TOKENS: dict[str, dict[str, str]] = {
         "stroke-strong": "#C6CFD6",
         # Text
         "text-primary": "#111B22",
-        "text-secondary": "#4A5B67",
-        "text-tertiary": "#5C6B76",
-        "text-disabled": "#A3B0B9",
+        "text-secondary": "#42525E",
+        "text-tertiary": "#4E5D68",
+        "text-disabled": "#66747F",
         "text-on-brand": "#FFFFFF",
         # Switch: thumb stays light in both states; the track carries the state.
         "switch-thumb": "#FFFFFF",
@@ -84,15 +84,15 @@ TOKENS: dict[str, dict[str, str]] = {
         "bg-control": "#262F37",
         "bg-control-hover": "#2E3841",
         "bg-control-pressed": "#36414B",
-        "bg-selected": "#12312F",
+        "bg-selected": "#153A37",
         "stroke-subtle": "#252E36",
         "stroke-default": "#2F3A43",
         "stroke-strong": "#43505B",
         # Text
-        "text-primary": "#E9EFF3",
-        "text-secondary": "#A6B6C1",
-        "text-tertiary": "#8A99A3",
-        "text-disabled": "#55626C",
+        "text-primary": "#EDF2F6",
+        "text-secondary": "#B6C5D0",
+        "text-tertiary": "#A4B4C0",
+        "text-disabled": "#8494A0",
         "text-on-brand": "#04211F",
         # Switch: thumb stays light in both states; the track carries the state.
         "switch-thumb": "#FFFFFF",
@@ -100,11 +100,11 @@ TOKENS: dict[str, dict[str, str]] = {
         "brand": "#3CC9BC",
         "brand-hover": "#55D6CA",
         "brand-pressed": "#2FB3A7",
-        "brand-tint": "#12312F",
+        "brand-tint": "#153A37",
         # Status
         "st-live": "#3CC9BC",
-        "st-live-tint": "#12312F",
-        "st-live-dot": "#FF6B7D",
+        "st-live-tint": "#153A37",
+        "st-live-dot": "#FF7B8B",
         "st-success": "#5BD69A",
         "st-success-tint": "#12301F",
         "st-warning": "#F0B44C",
@@ -297,12 +297,15 @@ QFrame#card, QFrame#metric_card, QFrame#task_card {{
     border-radius: {r_card}px;
 }}
 QFrame#metric_card:hover {{
-    border-color: {t["stroke-strong"]};
+    border-color: {t["brand"]};
     background: {t["bg-layer-alt"]};
 }}
 QFrame#metric_card[danger="true"] {{
     border: 1px solid {t["st-danger"]};
     background: {t["st-danger-tint"]};
+}}
+QFrame#metric_card[danger="true"]:hover {{
+    border: 1.5px solid {t["st-danger"]};
 }}
 QFrame#info_banner {{
     background: {t["st-info-tint"]};
@@ -312,6 +315,59 @@ QFrame#info_banner {{
 QFrame#info_banner[accent="brand"] {{
     background: {t["brand-tint"]};
     border: 1px solid {t["stroke-default"]};
+}}
+QFrame#inline_banner {{
+    background: {t["st-info-tint"]};
+    border: 1px solid {t["stroke-default"]};
+    border-radius: {r_card}px;
+}}
+QFrame#inline_banner[severity="error"] {{
+    background: {t["st-danger-tint"]};
+    border: 1px solid {t["st-danger"]};
+}}
+QFrame#inline_banner[severity="warning"] {{
+    background: {t["st-warning-tint"]};
+    border: 1px solid {t["st-warning"]};
+}}
+QFrame#inline_banner[severity="success"] {{
+    background: {t["st-success-tint"]};
+    border: 1px solid {t["st-success"]};
+}}
+QFrame#inline_banner[severity="info"] {{
+    background: {t["st-info-tint"]};
+    border: 1px solid {t["stroke-strong"]};
+}}
+QLabel#feedback_msg {{
+    font-size: 12px;
+    color: {t["text-secondary"]};
+}}
+QLabel#feedback_msg[severity="error"] {{
+    color: {t["st-danger"]};
+    font-weight: 600;
+}}
+QLabel#feedback_msg[severity="warning"] {{
+    color: {t["st-warning"]};
+    font-weight: 600;
+}}
+QLabel#feedback_msg[severity="success"] {{
+    color: {t["st-success"]};
+    font-weight: 600;
+}}
+QLabel#feedback_msg[severity="info"] {{
+    color: {t["st-info"]};
+}}
+QLabel#info_hint {{
+    background: {t["st-info-tint"]};
+    border: 1px solid {t["stroke-subtle"]};
+    border-radius: {r_ctrl}px;
+    color: {t["st-info"]};
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QLabel#metric_sub {{
+    font-size: 11px;
+    color: {t["text-tertiary"]};
 }}
 QFrame#advanced_panel {{
     background: {t["bg-layer-alt"]};
@@ -497,6 +553,26 @@ QPushButton#danger:disabled {{
     border-color: {t["stroke-subtle"]};
 }}
 
+QPushButton#subtle_danger {{
+    background: transparent;
+    border: 1px solid {t["stroke-default"]};
+    color: {t["st-danger"]};
+    font-weight: 500;
+}}
+QPushButton#subtle_danger:hover {{
+    background: {t["st-danger-tint"]};
+    border-color: {t["st-danger"]};
+}}
+QPushButton#subtle_danger:pressed {{
+    background: {t["st-danger"]};
+    color: {t["text-on-brand"]};
+}}
+QPushButton#subtle_danger:disabled {{
+    background: transparent;
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+
 QPushButton#tab {{
     background: transparent;
     border: 1px solid transparent;
@@ -568,7 +644,7 @@ QPushButton#nav_item:checked {{
 
 QPushButton#icon_btn {{
     background: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: {r_ctrl}px;
     padding: 4px;
     min-height: 20px;
@@ -577,6 +653,14 @@ QPushButton#icon_btn {{
 QPushButton#icon_btn:hover {{
     background: {t["bg-control-hover"]};
 }}
+QPushButton#icon_btn:disabled {{
+    background: transparent;
+    color: {t["text-disabled"]};
+}}
+QPushButton#icon_btn[alert="true"] {{
+    background: {t["st-danger-tint"]};
+    border: 1px solid {t["st-danger"]};
+}}
 
 /* Inputs, Combos, SpinBoxes */
 QLineEdit, QComboBox, QSpinBox {{
@@ -584,8 +668,8 @@ QLineEdit, QComboBox, QSpinBox {{
     background: {t["bg-control"]};
     color: {t["text-primary"]};
     border-radius: {r_ctrl}px;
-    min-height: 20px;
-    padding: 5px 10px;
+    min-height: 22px;
+    padding: 5px 12px;
     selection-background-color: {t["brand"]};
     selection-color: {t["text-on-brand"]};
 }}
@@ -595,6 +679,12 @@ QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
     border: 2px solid {t["brand"]};
+    padding: 4px 11px;
+    background: {t["bg-control"]};
+}}
+QLineEdit[invalid="true"], QComboBox[invalid="true"], QSpinBox[invalid="true"], QPlainTextEdit[invalid="true"] {{
+    border: 2px solid {t["st-danger"]};
+    padding: 4px 11px;
     background: {t["bg-control"]};
 }}
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
@@ -603,7 +693,12 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
     border-color: {t["stroke-subtle"]};
 }}
 QSpinBox {{
-    padding-right: 26px;
+    padding-left: 12px;
+    padding-right: 28px;
+}}
+QSpinBox:focus {{
+    padding-left: 11px;
+    padding-right: 27px;
 }}
 QSpinBox::up-button {{
     subcontrol-origin: border;
@@ -729,8 +824,10 @@ QHeaderView::section {{
 }}
 QSplitter::handle {{
     background: transparent;
+    width: 10px;
+    height: 10px;
 }}
-QTextEdit {{
+QTextEdit, QPlainTextEdit {{
     border: 1px solid {t["stroke-subtle"]};
     border-radius: {r_ctrl}px;
     background: {t["bg-layer-alt"]};
@@ -783,12 +880,12 @@ QMessageBox QPushButton {{
 /* Scrollbars */
 QScrollBar:vertical {{
     background: transparent;
-    width: 8px;
+    width: 6px;
     margin: 2px 0;
 }}
 QScrollBar::handle:vertical {{
     background: {t["stroke-strong"]};
-    border-radius: 4px;
+    border-radius: 3px;
     min-height: 28px;
 }}
 QScrollBar::handle:vertical:hover {{
@@ -801,12 +898,12 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 }}
 QScrollBar:horizontal {{
     background: transparent;
-    height: 8px;
+    height: 6px;
     margin: 0 2px;
 }}
 QScrollBar::handle:horizontal {{
     background: {t["stroke-strong"]};
-    border-radius: 4px;
+    border-radius: 3px;
     min-width: 28px;
 }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,

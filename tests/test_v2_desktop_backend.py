@@ -100,6 +100,7 @@ class DesktopBackendTests(unittest.TestCase):
                     "auth_acl_warn",
                     "syncing",
                     "sync_error",
+                    "sync_error_user",
                     "last_sync_at",
                 }
                 self.assertEqual(set(snap.keys()), expected_keys)
@@ -577,10 +578,13 @@ class DesktopBackendTests(unittest.TestCase):
                     time.sleep(0.02)
                 snap = backend.snapshot()
                 self.assertIn("HTTP 400 test failure", snap["sync_error"])
+                self.assertIsNotNone(snap["sync_error_user"])
+                self.assertEqual(snap["sync_error_user"]["code"], "HTTP_400")
                 notices = snap["notices"]
                 self.assertEqual(len(notices), 1)
                 self.assertEqual(notices[0]["title"], "刷新节目表失败")
-                self.assertIn("HTTP 400 test failure", notices[0]["body"])
+                self.assertIn("HTTP 400", notices[0]["body"])
+                self.assertIn("HTTP_400", notices[0]["body"])
 
                 # Second identical error should not duplicate unread notice.
                 self.assertTrue(backend.refresh_schedule_async())
@@ -590,6 +594,55 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertEqual(len(backend.snapshot()["notices"]), 1)
             finally:
                 backend.shutdown()
+
+    def test_humanize_error_maps_sqlite_http_and_redacts_secrets(self):
+        import sqlite3
+        from desktop.services import humanize_error
+
+        u_ro = humanize_error(sqlite3.OperationalError("attempt to write a readonly database"))
+        self.assertEqual(u_ro.code, "DB_READONLY")
+        self.assertNotIn("attempt to write", u_ro.summary)
+        self.assertIn("无法写入", u_ro.summary)
+        self.assertTrue(bool(u_ro.suggestion))
+
+        u_http = humanize_error("HTTP 502 upstream gateway error")
+        self.assertEqual(u_http.code, "HTTP_502")
+        self.assertIn("502", u_http.summary)
+
+        u_ref = humanize_error(ValueError("invalid episode reference"))
+        self.assertEqual(u_ref.code, "INVALID_REF")
+        self.assertIn("格式无效", u_ref.summary)
+
+        u_sec = humanize_error(
+            RuntimeError("https://user:TOP_SECRET@example.com/a?token=SECRET_999 boom")
+        )
+        self.assertNotIn("TOP_SECRET", u_sec.summary)
+        self.assertNotIn("SECRET_999", u_sec.summary)
+        self.assertNotIn("TOP_SECRET", u_sec.detail)
+        self.assertNotIn("SECRET_999", u_sec.detail)
+
+        # Bare tokens / Chinese-delimited secrets / [REDACTED] must never leak into summary
+        u_bare = humanize_error("保存失败，凭据 " + "aB3" * 20 + " 无效")
+        self.assertNotIn("aB3aB3", u_bare.summary)
+        u_cn_tok = humanize_error("读取异常 refresh_token值 ABCdef1234567890xyz 被拒绝")
+        self.assertNotIn("ABCdef1234567890xyz", u_cn_tok.summary)
+        self.assertNotIn("refresh_token", u_cn_tok.summary)
+        u_red = humanize_error("凭据解析失败 password:SUPERPW123")
+        self.assertNotIn("password", u_red.summary)
+        self.assertNotIn("REDACTED", u_red.summary)
+        self.assertNotIn("SUPERPW123", u_red.summary)
+        # Pure Chinese validator message without ASCII tokens is preserved
+        u_pure = humanize_error(ValueError("成片保存目录必须为绝对路径"))
+        self.assertEqual(u_pure.summary, "成片保存目录必须为绝对路径")
+
+        # IntegrityError maps to DB_CONFLICT (not DB_CORRUPT); malformed maps to DB_CORRUPT
+        u_int = humanize_error(sqlite3.IntegrityError("UNIQUE constraint failed: jobs.eid"))
+        self.assertEqual(u_int.code, "DB_CONFLICT")
+        self.assertNotIn("损坏", u_int.summary)
+        u_cor = humanize_error(sqlite3.DatabaseError("database disk image is malformed"))
+        self.assertEqual(u_cor.code, "DB_CORRUPT")
+        u_data = humanize_error(sqlite3.DataError("string or blob too big"))
+        self.assertEqual(u_data.code, "DB_ERROR")
 
     def test_toggle_star_episode_persistence_sync_and_closed_guard(self):
         with tempfile.TemporaryDirectory() as tmp:

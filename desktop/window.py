@@ -72,6 +72,21 @@ def _is_past_episode(ep: dict, now_ts: int) -> bool:
         return False
 
 
+_QUEUE_JOB_STATES: tuple[str, ...] = ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
+
+
+def _notice_stable_key(payload: dict | None) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    nid = payload.get("notice_id")
+    if nid:
+        return f"nid:{nid}"
+    row_id = payload.get("id")
+    if row_id is not None:
+        return f"id:{row_id}"
+    return ""
+
+
 def _format_notice_local_time(value: object, *, short: bool = False) -> str:
     if value is None or value == "":
         return ""
@@ -102,7 +117,7 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
         running_modes = {str(j.get("mode") or "") for j in jobs if j.get("state") == "RUNNING"}
         return "补录中" if running_modes == {"vod"} else "录制中"
     if ep.get("is_live") and "BOOKED" in states:
-        return "直播中 · 已预约"
+        return "直播中 · 等待启动"
     if ep.get("is_live"):
         return "直播中"
     if "HEALING_WAIT" in states:
@@ -147,6 +162,14 @@ class Window(W.QMainWindow):
         self._rows: list[tuple[str, dict]] = []
         self._quitting = False
         self._shutdown_done = False
+        self._banner_sync_error: str = ""
+        self._dismissed_sync_error: str = ""
+        self._last_sync_at: float | None = None
+        self._is_syncing: bool = False
+        self._sort_desc: dict[str, bool] = {"schedule": False, "past": True, "booked": False}
+        self._status_timer = C.QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._restore_baseline_status)
 
         # Live watch server state (used by watch_bridge)
         self._watch_lock = threading.Lock()
@@ -221,7 +244,7 @@ class Window(W.QMainWindow):
         for tab_key, label_text in (
             ("schedule", "节目表"),
             ("past", "过往回放"),
-            ("booked", "已预约"),
+            ("booked", "录制队列"),
             ("library", "成片库"),
             ("notices", "通知"),
         ):
@@ -238,23 +261,31 @@ class Window(W.QMainWindow):
         ab_lay.addStretch()
 
         self.auth_btn = widgets.button("待接入账号", self._open_auth_dialog, "auth_pill")
+        if self.offline:
+            self.auth_btn.setVisible(False)
         ab_lay.addWidget(self.auth_btn)
 
         self.diag_btn = W.QPushButton()
         self.diag_btn.setObjectName("icon_btn")
         self.diag_btn.setFixedSize(32, 32)
-        self.diag_btn.setToolTip("环境自检")
+        self.diag_btn.setToolTip(
+            "环境自检（离线预览模式下不可用）" if self.offline else "环境自检"
+        )
         self.diag_btn.setAccessibleName("环境自检")
         self.diag_btn.setCursor(C.Qt.PointingHandCursor)
+        self.diag_btn.setEnabled(not self.offline)
         self.diag_btn.clicked.connect(self._open_diagnostics_dialog)
         ab_lay.addWidget(self.diag_btn)
 
         self.library_btn = W.QPushButton()
         self.library_btn.setObjectName("icon_btn")
         self.library_btn.setFixedSize(32, 32)
-        self.library_btn.setToolTip("成片与存储")
+        self.library_btn.setToolTip(
+            "成片与存储（离线预览模式下不可用）" if self.offline else "成片与存储"
+        )
         self.library_btn.setAccessibleName("成片与存储")
         self.library_btn.setCursor(C.Qt.PointingHandCursor)
+        self.library_btn.setEnabled(not self.offline)
         self.library_btn.clicked.connect(self._open_library_dialog)
         ab_lay.addWidget(self.library_btn)
 
@@ -271,6 +302,7 @@ class Window(W.QMainWindow):
         self.theme_btn.setObjectName("icon_btn")
         self.theme_btn.setFixedSize(32, 32)
         self.theme_btn.setToolTip("切换亮色 / 深色主题")
+        self.theme_btn.setAccessibleName("切换主题")
         self.theme_btn.setCursor(C.Qt.PointingHandCursor)
         self.theme_btn.clicked.connect(self._toggle_theme)
         ab_lay.addWidget(self.theme_btn)
@@ -281,6 +313,11 @@ class Window(W.QMainWindow):
         self.monitor_bar.card_clicked.connect(self._on_monitor_card_clicked)
         outer.addWidget(self.monitor_bar)
 
+        # Persistent actionable error/alert banner (P0-2)
+        self.alert_banner = widgets.InlineBanner()
+        self.alert_banner.dismissed.connect(self._on_alert_banner_dismissed)
+        outer.addWidget(self.alert_banner)
+
         # Active streams quick-jump strip
         self.active_streams_bar = W.QFrame()
         self.active_streams_bar.setObjectName("info_banner")
@@ -290,7 +327,7 @@ class Window(W.QMainWindow):
         self.active_streams_bar.setVisible(False)
         outer.addWidget(self.active_streams_bar)
 
-        # Toolbar
+        # Toolbar (context-driven per tab, P1-5)
         toolbar = W.QFrame()
         toolbar.setObjectName("toolbar")
         tb_lay = W.QHBoxLayout(toolbar)
@@ -321,23 +358,41 @@ class Window(W.QMainWindow):
         self.mark_read_btn = widgets.button("全部已读", self._mark_all_read)
         tb_lay.addWidget(self.mark_read_btn)
 
+        self.open_library_root_btn = widgets.button("成片与存储", self._open_library_dialog)
+        self.open_library_root_btn.setEnabled(not self.offline)
+        self.open_library_root_btn.setToolTip(
+            "成片与存储（离线预览模式下不可用）" if self.offline else "打开成片与存储管理"
+        )
+        self.open_library_root_btn.setVisible(False)
+        tb_lay.addWidget(self.open_library_root_btn)
+
         self.refresh_btn = W.QPushButton()
         self.refresh_btn.setObjectName("icon_btn")
         self.refresh_btn.setFixedSize(32, 32)
-        self.refresh_btn.setToolTip("刷新节目表")
+        self.refresh_btn.setToolTip(
+            "刷新节目表（离线预览模式下不可用）" if self.offline else "刷新节目表（F5）"
+        )
         self.refresh_btn.setAccessibleName("刷新节目表")
         self.refresh_btn.setCursor(C.Qt.PointingHandCursor)
+        self.refresh_btn.setEnabled(not self.offline)
         self.refresh_btn.clicked.connect(self._refresh_schedule)
         tb_lay.addWidget(self.refresh_btn)
 
-        self.add_btn = widgets.button("添加", self._open_add_episode_dialog, "primary")
-        self.add_btn.setToolTip("按场次号 / 链接 / GID 添加场次")
+        # Secondary button so only the Inspector's contextual action holds the single solid green Primary CTA.
+        self.add_btn = widgets.button("添加", self._open_add_episode_dialog)
+        self.add_btn.setToolTip(
+            "按场次号添加（离线预览模式下不可用）"
+            if self.offline
+            else "按场次号 / 链接 / GID 添加场次"
+        )
+        self.add_btn.setEnabled(not self.offline)
         tb_lay.addWidget(self.add_btn)
         outer.addWidget(toolbar)
 
         # Main Splitter: Left Table + Right Inspector
         splitter = W.QSplitter(C.Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
 
         left_sheet = W.QFrame()
         left_sheet.setObjectName("sheet")
@@ -348,9 +403,9 @@ class Window(W.QMainWindow):
 
         self.left_stack = W.QStackedWidget()
         self.table = W.QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["时间", "节目", "状态"])
+        self.table.setHorizontalHeaderLabels(["时间 ↑", "节目", "状态"])
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.verticalHeader().setDefaultSectionSize(52)
         self.table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(W.QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
@@ -361,8 +416,10 @@ class Window(W.QMainWindow):
         hdr.setSectionResizeMode(0, W.QHeaderView.Fixed)
         hdr.setSectionResizeMode(1, W.QHeaderView.Stretch)
         hdr.setSectionResizeMode(2, W.QHeaderView.Fixed)
-        self.table.setColumnWidth(0, 146)
-        self.table.setColumnWidth(2, 132)
+        hdr.setSectionsClickable(True)
+        hdr.sectionClicked.connect(self._on_header_clicked)
+        self.table.setColumnWidth(0, 118)
+        self.table.setColumnWidth(2, 112)
         self.table.setItemDelegateForColumn(0, widgets.TimeOrReadDelegate(self.table))
         self.table.setItemDelegateForColumn(1, widgets.EpisodeDelegate(self.table))
         self.table.setItemDelegateForColumn(2, widgets.StatusBadgeDelegate(self.table))
@@ -376,7 +433,7 @@ class Window(W.QMainWindow):
         left_lay.addWidget(self.left_stack, 1)
         splitter.addWidget(left_sheet)
 
-        # Right Inspector
+        # Right Inspector (stacked empty state vs detail content — zero fake skeleton, P2-9)
         right_sheet = W.QFrame()
         right_sheet.setObjectName("sheet")
         right_sheet.setMinimumWidth(340)
@@ -384,6 +441,20 @@ class Window(W.QMainWindow):
         right_outer = W.QVBoxLayout(right_sheet)
         right_outer.setContentsMargins(0, 0, 0, 0)
         right_outer.setSpacing(0)
+
+        self.inspector_stack = W.QStackedWidget()
+        self.inspector_empty = widgets.EmptyStateWidget()
+        self.inspector_empty.configure(
+            "calendar_search",
+            "选择一个节目",
+            "点击左侧任意条目查看简介、状态与录制配置",
+        )
+        self.inspector_stack.addWidget(self.inspector_empty)
+
+        self.inspector_content = W.QWidget()
+        ic_lay = W.QVBoxLayout(self.inspector_content)
+        ic_lay.setContentsMargins(0, 0, 0, 0)
+        ic_lay.setSpacing(0)
 
         scroll = W.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -420,7 +491,8 @@ class Window(W.QMainWindow):
         self.time_lbl = widgets.label("", "mono", wrap=True)
         s_lay.addWidget(self.time_lbl)
 
-        self.multi_cam_lbl = widgets.label("", "teal", wrap=True)
+        # Info-styled hint (de-overloads brand green, P2-10)
+        self.multi_cam_lbl = widgets.label("", "info_hint", wrap=True)
         self.multi_cam_lbl.setVisible(False)
         s_lay.addWidget(self.multi_cam_lbl)
 
@@ -428,6 +500,10 @@ class Window(W.QMainWindow):
         self.desc_edit.setReadOnly(True)
         self.desc_edit.setMaximumHeight(110)
         s_lay.addWidget(self.desc_edit)
+
+        self.desc_empty_lbl = widgets.label("暂无官方简介", "tertiary")
+        self.desc_empty_lbl.setVisible(False)
+        s_lay.addWidget(self.desc_empty_lbl)
 
         # Booking configuration block
         self.booking_group = W.QWidget()
@@ -443,11 +519,7 @@ class Window(W.QMainWindow):
         mode_row.addStretch()
         self.mode_box = W.QComboBox()
         self.mode_box.setObjectName("inspector_mode_combo")
-        for text, val in (
-            ("自动判断（推荐）", "auto"),
-            ("直播录制", "live"),
-            ("回放补录", "vod"),
-        ):
+        for text, val in widgets.BOOKING_MODE_OPTIONS:
             self.mode_box.addItem(text, val)
         self.mode_box.setMinimumWidth(160)
         self.mode_box.currentIndexChanged.connect(lambda _idx: self._sync_booking_action_labels())
@@ -459,11 +531,7 @@ class Window(W.QMainWindow):
         cam_row.addStretch()
         self.cam_combo = W.QComboBox()
         self.cam_combo.setObjectName("inspector_cam_combo")
-        for text, val in (
-            ("仅主机位", "main"),
-            ("双机位（主+副）", "both"),
-            ("仅副机位", "secondary"),
-        ):
+        for text, val in widgets.BOOKING_CAMERA_OPTIONS:
             self.cam_combo.addItem(text, val)
         self.cam_combo.setMinimumWidth(160)
         cam_row.addWidget(self.cam_combo)
@@ -516,7 +584,7 @@ class Window(W.QMainWindow):
 
         s_lay.addStretch()
         scroll.setWidget(side)
-        right_outer.addWidget(scroll, 1)
+        ic_lay.addWidget(scroll, 1)
 
         # Sticky inspector footer actions
         actions = W.QFrame()
@@ -530,6 +598,15 @@ class Window(W.QMainWindow):
         self.view_episode_btn.setVisible(False)
         act_lay.addWidget(self.view_episode_btn)
 
+        notice_fix_row = W.QHBoxLayout()
+        self.notice_retry_btn = widgets.button("重试刷新", self._refresh_schedule, "primary")
+        self.notice_retry_btn.setVisible(False)
+        self.notice_diag_btn = widgets.button("打开环境自检", self._open_diagnostics_dialog)
+        self.notice_diag_btn.setVisible(False)
+        notice_fix_row.addWidget(self.notice_retry_btn)
+        notice_fix_row.addWidget(self.notice_diag_btn)
+        act_lay.addLayout(notice_fix_row)
+
         self.watch_btn = widgets.button(
             "边录边看 ▾", lambda _checked=False: watch_bridge.open_watch_live_menu(self), "primary"
         )
@@ -542,18 +619,21 @@ class Window(W.QMainWindow):
         self.open_video_btn.setVisible(False)
         self.open_folder_btn = widgets.button("打开所在文件夹", self._open_selected_folder)
         self.open_folder_btn.setVisible(False)
-        file_row.addWidget(self.open_video_btn)
-        file_row.addWidget(self.open_folder_btn)
+        file_row.addWidget(self.open_video_btn, 2)
+        file_row.addWidget(self.open_folder_btn, 1)
         act_lay.addLayout(file_row)
 
         book_row = W.QHBoxLayout()
         self.book_btn = widgets.button("预约录制", self._book_selected, "primary")
-        self.cancel_btn = widgets.button("取消预约", self._cancel_selected, "danger")
-        book_row.addWidget(self.book_btn)
-        book_row.addWidget(self.cancel_btn)
+        self.cancel_btn = widgets.button("取消预约", self._cancel_selected, "subtle_danger")
+        book_row.addWidget(self.book_btn, 2)
+        book_row.addWidget(self.cancel_btn, 1)
         act_lay.addLayout(book_row)
 
-        right_outer.addWidget(actions)
+        ic_lay.addWidget(actions)
+        self.inspector_stack.addWidget(self.inspector_content)
+        right_outer.addWidget(self.inspector_stack, 1)
+
         splitter.addWidget(right_sheet)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -565,9 +645,7 @@ class Window(W.QMainWindow):
         status_bar.setObjectName("statusbar")
         st_lay = W.QHBoxLayout(status_bar)
         st_lay.setContentsMargins(2, 2, 2, 0)
-        self.status = widgets.label(
-            "离线预览模式已就绪。" if self.offline else "就绪。", "muted"
-        )
+        self.status = widgets.label(self._baseline_status_text(), "muted")
         st_lay.addWidget(self.status, 1)
         outer.addWidget(status_bar)
 
@@ -591,6 +669,48 @@ class Window(W.QMainWindow):
     def _bind_shortcuts(self) -> None:
         find_sc = G.QShortcut(G.QKeySequence("Ctrl+F"), self)
         find_sc.activated.connect(self.search_edit.setFocus)
+        refresh_sc = G.QShortcut(G.QKeySequence("F5"), self)
+        refresh_sc.activated.connect(self._refresh_schedule)
+
+    def _baseline_status_text(self) -> str:
+        if self.offline:
+            return "离线预览模式"
+        if self._is_syncing:
+            return "正在后台刷新节目表…"
+        if self._last_sync_at is not None:
+            t_str = datetime.fromtimestamp(self._last_sync_at).astimezone().strftime("%H:%M")
+            return f"就绪 · 上次刷新 {t_str}"
+        return "就绪"
+
+    def _restore_baseline_status(self) -> None:
+        self._status_timer.stop()
+        self.status.setText(self._baseline_status_text())
+        self.status.setObjectName("muted")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+
+    def set_status(self, text: str, *, level: str = "info", ttl_ms: int = 4000) -> None:
+        """Display a transient status bar feedback message that auto-clears to baseline."""
+        self.status.setText(text)
+        role_map = {"error": "alert", "success": "teal", "warning": "muted", "info": "muted"}
+        self.status.setObjectName(role_map.get(level, "muted"))
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+        if ttl_ms > 0:
+            self._status_timer.start(ttl_ms)
+        else:
+            self._status_timer.stop()
+
+    def _on_alert_banner_dismissed(self) -> None:
+        # Record the exact error currently shown on the banner so a newer error is never swallowed.
+        if self._banner_sync_error:
+            self._dismissed_sync_error = self._banner_sync_error
+        self._banner_sync_error = ""
+
+    def _on_header_clicked(self, logical_index: int) -> None:
+        if logical_index == 0 and self.tab in ("schedule", "past", "booked"):
+            self._sort_desc[self.tab] = not self._sort_desc.get(self.tab, False)
+            self.render()
 
     # ── Theme & Icons ─────────────────────────────────────────────────────
 
@@ -604,17 +724,20 @@ class Window(W.QMainWindow):
         mode = theme.current_mode()
         pref = theme.normalize_theme_pref(self.backend.get_setting("ui_theme"))
         pref_label = {"system": "跟随系统", "dark": "深色", "light": "浅色"}[pref]
+        theme_icon_name = {"system": "dark_theme", "light": "sun", "dark": "moon"}[pref]
         self.theme_btn.setToolTip(f"切换主题（当前：{pref_label}）")
         self.theme_btn.setIcon(
-            icons.icon("dark_theme", 16, color="text-secondary", mode=mode)
+            icons.icon(theme_icon_name, 16, color="text-secondary", mode=mode)
         )
         self.monitor_bar.refresh_icons()
+        self.alert_banner.refresh_icons()
         self.empty_state.refresh_icons()
+        self.inspector_empty.refresh_icons()
         self.refresh_btn.setIcon(
             icons.icon("arrow_clockwise", 16, color="text-secondary", mode=mode)
         )
         self.add_btn.setIcon(
-            icons.icon("add", 14, color="text-on-brand", mode=mode)
+            icons.icon("add", 14, color="text-primary", mode=mode)
         )
         self.settings_btn.setIcon(
             icons.icon("settings", 16, color="text-secondary", mode=mode)
@@ -634,18 +757,29 @@ class Window(W.QMainWindow):
         try:
             self.backend.update_settings({"ui_theme": next_pref})
         except Exception as exc:
-            self.status.setText(f"切换主题失败：{exc}")
+            uerr = services.humanize_error(exc)
+            self.set_status(f"切换主题失败：{uerr.summary}", level="error")
             return
         theme.apply_theme(W.QApplication.instance(), next_pref)
         self.refresh_theme()
         pref_label = {"system": "跟随系统", "dark": "深色", "light": "浅色"}[next_pref]
-        self.status.setText(f"已切换为{pref_label}主题。")
+        self.set_status(f"已切换为{pref_label}主题", level="info")
 
     # ── Navigation & Filtering ────────────────────────────────────────────
 
     def set_tab(self, tab_key: str) -> None:
         if tab_key not in self.tab_buttons:
             return
+        if tab_key != self.tab:
+            self.key = ""
+            self._selected_library_item = None
+            self._selected_notice = None
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            sm = self.table.selectionModel()
+            if sm is not None:
+                sm.clearCurrentIndex()
+            self.table.blockSignals(False)
         self.tab = tab_key
         self.tab_buttons[tab_key].setChecked(True)
         self.render()
@@ -716,24 +850,72 @@ class Window(W.QMainWindow):
         # Tab badge for unread notices
         self.tab_buttons["notices"].setText(f"通知 ({unread})" if unread > 0 else "通知")
 
-        # Auth pill
+        # Auth pill (hidden in offline preview to avoid duplicating left badge, P2-11)
         if self.offline:
-            self.auth_btn.setText("离线预览")
-            self.auth_btn.setEnabled(False)
+            self.auth_btn.setVisible(False)
         elif snap["auth_exists"]:
+            self.auth_btn.setVisible(True)
             self.auth_btn.setText("账号已接入" + (" · 权限提醒" if snap["auth_acl_warn"] else ""))
             self.auth_btn.setEnabled(True)
         else:
+            self.auth_btn.setVisible(True)
             self.auth_btn.setText("待接入账号")
             self.auth_btn.setEnabled(True)
 
-        # Monitor bar
+        # In-flight sync state & top-level actionable alert banner (P0-2)
+        self._is_syncing = bool(snap.get("syncing"))
+        self._last_sync_at = snap.get("last_sync_at")
+        sync_err_raw = str(snap.get("sync_error") or "").strip()
+        if not self.offline:
+            self.refresh_btn.setEnabled(not self._is_syncing)
+            if self._is_syncing:
+                self.refresh_btn.setToolTip("正在刷新节目表…")
+            elif self._last_sync_at is not None:
+                t_str = datetime.fromtimestamp(self._last_sync_at).astimezone().strftime("%H:%M")
+                self.refresh_btn.setToolTip(f"刷新节目表（上次刷新 {t_str}，F5）")
+            else:
+                self.refresh_btn.setToolTip("刷新节目表（F5）")
+        if sync_err_raw:
+            if sync_err_raw != self._dismissed_sync_error:
+                if sync_err_raw != self._banner_sync_error or self.alert_banner.isHidden():
+                    uerr = services.humanize_error(sync_err_raw)
+                    self._banner_sync_error = sync_err_raw
+                    self.alert_banner.set_content(
+                        "error",
+                        f"刷新节目表失败：{uerr.summary}",
+                        suggestion=uerr.suggestion,
+                        tooltip=uerr.detail,
+                        actions=(
+                            ("重试", self._refresh_schedule),
+                            ("环境自检", self._open_diagnostics_dialog),
+                        ),
+                        dismissible=True,
+                    )
+            else:
+                self._banner_sync_error = ""
+                if not self.alert_banner.isHidden():
+                    self.alert_banner.clear_banner()
+        else:
+            self._dismissed_sync_error = ""
+            self._banner_sync_error = ""
+            if not self.alert_banner.isHidden():
+                self.alert_banner.clear_banner()
+        if not self._status_timer.isActive():
+            self._restore_baseline_status()
+
+        # Monitor bar (1A: single source of truth shared with 录制队列 tab -> strict 1:1 row count)
         active_streams = list(snap["active_streams"])
-        pending_count = sum(
-            1 for j in jobs if j.get("state") in ("BOOKED", "HEALING_WAIT")
-        )
+        episode_eids = {str(ep.get("eid") or "") for ep in episodes if ep.get("eid")}
+        queue_jobs = [
+            j
+            for j in jobs
+            if j.get("state") in _QUEUE_JOB_STATES
+            and str(j.get("eid") or "") in episode_eids
+        ]
+        queue_eids = {str(j.get("eid") or "") for j in queue_jobs}
+        queue_ep_count = len(queue_eids)
         error_count = sum(1 for j in jobs if j.get("state") == "FAILED")
-        if snap["sync_error"]:
+        if sync_err_raw:
             error_count += 1
         disk_text = "—"
         try:
@@ -745,10 +927,20 @@ class Window(W.QMainWindow):
             disk_text = "—"
         self.monitor_bar.update_metrics(
             active=len(active_streams),
-            pending=pending_count,
+            pending=queue_ep_count,
+            pending_jobs=len(queue_jobs),
             errors=error_count,
             disk_text=disk_text,
         )
+        # Diagnostics alert indicator when runtime errors exist (P0-4)
+        if not self.offline:
+            has_alert = error_count > 0
+            self.diag_btn.setProperty("alert", "true" if has_alert else "false")
+            self.diag_btn.style().unpolish(self.diag_btn)
+            self.diag_btn.style().polish(self.diag_btn)
+            self.diag_btn.setToolTip(
+                "环境自检（发现异常，点击排查）" if has_alert else "环境自检"
+            )
         self._render_active_streams_bar(active_streams)
 
         # Index jobs & artifacts by eid
@@ -759,20 +951,39 @@ class Window(W.QMainWindow):
         for a in artifacts:
             arts_by_eid.setdefault(str(a.get("eid") or ""), []).append(a)
 
+        # Context-driven toolbar convergence (P1-5)
+        is_ep_tab = self.tab in ("schedule", "past", "booked")
+        self.only_follows_chk.setVisible(is_ep_tab)
+        self.follow_btn.setVisible(is_ep_tab)
+        self.unfollow_btn.setVisible(is_ep_tab)
+        self.refresh_btn.setVisible(is_ep_tab)
+        self.add_btn.setVisible(is_ep_tab)
+        self.mark_read_btn.setVisible(self.tab == "notices")
+        self.open_library_root_btn.setVisible(self.tab == "library")
+        if self.tab == "library":
+            self.search_edit.setPlaceholderText("搜索成片标题 / 系列 / 评级（Ctrl+F）")
+        elif self.tab == "notices":
+            self.search_edit.setPlaceholderText("搜索通知标题 / 内容（Ctrl+F）")
+        else:
+            self.search_edit.setPlaceholderText("搜索标题 / 系列 / 出演者（Ctrl+F）")
+
         query = self.search_edit.text().strip().casefold()
         only_follows = self.only_follows_chk.isChecked()
-        self.mark_read_btn.setVisible(self.tab == "notices")
         now_ts = int(time.time())
         starred_eids = set(self.backend.get_starred_eids())
 
-        if self.tab in ("schedule", "past", "booked"):
-            self.table.setColumnWidth(0, 146)
+        if is_ep_tab:
+            self.table.setColumnWidth(0, 118)
+            self.table.setColumnWidth(2, 112)
         else:
             self.table.setColumnWidth(0, 100)
+            self.table.setColumnWidth(2, 112)
 
         self._rows = []
-        if self.tab in ("schedule", "past", "booked"):
-            self.table.setHorizontalHeaderLabels(["时间", "节目", "状态"])
+        if is_ep_tab:
+            desc = self._sort_desc.get(self.tab, self.tab == "past")
+            time_hdr = "时间 ↓" if desc else "时间 ↑"
+            self.table.setHorizontalHeaderLabels([time_hdr, "节目", "状态"])
             ep_candidates: list[dict] = []
             for ep in episodes:
                 eid = str(ep.get("eid") or "")
@@ -784,7 +995,7 @@ class Window(W.QMainWindow):
                     continue
                 if self.tab == "booked":
                     if not any(
-                        j.get("state") in ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
+                        j.get("state") in _QUEUE_JOB_STATES
                         for j in ep_jobs
                     ):
                         continue
@@ -806,12 +1017,15 @@ class Window(W.QMainWindow):
                 if query and query not in hay:
                     continue
                 ep_candidates.append(ep)
-            if self.tab == "schedule":
-                ep_candidates.sort(key=lambda e: int(e.get("start_ts") or 0))
-            elif self.tab == "past":
+            if self.tab == "past":
                 ep_candidates.sort(
                     key=lambda e: int(e.get("end_ts") or e.get("start_ts") or 0),
-                    reverse=True,
+                    reverse=desc,
+                )
+            else:
+                ep_candidates.sort(
+                    key=lambda e: int(e.get("start_ts") or 0),
+                    reverse=desc,
                 )
             self._rows = [("episode", ep) for ep in ep_candidates]
         elif self.tab == "library":
@@ -829,34 +1043,49 @@ class Window(W.QMainWindow):
                     continue
                 self._rows.append(("library", item))
         elif self.tab == "notices":
-            self.table.setHorizontalHeaderLabels(["状态", "内容", "操作"])
-            sync_err = str(snap.get("sync_error") or "").strip()
+            self.table.setHorizontalHeaderLabels(["状态", "内容", "时间 / 操作"])
             notice_items = list(notices)
-            if sync_err and not any(
-                not n.get("read") and sync_err in str(n.get("body") or "")
-                for n in notice_items
-            ):
-                notice_items.insert(
-                    0,
-                    {
-                        "notice_id": "__sync_error__",
-                        "level": "error",
-                        "title": "刷新节目表失败",
-                        "body": f"最近一次刷新失败：{sync_err}",
-                        "read": False,
-                        "eid": "",
-                    },
-                )
+            if sync_err_raw:
+                uerr = services.humanize_error(sync_err_raw)
+                human_body = f"{uerr.summary}。{uerr.suggestion}（{uerr.code}）"
+                if not any(
+                    not n.get("read")
+                    and (
+                        uerr.summary in str(n.get("body") or "")
+                        or sync_err_raw in str(n.get("body") or "")
+                    )
+                    for n in notice_items
+                ):
+                    notice_items.insert(
+                        0,
+                        {
+                            "notice_id": "__sync_error__",
+                            "level": "error",
+                            "title": "刷新节目表失败",
+                            "body": human_body,
+                            "suggestion": uerr.suggestion,
+                            "detail": uerr.detail,
+                            "read": False,
+                            "eid": "",
+                        },
+                    )
             for n in notice_items:
                 hay = f"{n.get('title', '')} {n.get('body', '')}".casefold()
                 if query and query not in hay:
                     continue
                 self._rows.append(("notice", n))
 
-        # Populate QTableWidget
+        # Populate QTableWidget (clear stale cross-tab selection/currentIndex first)
         self.table.blockSignals(True)
+        self.table.clearSelection()
+        sm = self.table.selectionModel()
+        if sm is not None:
+            sm.clearCurrentIndex()
         self.table.setRowCount(len(self._rows))
         selected_row = -1
+        target_notice_key = _notice_stable_key(self._selected_notice)
+        matched_lib_item: dict | None = None
+        matched_notice_item: dict | None = None
         for row_idx, (kind, payload) in enumerate(self._rows):
             if kind == "episode":
                 eid = str(payload.get("eid") or "")
@@ -865,6 +1094,8 @@ class Window(W.QMainWindow):
                 local_t, jst_t = _format_local_and_jst(payload.get("start_ts"))
                 c0 = W.QTableWidgetItem(local_t)
                 c0.setData(C.Qt.UserRole + 2, jst_t)
+                if jst_t:
+                    c0.setToolTip(f"本地 {local_t} · {jst_t}")
                 cast = _episode_cast_name(payload)
                 series = str(payload.get("series") or "")
                 title = str(payload.get("title") or "")
@@ -888,6 +1119,7 @@ class Window(W.QMainWindow):
                     and payload.get("artifact_id") == self._selected_library_item.get("artifact_id")
                 ):
                     selected_row = row_idx
+                    matched_lib_item = payload
             else:
                 is_read = bool(payload.get("read"))
                 c0 = W.QTableWidgetItem("已读" if is_read else "未读")
@@ -902,9 +1134,17 @@ class Window(W.QMainWindow):
                     lvl_map = {"error": "错误", "warn": "提醒", "warning": "提醒", "info": "通知"}
                     c2_text = short_time or lvl_map.get(str(payload.get("level") or "").lower(), "")
                 c2 = W.QTableWidgetItem(c2_text)
+                if target_notice_key and _notice_stable_key(payload) == target_notice_key:
+                    selected_row = row_idx
+                    matched_notice_item = payload
             self.table.setItem(row_idx, 0, c0)
             self.table.setItem(row_idx, 1, c1)
             self.table.setItem(row_idx, 2, c2)
+
+        if self.tab == "library":
+            self._selected_library_item = matched_lib_item
+        elif self.tab == "notices":
+            self._selected_notice = matched_notice_item
 
         if self._rows:
             self.left_stack.setCurrentWidget(self.table)
@@ -912,20 +1152,20 @@ class Window(W.QMainWindow):
                 self.table.selectRow(selected_row)
         else:
             self.left_stack.setCurrentWidget(self.empty_state)
-            if self.tab in ("schedule", "past", "booked") and only_follows and not follows:
+            if is_ep_tab and only_follows and not follows:
                 et, ed = (
                     "尚未关注任何出演者",
                     "请在设置或选中节目后添加关注。",
                 )
-                self.status.setText("尚未关注任何出演者，请在设置或选中节目后添加关注。")
+                self.set_status("尚未关注任何出演者，请在设置或选中节目后添加关注", level="info")
             else:
                 empty_titles = {
                     "schedule": ("暂无匹配节目", "请调整搜索条件或稍后刷新节目表。"),
                     "past": (
                         "暂无过往节目",
-                        "点击「刷新节目表」拉取近期已结束场次，或点击「按场次号添加…」手动补录。",
+                        "点击刷新拉取近期已结束场次，或点击「添加」手动补录。",
                     ),
-                    "booked": ("暂无已预约任务", "在「节目表」中选择节目并点击「预约录制」。"),
+                    "booked": ("录制队列为空", "在「节目表」或「过往回放」中选择节目即可加入录制队列。"),
                     "library": ("暂无成片记录", "完成录制后，成片将按系列和标题自动整理在此。"),
                     "notices": ("暂无通知", "录制完成、回放补全及异常提醒会显示在这里。"),
                 }
@@ -1006,9 +1246,10 @@ class Window(W.QMainWindow):
         try:
             starred = bool(self.backend.toggle_star_episode(target))
         except Exception as exc:
-            self.status.setText(f"切换重要标记失败：{exc}")
+            uerr = services.humanize_error(exc)
+            self.set_status(f"切换重要标记失败：{uerr.summary}", level="error")
             return
-        self.status.setText("已标记为重要。" if starred else "已取消重要标记。")
+        self.set_status("已标记为重要" if starred else "已取消重要标记", level="success")
         self.render()
 
     def _on_table_cell_clicked(self, row: int, column: int) -> None:
@@ -1068,12 +1309,45 @@ class Window(W.QMainWindow):
         else:
             self._selected_notice = payload
             self._selected_library_item = None
+            self.key = ""
             self._mark_selected_notice_read(row, payload)
         self._render_inspector()
 
+    def _show_inspector_empty(self, title: str, description: str) -> None:
+        self.status_pill.setText("")
+        self.series_lbl.setText("")
+        self.custom_folder_btn.setVisible(False)
+        self.title_lbl.setText(title)
+        self.cast_lbl.setText("")
+        self.time_lbl.setText("")
+        self.multi_cam_lbl.setVisible(False)
+        self.desc_edit.clear()
+        self.desc_edit.setVisible(False)
+        self.desc_empty_lbl.setVisible(False)
+        self.booking_group.setVisible(False)
+        self.artifact_box.setVisible(False)
+        self.view_episode_btn.setVisible(False)
+        self.watch_btn.setVisible(False)
+        self.open_video_btn.setVisible(False)
+        self.open_folder_btn.setVisible(False)
+        self.book_btn.setVisible(False)
+        self.cancel_btn.setVisible(False)
+        self.inspector_actions.setVisible(False)
+        self.inspector_empty.configure("calendar_search", title, description)
+        self.inspector_stack.setCurrentWidget(self.inspector_empty)
+        self._sync_follow_buttons(None)
+
     def _render_inspector(self) -> None:
-        # Library item view
-        if self.tab == "library" and self._selected_library_item is not None:
+        self.notice_retry_btn.setVisible(False)
+        self.notice_diag_btn.setVisible(False)
+        # Library tab: strictly dispatch to library view or empty state (never fall through to episode)
+        if self.tab == "library":
+            if self._selected_library_item is None:
+                self._show_inspector_empty(
+                    "选择一个成片", "点击左侧任意成片查看信息或打开文件"
+                )
+                return
+            self.inspector_stack.setCurrentWidget(self.inspector_content)
             item = self._selected_library_item
             self.status_pill.setText(str(item.get("grade_label") or ""))
             self.series_lbl.setText(str(item.get("series") or ""))
@@ -1084,7 +1358,16 @@ class Window(W.QMainWindow):
             )
             self.time_lbl.setText(_format_notice_local_time(item.get("created_at")))
             self.multi_cam_lbl.setVisible(False)
-            self.desc_edit.setPlainText(str(item.get("note") or "成片已就绪，可直接点击下方按钮播放或打开所在文件夹。"))
+            note_text = str(item.get("note") or "").strip()
+            if note_text:
+                self.desc_edit.setPlainText(note_text)
+                self.desc_edit.setVisible(True)
+                self.desc_empty_lbl.setVisible(False)
+            else:
+                self.desc_edit.clear()
+                self.desc_edit.setVisible(False)
+                self.desc_empty_lbl.setText("成片已就绪，可直接点击下方按钮播放或打开所在文件夹。")
+                self.desc_empty_lbl.setVisible(True)
             self.booking_group.setVisible(False)
             self.artifact_box.setVisible(False)
             self.view_episode_btn.setVisible(False)
@@ -1098,52 +1381,66 @@ class Window(W.QMainWindow):
             self._sync_follow_buttons(None)
             return
 
-        # Notice view
-        if self.tab == "notices" and self._selected_notice is not None:
+        # Notices tab: strictly dispatch to notice view or empty state (never fall through to episode)
+        if self.tab == "notices":
+            if self._selected_notice is None:
+                self._show_inspector_empty(
+                    "选择一条通知", "点击左侧通知查看详情与处理建议"
+                )
+                return
+            self.inspector_stack.setCurrentWidget(self.inspector_content)
             n = self._selected_notice
             eid = str(n.get("eid") or "").strip()
+            level = str(n.get("level") or "info").lower()
+            is_err_notice = level == "error" or n.get("notice_id") == "__sync_error__"
             self.status_pill.setText("已读" if n.get("read") else "未读")
-            self.series_lbl.setText("系统通知")
+            self.series_lbl.setText("异常提醒" if is_err_notice else "系统通知")
             self.custom_folder_btn.setVisible(False)
             self.title_lbl.setText(str(n.get("title") or ""))
             self.cast_lbl.setText("")
             self.time_lbl.setText(_format_notice_local_time(n.get("created_at")))
-            self.multi_cam_lbl.setVisible(False)
-            self.desc_edit.setPlainText(str(n.get("body") or ""))
+            body_text = str(n.get("body") or "").strip()
+            detail_text = str(n.get("detail") or "").strip()
+            if is_err_notice and not self.offline:
+                self.multi_cam_lbl.setText("建议：可点击下方「重试刷新」或「打开环境自检」快速定位问题。")
+                self.multi_cam_lbl.setVisible(True)
+            else:
+                self.multi_cam_lbl.setVisible(False)
+            full_text = body_text
+            if detail_text and detail_text not in body_text:
+                full_text = f"{body_text}\n\n技术参考：{detail_text}"
+            if len(full_text) > 42 or "\n" in full_text:
+                self.desc_edit.setPlainText(full_text)
+                self.desc_edit.setVisible(True)
+                self.desc_empty_lbl.setVisible(False)
+            else:
+                self.desc_edit.setPlainText(full_text)
+                self.desc_edit.setVisible(False)
+                self.desc_empty_lbl.setText(full_text)
+                self.desc_empty_lbl.setVisible(bool(full_text))
             self.booking_group.setVisible(False)
             self.artifact_box.setVisible(False)
             self.view_episode_btn.setVisible(bool(eid))
+            show_retry = bool(is_err_notice and not self.offline and not eid)
+            self.notice_retry_btn.setVisible(show_retry)
+            self.notice_diag_btn.setVisible(show_retry)
             self.watch_btn.setVisible(False)
             self.open_video_btn.setVisible(False)
             self.open_folder_btn.setVisible(False)
             self.book_btn.setVisible(False)
             self.cancel_btn.setVisible(False)
-            self.inspector_actions.setVisible(bool(eid))
+            self.inspector_actions.setVisible(bool(eid) or show_retry)
             self._sync_follow_buttons(None)
             return
 
         ep = self.backend.get_episode(self.key) if self.key else None
         if ep is None:
-            self.status_pill.setText("")
-            self.series_lbl.setText("")
-            self.custom_folder_btn.setVisible(False)
-            self.title_lbl.setText("请选择左侧节目")
-            self.cast_lbl.setText("")
-            self.time_lbl.setText("")
-            self.multi_cam_lbl.setVisible(False)
-            self.desc_edit.clear()
-            self.booking_group.setVisible(False)
-            self.artifact_box.setVisible(False)
-            self.view_episode_btn.setVisible(False)
-            self.watch_btn.setVisible(False)
-            self.open_video_btn.setVisible(False)
-            self.open_folder_btn.setVisible(False)
-            self.book_btn.setVisible(False)
-            self.cancel_btn.setVisible(False)
-            self.inspector_actions.setVisible(False)
-            self._sync_follow_buttons(None)
+            self._show_inspector_empty(
+                "选择一个节目", "点击左侧任意条目查看简介、状态与录制配置"
+            )
             return
 
+        self.inspector_stack.setCurrentWidget(self.inspector_content)
         self.view_episode_btn.setVisible(False)
         self.inspector_actions.setVisible(True)
         self._sync_follow_buttons(ep)
@@ -1167,7 +1464,16 @@ class Window(W.QMainWindow):
         else:
             self.multi_cam_lbl.setVisible(False)
 
-        self.desc_edit.setPlainText(str(ep.get("description") or "暂无简介。"))
+        desc_text = str(ep.get("description") or "").strip()
+        if desc_text:
+            self.desc_edit.setPlainText(desc_text)
+            self.desc_edit.setVisible(True)
+            self.desc_empty_lbl.setVisible(False)
+        else:
+            self.desc_edit.setPlainText("")
+            self.desc_edit.setVisible(False)
+            self.desc_empty_lbl.setText("暂无官方简介")
+            self.desc_empty_lbl.setVisible(True)
 
         # Populate booking controls from existing active jobs if any
         active_jobs = [
@@ -1198,10 +1504,15 @@ class Window(W.QMainWindow):
             all_vod = all(str(j.get("mode") or "") == "vod" for j in active_jobs)
             if is_running:
                 self.cancel_btn.setText("停止录制")
+                self.cancel_btn.setObjectName("danger")
             elif all_vod:
                 self.cancel_btn.setText("取消补录")
+                self.cancel_btn.setObjectName("subtle_danger")
             else:
                 self.cancel_btn.setText("取消预约")
+                self.cancel_btn.setObjectName("subtle_danger")
+            self.cancel_btn.style().unpolish(self.cancel_btn)
+            self.cancel_btn.style().polish(self.cancel_btn)
             self.cancel_btn.setVisible(True)
         else:
             self.mode_box.blockSignals(True)
@@ -1322,7 +1633,7 @@ class Window(W.QMainWindow):
             return
         ep = self.backend.get_episode(self.key)
         if ep is None:
-            self.status.setText("未找到当前节目信息。")
+            self.set_status("未找到当前节目信息", level="warning")
             return
         cam_val = str(self.cam_combo.currentData() or "main")
         cameras = ("main", "secondary") if cam_val == "both" else (cam_val,)
@@ -1339,40 +1650,62 @@ class Window(W.QMainWindow):
                 max_runtime_override=self.runtime_override_combo.currentData(),
             )
         except Exception as exc:
-            err_prefix = "发起补录失败" if mode == "vod" else "预约失败"
-            self.status.setText(f"{err_prefix}：{exc}")
+            uerr = services.humanize_error(exc)
+            err_prefix = "发起补录失败" if mode == "vod" else "操作失败"
+            self.set_status(f"{err_prefix}：{uerr.summary}", level="error")
             return
         if isinstance(res, dict) and res.get("updated") is False:
-            self.status.setText("任务已进入录制或补全阶段，无法修改录制设置。")
+            self.set_status("任务已进入录制或补全阶段，无法修改录制设置", level="warning")
             self.render()
             return
         cancelled = list(res.get("cancelled") or []) if isinstance(res, dict) else []
         if cancelled:
-            self.status.setText(f"已更新录制设置，并取消 {len(cancelled)} 项旧机位任务。")
+            self.set_status(f"已更新录制设置，并取消 {len(cancelled)} 项旧机位任务", level="success")
         elif mode == "vod":
-            self.status.setText("已加入回放补录队列。")
+            self.set_status("已加入回放补录队列", level="success")
         elif ep.get("is_live"):
-            self.status.setText("已加入直播录制队列。")
+            self.set_status("已加入直播录制队列", level="success")
         elif _is_past_episode(ep, int(time.time())):
-            self.status.setText("已加入录制队列。")
+            self.set_status("已加入录制队列", level="success")
         else:
-            self.status.setText("已保存预约设置（直播录制）。")
+            self.set_status("已保存预约设置（直播录制）", level="success")
         self.render()
 
     def _cancel_selected(self, _checked: bool = False) -> None:
         if not self.key:
             return
         jobs = self.backend.jobs_for_episode(self.key)
+        cancellable = [
+            j for j in jobs if j.get("state") in ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
+        ]
+        if not cancellable:
+            self.set_status("没有可取消的任务", level="info")
+            return
+        # 2A (P1-11): Require explicit Chinese confirmation before stopping active RUNNING recordings.
+        if any(j.get("state") == "RUNNING" for j in cancellable):
+            ok = dialogs.confirm_dialog(
+                self,
+                "停止录制",
+                "当前场次正在录制中，停止后将立即结束本次录制任务。确定要停止吗？",
+                confirm_text="停止录制",
+                cancel_text="继续录制",
+                danger=True,
+            )
+            if not ok:
+                return
         cancelled = 0
-        for j in jobs:
-            if j.get("state") in ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED"):
-                try:
-                    if self.backend.cancel_job(str(j["job_id"])):
-                        cancelled += 1
-                except Exception as exc:
-                    self.status.setText(f"取消失败：{exc}")
-                    return
-        self.status.setText(f"已取消 {cancelled} 项任务。" if cancelled else "没有可取消的任务。")
+        for j in cancellable:
+            try:
+                if self.backend.cancel_job(str(j["job_id"])):
+                    cancelled += 1
+            except Exception as exc:
+                uerr = services.humanize_error(exc)
+                self.set_status(f"取消失败：{uerr.summary}", level="error")
+                return
+        self.set_status(
+            f"已取消 {cancelled} 项任务" if cancelled else "没有可取消的任务",
+            level="info",
+        )
         self.render()
 
     def _selected_artifact_path(self) -> Path | None:
@@ -1391,106 +1724,115 @@ class Window(W.QMainWindow):
     def _open_selected_video(self, _checked: bool = False) -> None:
         p = self._selected_artifact_path()
         if p is None:
-            self.status.setText("未找到对应的成片文件。")
+            self.set_status("未找到对应的成片文件", level="warning")
             return
         if not p.exists():
-            self.status.setText("未找到视频文件，可能已被移动或清理。")
+            self.set_status("未找到视频文件，可能已被移动或清理", level="warning")
             return
         if G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(p))) is False:
-            self.status.setText("无法打开视频文件，请检查系统默认播放器。")
+            self.set_status("无法打开视频文件，请检查系统默认播放器", level="error")
 
     def _open_selected_folder(self, _checked: bool = False) -> None:
         p = self._selected_artifact_path()
         if p is None:
-            self.status.setText("未找到对应的成片目录。")
+            self.set_status("未找到对应的成片目录", level="warning")
             return
         folder = p.parent
         if not folder.exists():
-            self.status.setText("未找到成片所在文件夹。")
+            self.set_status("未找到成片所在文件夹", level="warning")
             return
         if G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(folder))) is False:
-            self.status.setText("无法打开所在文件夹。")
+            self.set_status("无法打开所在文件夹", level="error")
 
     def _edit_custom_program_folder(self, _checked: bool = False) -> None:
         ep = self.backend.get_episode(self.key) if self.key else None
         if not ep or not ep.get("program_id"):
             return
         prog_id = str(ep["program_id"])
-        text, ok = W.QInputDialog.getText(
+        text, ok = dialogs.prompt_text_dialog(
             self,
             "自定义系列目录名",
             "留空则恢复使用默认系列名：",
-            text=str(ep.get("series") or ""),
+            initial_text=str(ep.get("series") or ""),
         )
         if not ok:
             return
         try:
             self.backend.set_custom_program_folder(prog_id, text.strip() or None)
-            self.status.setText("已更新系列目录名。")
+            self.set_status("已更新系列目录名", level="success")
         except Exception as exc:
-            self.status.setText(f"更新系列目录名失败：{exc}")
+            uerr = services.humanize_error(exc)
+            self.set_status(f"更新系列目录名失败：{uerr.summary}", level="error")
             return
         self.render()
 
     def _follow_current(self, _checked: bool = False) -> None:
         ep = self.backend.get_episode(self.key) if self.key else None
         if not ep:
-            self.status.setText("请先选中一个节目。")
+            self.set_status("请先选中一个节目", level="warning")
             return
         name = _primary_cast_name(ep)
         if not name:
-            self.status.setText("当前节目无出演者信息。")
+            self.set_status("当前节目无出演者信息", level="warning")
             return
         self.backend.follow(name)
-        self.status.setText(f"已关注：{name}")
+        self.set_status(f"已关注：{name}", level="success")
         self.render()
 
     def _unfollow_current(self, _checked: bool = False) -> None:
         ep = self.backend.get_episode(self.key) if self.key else None
         if not ep:
-            self.status.setText("请先选中一个节目。")
+            self.set_status("请先选中一个节目", level="warning")
             return
         name = _primary_cast_name(ep)
         if not name:
-            self.status.setText("当前节目无出演者信息。")
+            self.set_status("当前节目无出演者信息", level="warning")
             return
         self.backend.unfollow(name)
-        self.status.setText(f"已取消关注：{name}")
+        self.set_status(f"已取消关注：{name}", level="info")
         self.render()
 
     def _toggle_follow_current(self, _checked: bool = False) -> None:
         ep = self.backend.get_episode(self.key) if self.key else None
         if not ep:
-            self.status.setText("请先选中一个节目。")
+            self.set_status("请先选中一个节目", level="warning")
             return
         name = _primary_cast_name(ep)
         if not name:
-            self.status.setText("当前节目无出演者信息。")
+            self.set_status("当前节目无出演者信息", level="warning")
             return
         follows_cf = {str(f).strip().casefold() for f in self.backend.get_follows() if str(f).strip()}
         if name.casefold() in follows_cf:
             self.backend.unfollow(name)
-            self.status.setText(f"已取消关注：{name}")
+            self.set_status(f"已取消关注：{name}", level="info")
         else:
             self.backend.follow(name)
-            self.status.setText(f"已关注：{name}")
+            self.set_status(f"已关注：{name}", level="success")
         self.render()
 
     def _mark_all_read(self, _checked: bool = False) -> None:
         try:
             count = self.backend.mark_all_notices_read()
-            self.status.setText(f"已将 {count} 条通知标为已读。")
+            self.set_status(f"已将 {count} 条通知标为已读", level="success")
         except Exception as exc:
-            self.status.setText(f"操作失败：{exc}")
+            uerr = services.humanize_error(exc)
+            self.set_status(f"操作失败：{uerr.summary}", level="error")
             return
         self.render()
 
     def _refresh_schedule(self, _checked: bool = False) -> None:
         if self.offline:
-            self.status.setText("离线预览模式不会联网刷新节目表。")
+            self.set_status("离线预览模式不会联网刷新节目表", level="info")
             return
         started = self.backend.refresh_schedule_async(enrich_public=True)
-        self.status.setText("正在后台刷新节目表…" if started else "节目表正在刷新中。")
+        if started:
+            self._dismissed_sync_error = ""
+            self._is_syncing = True
+            self.refresh_btn.setEnabled(False)
+            self.refresh_btn.setToolTip("正在刷新节目表…")
+            self.set_status("正在后台刷新节目表…", level="info", ttl_ms=0)
+        else:
+            self.set_status("节目表正在刷新中", level="info")
 
     def _open_settings_dialog(self, _checked: bool = False) -> None:
         dialogs.settings_dialog(self, self)
@@ -1529,9 +1871,11 @@ class Window(W.QMainWindow):
         if events:
             for ev in events:
                 if ev.get("event") == "sync_done":
-                    self.status.setText("节目表已更新。")
+                    self._dismissed_sync_error = ""
+                    self.set_status("节目表已更新", level="success")
                 elif ev.get("event") == "sync_error":
-                    self.status.setText(f"刷新节目表失败：{ev.get('error', '')}")
+                    uerr = services.humanize_error(ev.get("error", ""))
+                    self.set_status(f"刷新节目表失败：{uerr.summary}", level="error")
             self.render()
         elif self.backend.active_streams():
             self._render_active_streams_bar(self.backend.active_streams())
@@ -1559,6 +1903,7 @@ class Window(W.QMainWindow):
             return
         self._shutdown_done = True
         self.timer.stop()
+        self._status_timer.stop()
         theme.off_system_change(self._theme_cb)
         watch_bridge.stop_watch_server(self)
         if self.power is not None:

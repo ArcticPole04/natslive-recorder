@@ -99,7 +99,9 @@ class _DummyOrchestrator:
     def cancel_job(self, job_id: str) -> bool:
         if self._db is None:
             return False
-        return self._db.transition_job(job_id, ("BOOKED", "HEALING_WAIT", "INTERRUPTED"), "CANCELLED")
+        return self._db.transition_job(
+            job_id, ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED"), "CANCELLED"
+        )
 
     def add_episode_by_ref(self, raw_ref: str, **kwargs) -> dict:
         mode = str(kwargs.get("mode") or "auto")
@@ -373,14 +375,14 @@ class TestV2DesktopUI(unittest.TestCase):
 
         with (
             mock.patch.object(G.QDesktopServices, "openUrl", return_value=False),
-            mock.patch.object(W.QMessageBox, "warning") as warn_mock,
+            mock.patch.object(dialogs, "_warn") as warn_mock,
         ):
             dlg.play_btn.click()
             self.assertIn("无法打开", win.status.text())
             warn_mock.assert_called_once()
 
         # Recycle moves to recycle bin and removes row
-        with mock.patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.Yes):
+        with mock.patch.object(dialogs, "confirm_dialog", return_value=True):
             dlg.recycle_btn.click()
         self.assertEqual(recycled, [video_file])
         self.assertEqual(dlg.items_list.count(), 0)
@@ -663,10 +665,11 @@ class TestV2DesktopUI(unittest.TestCase):
         before = backend.get_setting("output_dir")
         dlg = self._track(dialogs.build_settings_dialog(win, win))
         dlg.out_dir_edit.setText("./relative_out")
-        with mock.patch.object(W.QMessageBox, "warning") as warn_mock:
-            dlg.save_btn.click()
-            self.app.processEvents()
-            warn_mock.assert_called_once()
+        dlg.save_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.msg_lbl.severity(), "error")
+        self.assertIn("绝对路径", dlg.msg_lbl.text())
+        self.assertEqual(dlg.out_dir_edit.property("invalid"), "true")
         self.assertEqual(backend.get_setting("output_dir"), before)
 
     def test_15_dialog_wrappers_real_exec_close_without_runtime_error(self) -> None:
@@ -712,34 +715,45 @@ class TestV2DesktopUI(unittest.TestCase):
 
     def test_17_monitor_bar_booked_card_and_sync_error_visible_in_notices(self) -> None:
         win, backend, _orch = self._make_online_window()
-        # MonitorBar must show V2 「已预约」 (no V1 「待核对」) and match BOOKED count.
-        self.assertEqual(win.monitor_bar.card_pending._title_lbl.text(), "已预约")
+        # MonitorBar must show V2 「录制队列」 (no V1 「待核对」) and align episode count 1:1 with queue.
+        self.assertEqual(win.monitor_bar.card_pending._title_lbl.text(), "录制队列")
+        self.assertEqual(win.tab_buttons["booked"].text(), "录制队列")
         self.assertNotIn("待核对", win.monitor_bar._summary_lbl.text())
 
         backend.db.upsert_episodes([
             {"eid": "880001", "gid": "g880001", "title": "Booked Show", "cast": "Alice", "series": "S1"},
+            {"eid": "880002", "gid": "g880002", "title": "Running Show", "cast": "Bob", "series": "S2"},
+            {"eid": "880003", "gid": "g880003", "title": "Interrupted Show", "cast": "Carol", "series": "S3"},
         ])
-        backend.book_episode("880001", cameras=("main",))
+        backend.book_episode("880001", cameras=("main", "secondary"))
+        backend.db.upsert_job("880002", camera="main", mode="live", state="RUNNING")
+        backend.db.upsert_job("880003", camera="main", mode="live", state="INTERRUPTED")
         with backend._state_lock:
             backend._sync_error = "HTTP 502 upstream"
         win.render()
         self.app.processEvents()
 
-        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "1")
+        # 3 queue episodes across 4 camera jobs: KPI primary count is 3 (exact 1:1 with queue rows),
+        # subtitle clarifies 4 camera streams.
+        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "3")
+        self.assertIn("4 路", win.monitor_bar.card_pending._sub_lbl.text())
         self.assertEqual(win.monitor_bar.card_error._value_lbl.text(), "1")
+        self.assertFalse(win.alert_banner.isHidden())
+        self.assertIn("502", win.alert_banner.summary_text())
+        self.assertEqual(win.diag_btn.property("alert"), "true")
 
-        # Clicking 「已预约」 opens booked tab with that booked item.
+        # Clicking 「录制队列」 opens booked tab with exact same 3 rows.
         win.monitor_bar.card_clicked.emit("pending")
         self.app.processEvents()
         self.assertEqual(win.tab, "booked")
-        self.assertEqual(win.table.rowCount(), 1)
+        self.assertEqual(win.table.rowCount(), 3)
 
-        # Clicking 「异常」 opens notices tab and displays the sync error (never empty).
+        # Clicking 「异常」 opens notices tab and displays humanized sync error (never empty).
         win.monitor_bar.card_clicked.emit("error")
         self.app.processEvents()
         self.assertEqual(win.tab, "notices")
         self.assertGreaterEqual(win.table.rowCount(), 1)
-        self.assertIn("HTTP 502 upstream", win.table.item(0, 1).text())
+        self.assertIn("502", win.table.item(0, 1).text())
 
     def test_18_diagnostics_scroll_area_and_cards_not_squished(self) -> None:
         win, backend, _orch = self._make_online_window()
@@ -769,7 +783,7 @@ class TestV2DesktopUI(unittest.TestCase):
                     "hint": "可在设置中自定义保存位置",
                 },
             ],
-            "bundle": "diag line\n" * 40,
+            "bundle": "diag line\n" * 100,
         }
         with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
             dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
@@ -777,12 +791,18 @@ class TestV2DesktopUI(unittest.TestCase):
             self.app.processEvents()
             scrolls = dlg.findChildren(W.QScrollArea)
             self.assertTrue(scrolls)
-            before_h = dlg.height()
             before_card_heights = [card.height() for card in dlg.check_cards]
             dlg.tech_toggle.click()
             self.app.processEvents()
             self.assertFalse(dlg.tech_box.isHidden())
-            self.assertGreaterEqual(dlg.height(), max(before_h, 640))
+            # P1-12 + P1-9: dialog stays within max height grid, single outer scrollbar,
+            # and full 100-line tech_box has zero clipped inner vertical overflow
+            self.assertLessEqual(dlg.height(), widgets.MAX_DIALOG_HEIGHT)
+            self.assertEqual(
+                dlg.tech_box.verticalScrollBarPolicy(),
+                C.Qt.ScrollBarAlwaysOff,
+            )
+            self.assertEqual(dlg.tech_box.verticalScrollBar().maximum(), 0)
             for card, prev_h in zip(dlg.check_cards, before_card_heights, strict=True):
                 expected_h = (
                     card.heightForWidth(card.width())
@@ -931,7 +951,7 @@ class TestV2DesktopUI(unittest.TestCase):
         win.show()
         win.set_tab("schedule")
         self.app.processEvents()
-        self.assertGreaterEqual(win.table.columnWidth(0), 140)
+        self.assertGreaterEqual(win.table.columnWidth(0), 116)
         self.assertEqual(
             win.table.horizontalHeader().sectionResizeMode(0),
             W.QHeaderView.Fixed,
@@ -941,8 +961,9 @@ class TestV2DesktopUI(unittest.TestCase):
         opt = W.QStyleOptionViewItem()
         idx = win.table.model().index(0, 0)
         hint = delegate.sizeHint(opt, idx)
-        self.assertGreaterEqual(hint.width(), 140)
-        self.assertGreaterEqual(hint.height(), 56)
+        self.assertGreaterEqual(hint.width(), 116)
+        self.assertGreaterEqual(hint.height(), 52)
+        self.assertIn("JST", str(win.table.item(0, 0).toolTip() or ""))
 
         win.set_tab("library")
         self.app.processEvents()
@@ -987,21 +1008,21 @@ class TestV2DesktopUI(unittest.TestCase):
             rejected_calls: list[bool] = []
             dlg.rejected.connect(lambda _c=rejected_calls: _c.append(True))
 
-            with mock.patch.object(W.QMessageBox, "warning") as warn_mock:
-                for attr in edits_attr:
-                    edit = getattr(dlg, attr)
-                    edit.setFocus()
-                    self.app.processEvents()
-                    # Empty / invalid submit should NOT trigger reject/close via header X
-                    if attr == "out_dir_edit":
-                        edit.setText("./relative_invalid")
-                    elif attr in ("refresh_edit", "api_key_edit", "ref_edit"):
-                        edit.setText("")
-                    QtTest.QTest.keyClick(edit, C.Qt.Key_Return)
-                    self.app.processEvents()
-                    self.assertEqual(rejected_calls, [], f"Enter in {attr} triggered reject()")
-                if builder is dialogs.build_settings_dialog:
-                    self.assertGreaterEqual(warn_mock.call_count, 1)
+            for attr in edits_attr:
+                edit = getattr(dlg, attr)
+                edit.setFocus()
+                self.app.processEvents()
+                # Empty / invalid submit should NOT trigger reject/close via header X
+                if attr == "out_dir_edit":
+                    edit.setText("./relative_invalid")
+                elif attr in ("refresh_edit", "api_key_edit", "ref_edit"):
+                    edit.setText("")
+                QtTest.QTest.keyClick(edit, C.Qt.Key_Return)
+                self.app.processEvents()
+                self.assertEqual(rejected_calls, [], f"Enter in {attr} triggered reject()")
+            if builder is dialogs.build_settings_dialog:
+                self.assertEqual(dlg.msg_lbl.severity(), "error")
+                self.assertIn("绝对路径", dlg.msg_lbl.text())
 
     def test_26_bug03_bug12_2_add_episode_error_redacted_and_truncated(self) -> None:
         win, _backend, orch = self._make_online_window()
@@ -1258,13 +1279,13 @@ class TestV2DesktopUI(unittest.TestCase):
         win._toggle_theme()
         self.assertEqual(backend.get_setting("ui_theme"), "system")
 
-        # BUG-10: live + booked => "直播中 · 已预约" with live semantic
+        # BUG-10: live + booked => "直播中 · 等待启动" with live semantic
         status_txt = win_mod._episode_status_text(
             {"is_live": True},
             [{"state": "BOOKED"}],
             [],
         )
-        self.assertEqual(status_txt, "直播中 · 已预约")
+        self.assertEqual(status_txt, "直播中 · 等待启动")
         self.assertEqual(widgets.semantic_for_status(status_txt).semantic, "live")
 
         # BUG-09: expanding adv_panel scrolls inspector down into view
@@ -1285,6 +1306,243 @@ class TestV2DesktopUI(unittest.TestCase):
         add_dlg.mode_combo.setCurrentIndex(add_dlg.mode_combo.findData("vod"))
         self.app.processEvents()
         self.assertEqual(add_dlg.submit_btn.text(), "添加并开始补录")
+
+    def test_31_wave1_alert_banner_status_ttl_and_stop_running_confirm(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        win.show()
+        self.app.processEvents()
+
+        # Baseline status has no trailing period
+        self.assertEqual(win.status.text(), "就绪")
+
+        # Transient status auto-clears back to baseline when timer fires
+        win.set_status("已保存设置", level="success", ttl_ms=50)
+        self.assertEqual(win.status.text(), "已保存设置")
+        self.assertTrue(win._status_timer.isActive())
+        win._restore_baseline_status()
+        self.assertEqual(win.status.text(), "就绪")
+
+        # SQLite readonly sync error displays humanized Chinese banner (zero raw English)
+        with backend._state_lock:
+            backend._sync_error = "attempt to write a readonly database"
+        win.render()
+        self.app.processEvents()
+        self.assertFalse(win.alert_banner.isHidden())
+        self.assertIn("无法写入", win.alert_banner.summary_text())
+        self.assertNotIn("attempt to write", win.alert_banner.summary_text())
+
+        # Dismiss hides banner for same error; race check: newer error B arriving before
+        # dismissing displayed error A must NOT be swallowed on next render.
+        with backend._state_lock:
+            backend._sync_error = "HTTP 503 new outage"
+        win.alert_banner._on_dismiss()
+        win.render()
+        self.app.processEvents()
+        self.assertFalse(win.alert_banner.isHidden())
+        self.assertIn("503", win.alert_banner.summary_text())
+
+        # Dismissing displayed 503 hides banner for 503; clearing sync_error resets state
+        win.alert_banner._on_dismiss()
+        win.render()
+        self.assertTrue(win.alert_banner.isHidden())
+        with backend._state_lock:
+            backend._sync_error = ""
+            backend._last_sync_at = time.time()
+        win.render()
+        self.assertTrue(win.alert_banner.isHidden())
+        self.assertIn("上次刷新", win.status.text())
+
+        # 2A: Stopping RUNNING job requires Chinese confirmation; cancelling BOOKED does not
+        backend.db.upsert_episodes([
+            {"eid": "930001", "gid": "g930001", "title": "Live Recording", "cast": "Host", "series": "S"},
+            {"eid": "930002", "gid": "g930002", "title": "Queued Show", "cast": "Host", "series": "S"},
+        ])
+        backend.db.upsert_job("930001", camera="main", mode="live", state="RUNNING")
+        backend.db.upsert_job("930002", camera="main", mode="live", state="BOOKED")
+        win.render()
+
+        win.select_episode("930001")
+        self.app.processEvents()
+        self.assertEqual(win.cancel_btn.text(), "停止录制")
+        with mock.patch.object(dialogs, "confirm_dialog", return_value=False) as confirm_mock:
+            win.cancel_btn.click()
+            confirm_mock.assert_called_once()
+        # Declining confirmation keeps RUNNING job intact
+        self.assertEqual(backend.jobs_for_episode("930001")[0]["state"], "RUNNING")
+
+        with mock.patch.object(dialogs, "confirm_dialog", return_value=True) as confirm_mock:
+            win.cancel_btn.click()
+            confirm_mock.assert_called_once()
+        self.assertEqual(backend.jobs_for_episode("930001")[0]["state"], "CANCELLED")
+
+        # BOOKED job cancels without modal confirmation
+        win.select_episode("930002")
+        self.app.processEvents()
+        with mock.patch.object(dialogs, "confirm_dialog") as confirm_mock:
+            win.cancel_btn.click()
+            confirm_mock.assert_not_called()
+        self.assertEqual(backend.jobs_for_episode("930002")[0]["state"], "CANCELLED")
+
+    def test_32_wave2_context_toolbar_offline_disabled_and_zero_native_msgbox(self) -> None:
+        # Offline preview: single disabled paradigm (no duplicate auth_btn, disabled online actions)
+        win_prev, _backend_prev = self._make_preview_window()
+        win_prev.show()
+        self.app.processEvents()
+        self.assertTrue(win_prev.auth_btn.isHidden())
+        for btn in (win_prev.diag_btn, win_prev.library_btn, win_prev.refresh_btn, win_prev.add_btn):
+            self.assertFalse(btn.isEnabled())
+            self.assertIn("离线预览", btn.toolTip())
+        # Single solid green Primary CTA: toolbar add_btn is NOT #primary
+        self.assertNotEqual(win_prev.add_btn.objectName(), "primary")
+        self.assertEqual(win_prev.book_btn.objectName(), "primary")
+
+        # Context-driven toolbar per tab
+        win_prev.set_tab("library")
+        self.app.processEvents()
+        self.assertTrue(win_prev.only_follows_chk.isHidden())
+        self.assertTrue(win_prev.follow_btn.isHidden())
+        self.assertTrue(win_prev.refresh_btn.isHidden())
+        self.assertTrue(win_prev.add_btn.isHidden())
+        self.assertFalse(win_prev.open_library_root_btn.isHidden())
+
+        win_prev.set_tab("notices")
+        self.app.processEvents()
+        self.assertTrue(win_prev.only_follows_chk.isHidden())
+        self.assertFalse(win_prev.mark_read_btn.isHidden())
+        self.assertEqual(win_prev.table.horizontalHeaderItem(2).text(), "时间 / 操作")
+
+        # Cross-tab selection isolation (High #1): selecting row 0 in schedule then switching
+        # to notices must clear selection, show inspector_empty (no leaked book_btn), and accept click on row 0
+        win_prev.set_tab("schedule")
+        self.app.processEvents()
+        win_prev.table.selectRow(0)
+        self.app.processEvents()
+        self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_content)
+        win_prev.set_tab("notices")
+        self.app.processEvents()
+        self.assertEqual(win_prev.table.selectionModel().selectedRows(), [])
+        self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_empty)
+        self.assertFalse(win_prev.book_btn.isVisible())
+        if win_prev.table.rowCount() > 0:
+            rect = win_prev.table.visualRect(win_prev.table.model().index(0, 1))
+            QtTest.QTest.mouseClick(win_prev.table.viewport(), C.Qt.LeftButton, pos=rect.center())
+            self.app.processEvents()
+            self.assertIsNotNone(win_prev._selected_notice)
+            self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_content)
+            self.assertFalse(win_prev.book_btn.isVisible())
+
+        # Unselected inspector displays EmptyStateWidget instead of empty QTextEdit skeleton
+        win_prev.set_tab("schedule")
+        win_prev.key = ""
+        win_prev._render_inspector()
+        self.app.processEvents()
+        self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_empty)
+
+        # Offline settings disables stay_awake_chk with explanation
+        s_dlg = self._track(dialogs.build_settings_dialog(win_prev, win_prev))
+        stay_chk = s_dlg.findChild(W.QCheckBox, "stay_awake_chk")
+        self.assertIsNotNone(stay_chk)
+        self.assertFalse(stay_chk.isEnabled())
+
+        # Shared mode/camera options between Inspector & Add Episode dialog (P1-14)
+        win_on, _b_on, _o_on = self._make_online_window()
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win_on, win_on))
+        insp_modes = [win_on.mode_box.itemText(i) for i in range(win_on.mode_box.count())]
+        add_modes = [add_dlg.mode_combo.itemText(i) for i in range(add_dlg.mode_combo.count())]
+        self.assertEqual(insp_modes, add_modes)
+
+        # Dialog height grid clamp across all 5 builders (P1-12)
+        for builder in (
+            dialogs.build_settings_dialog,
+            dialogs.build_library_dialog,
+            dialogs.build_diagnostics_dialog,
+            dialogs.build_auth_setup_dialog,
+            dialogs.build_add_episode_dialog,
+        ):
+            dlg = self._track(builder(win_on, win_on))
+            dlg.show()
+            self.app.processEvents()
+            self.assertLessEqual(dlg.height(), widgets.MAX_DIALOG_HEIGHT)
+
+        # AST gate: zero native QMessageBox / QInputDialog calls anywhere in desktop/
+        for py_file in (REPO_ROOT / "desktop").glob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr in ("QMessageBox", "QInputDialog"):
+                    self.fail(f"Native {node.attr} still referenced in {py_file.name}:{node.lineno}")
+
+    def test_33_wave3_contrast_gate_theme_icons_and_500_row_perf(self) -> None:
+        # WCAG AA contrast ratios for both light & dark modes across full surface matrix
+        for mode in ("light", "dark"):
+            t = theme.TOKENS[mode]
+            for bg_key in (
+                "bg-canvas",
+                "bg-layer",
+                "bg-layer-alt",
+                "bg-control",
+                "bg-control-hover",
+                "bg-selected",
+            ):
+                self.assertGreaterEqual(
+                    theme.contrast_ratio(t["text-primary"], t[bg_key]), 7.0, (mode, bg_key)
+                )
+                self.assertGreaterEqual(
+                    theme.contrast_ratio(t["text-secondary"], t[bg_key]), 4.5, (mode, bg_key)
+                )
+                self.assertGreaterEqual(
+                    theme.contrast_ratio(t["text-tertiary"], t[bg_key]), 4.5, (mode, bg_key)
+                )
+                self.assertGreaterEqual(
+                    theme.contrast_ratio(t["text-disabled"], t[bg_key]), 3.0, (mode, bg_key)
+                )
+        # SpinBox focus rule compensates padding so 2px ring never clips digits
+        qss = theme.build_qss("light")
+        self.assertIn("QSpinBox:focus", qss)
+        self.assertIn("padding-left: 11px", qss)
+
+        # 3-state theme icons (sun / moon / dark_theme) are all valid non-null SVGs
+        win, backend = self._make_preview_window()
+        for pref in ("system", "dark", "light"):
+            backend.update_settings({"ui_theme": pref})
+            win.refresh_theme()
+            self.assertFalse(win.theme_btn.icon().isNull())
+
+        # De-noised 「待开播」 pill has no decorative icon
+        self.assertEqual(widgets.semantic_for_status("待开播").icon, "")
+        self.assertEqual(widgets.semantic_for_status("已预约").icon, "calendar")
+
+        # 500-episode render performance & time sort toggle (Section 8 blind spot #3 & P2-8)
+        win_on, backend_on, _orch = self._make_online_window()
+        now_ts = int(time.time())
+        bulk_eps = [
+            {
+                "eid": str(950000 + i),
+                "gid": f"gid-{950000 + i}",
+                "title": f"节目 #{i}",
+                "program_id": f"p-{i % 10}",
+                "series": f"系列 {i % 10}",
+                "cast": f"出演 {i % 20}",
+                "start_ts": now_ts + 3600 + i * 600,
+                "end_ts": now_ts + 7200 + i * 600,
+                "is_live": False,
+                "cameras": ["main"],
+                "has_archive": False,
+            }
+            for i in range(500)
+        ]
+        backend_on.db.upsert_episodes(bulk_eps)
+        t0 = time.perf_counter()
+        win_on.render()
+        self.app.processEvents()
+        elapsed = time.perf_counter() - t0
+        self.assertGreaterEqual(win_on.table.rowCount(), 500)
+        self.assertLess(elapsed, 2.0, f"500-row render took too long: {elapsed:.2f}s")
+        self.assertEqual(win_on.table.horizontalHeaderItem(0).text(), "时间 ↑")
+        first_asc = win_on.table.item(0, 1).text()
+        win_on._on_header_clicked(0)
+        self.app.processEvents()
+        self.assertEqual(win_on.table.horizontalHeaderItem(0).text(), "时间 ↓")
+        self.assertNotEqual(win_on.table.item(0, 1).text(), first_asc)
 
 
 if __name__ == "__main__":
