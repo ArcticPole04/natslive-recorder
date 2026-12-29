@@ -548,7 +548,7 @@ class NamingSeriesTests(unittest.TestCase):
 
     def test_build_series_output_path(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             ts = 1_767_323_045
 
             p_single = build_series_output_path(

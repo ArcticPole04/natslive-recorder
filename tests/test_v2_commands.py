@@ -499,8 +499,9 @@ class CommandsTests(unittest.TestCase):
 
     def test_doctor_readonly_does_not_create_wal_or_shm_on_wal_db(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            data_dir = Path(td) / "data"
-            out_dir = Path(td) / "out"
+            root = Path(td).resolve()
+            data_dir = root / "data"
+            out_dir = root / "out"
             out_dir.mkdir(parents=True)
             db = AppDB(data_dir)
             db.set_settings({"output_dir": str(out_dir)})

@@ -136,7 +136,7 @@ def _make_deliver_fn(metrics_queue: list[MediaMetrics]):
 class OrchestratorTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.data_dir = self.root / "data"
         self.out_dir = self.root / "recordings"
         self.db = AppDB(self.data_dir)
