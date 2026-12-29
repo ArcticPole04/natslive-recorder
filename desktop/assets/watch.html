@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NATSLIVE 本地实时观看</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
     --bg-canvas: #14181C;
@@ -74,7 +75,8 @@
     border-radius: var(--radius-control); padding: 5px 10px; font-size: 12px; cursor: pointer;
     font-family: var(--font-sans);
   }
-  button:hover, select:hover { border-color: var(--stroke-strong); background: var(--bg-control-hover); }
+  button:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--stroke-strong); background: var(--bg-control-hover); }
+  button:disabled, select:disabled, input:disabled { opacity: .48; cursor: not-allowed; }
   button.active { background: var(--brand); border-color: var(--brand); color: var(--text-on-brand); font-weight: 600; }
   button.active:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
   button.warn { border-color: var(--st-danger); color: var(--st-danger); background: var(--st-danger-tint); }
@@ -145,13 +147,20 @@
   }
   .empty-banner-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
   .empty-banner.hidden { display: none; }
+  .disconnect-banner {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; padding: 24px;
+    background: var(--bg-canvas); color: var(--text-secondary); text-align: center; z-index: 35;
+  }
+  .disconnect-banner-title { font-size: 15px; font-weight: 600; color: var(--st-danger); }
+  .disconnect-banner.hidden { display: none; }
   .hint { font-size: 11px; color: var(--text-secondary); }
 </style>
 </head>
 <body>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><span class="live-dot"></span>NATSLIVE 本地实时观看</div>
+    <div class="brand"><span class="live-dot" aria-hidden="true"></span>NATSLIVE 本地实时观看</div>
     <div class="ep-title" id="epTitle">正在连接本地只读流服务…</div>
     <div class="spacer"></div>
     <div class="group">
@@ -161,49 +170,54 @@
       <select id="selB"></select>
     </div>
     <div class="group">
-      <button id="btnDual" title="并排双屏 (快捷键 1)">并排双屏</button>
-      <button id="btnDual60" title="60/40 主大副小">主大副小</button>
-      <button id="btnPip" title="主画面 + 画中画 (快捷键 2)">画中画</button>
-      <button id="btnSingle" title="单镜头专注，释放另一路解码 (快捷键 3)">单镜头</button>
+      <button id="btnDual" aria-pressed="false" title="并排双屏 (快捷键 1)">并排双屏</button>
+      <button id="btnDual60" aria-pressed="false" title="60/40 主大副小">主大副小</button>
+      <button id="btnPip" aria-pressed="false" title="主画面 + 画中画 (快捷键 2)">画中画</button>
+      <button id="btnSingle" aria-pressed="true" title="单镜头专注，释放另一路解码 (快捷键 3)">单镜头</button>
       <button id="btnSwap" title="互换 A/B 镜头与声音焦点 (快捷键 S)">互换 A/B</button>
     </div>
     <div class="group">
-      <button id="btnSync" class="active" title="拖动或暂停主画面时联动同步副画面">同步锁: 开</button>
-      <button id="btnSolo" class="active" title="只允许一路出声，防止同场双机位回声">防回声: 开</button>
+      <button id="btnSync" class="active" aria-pressed="true" title="拖动或暂停主画面时联动同步副画面">同步锁: 开</button>
+      <button id="btnSolo" class="active" aria-pressed="true" title="只允许一路出声，防止同场双机位回声">防回声: 开</button>
     </div>
   </header>
 
   <main class="stage layout-single" id="stage">
-    <div class="empty-banner" id="emptyBanner">
+    <div class="empty-banner" id="emptyBanner" role="status" aria-live="polite">
       <div class="empty-banner-title">当前没有正在进行的直播录制</div>
-      <div class="hint">仅直播录制（phase=live）支持实时观看；回放补录请在下载完成后通过「查看录制素材」播放。</div>
+      <div class="hint">仅正在进行的直播录制支持实时观看；回放补录请在下载完成后前往「成片库」播放。</div>
     </div>
 
-    <section class="slot slot-a audio-focus" id="slotA">
+    <div class="disconnect-banner hidden" id="disconnectBanner" role="alert" aria-live="assertive">
+      <div class="disconnect-banner-title">本地实时观看服务连接已断开</div>
+      <div class="hint" id="disconnectDetail">无法连接到本地只读流服务，请确认录制仍在运行；如桌面端已重启，请重新从桌面端打开实时观看。</div>
+    </div>
+
+    <section class="slot slot-a audio-focus" id="slotA" aria-label="镜头 A 播放区">
       <div class="slot-hud-top">
         <span class="badge live" id="badgeA">镜头 A</span>
         <span class="badge" id="metaA">--</span>
       </div>
       <video id="vidA" playsinline autoplay></video>
-      <div class="slot-status" id="statusA">等待首个分片写入…</div>
+      <div class="slot-status" id="statusA" role="status" aria-live="polite">等待首个分片写入…</div>
       <div class="slot-hud-bottom">
-        <button class="slot-btn sound-on" id="audioA">声音: 开</button>
-        <input id="volA" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1">
+        <button class="slot-btn sound-on" id="audioA" aria-pressed="true">声音: 开</button>
+        <input id="volA" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1" aria-label="镜头 A 音量">
         <div class="spacer"></div>
         <button class="slot-btn" id="pipWinA" title="浏览器画中画悬浮窗">悬浮小窗</button>
       </div>
     </section>
 
-    <section class="slot slot-b" id="slotB">
+    <section class="slot slot-b" id="slotB" aria-label="镜头 B 播放区">
       <div class="slot-hud-top">
         <span class="badge" id="badgeB">镜头 B</span>
         <span class="badge" id="metaB">--</span>
       </div>
       <video id="vidB" playsinline autoplay muted></video>
-      <div class="slot-status" id="statusB">未选择第二镜头</div>
+      <div class="slot-status" id="statusB" role="status" aria-live="polite">未选择第二镜头</div>
       <div class="slot-hud-bottom">
-        <button class="slot-btn" id="audioB">声音: 静音</button>
-        <input id="volB" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1">
+        <button class="slot-btn" id="audioB" aria-pressed="false">声音: 静音</button>
+        <input id="volB" class="vol-slider" type="range" min="0" max="1" step="0.05" value="1" aria-label="镜头 B 音量">
         <div class="spacer"></div>
         <button class="slot-btn" id="pipCornerBtn" title="切换画中画角落" style="display:none;">切角</button>
         <button class="slot-btn" id="swapQuickB" title="点此切为主画面">切为主画面</button>
@@ -214,7 +228,7 @@
   <footer class="controls">
     <button id="btnPlay" title="播放 / 暂停 (Space)">暂停</button>
     <button id="btnBack10" title="回退 10 秒">-10s</button>
-    <input class="scrubber" id="scrubber" type="range" min="0" max="0" step="0.5" value="0">
+    <input class="scrubber" id="scrubber" type="range" min="0" max="0" step="0.5" value="0" aria-label="直播回看进度">
     <span class="time-readout" id="timeReadout">00:00 / 00:00</span>
     <button id="btnLive" class="active" title="跳回最新直播边缘 (L)">回到最新 LIVE</button>
     <button id="btnFull" title="全屏 (F)">全屏</button>
@@ -233,6 +247,8 @@
     selB: document.getElementById("selB"),
     stage: document.getElementById("stage"),
     emptyBanner: document.getElementById("emptyBanner"),
+    disconnectBanner: document.getElementById("disconnectBanner"),
+    disconnectDetail: document.getElementById("disconnectDetail"),
     slotA: document.getElementById("slotA"),
     slotB: document.getElementById("slotB"),
     vidA: document.getElementById("vidA"),
@@ -277,6 +293,10 @@
     userSelected: false,
     userLayout: false,
     scrubbing: false,
+    disconnected: false,
+    pollFailures: 0,
+    pollSeq: 0,
+    pollAbort: null,
   };
 
   const players = {
@@ -315,6 +335,10 @@
     const p = players[slot];
     const vid = slot === "A" ? els.vidA : els.vidB;
     const statusEl = slot === "A" ? els.statusA : els.statusB;
+    if (state.disconnected) {
+      if (p.mode || p.attachedKey) destroyPlayer(slot);
+      return;
+    }
     if (slot === "B" && state.layout === "single") {
       if (p.mode) destroyPlayer("B");
       return;
@@ -399,11 +423,15 @@
     els.audioB.textContent = els.vidB.muted ? "声音: 静音" : "声音: 开";
     els.audioA.classList.toggle("sound-on", !els.vidA.muted);
     els.audioB.classList.toggle("sound-on", !els.vidB.muted);
+    els.audioA.setAttribute("aria-pressed", String(!els.vidA.muted));
+    els.audioB.setAttribute("aria-pressed", String(!els.vidB.muted));
     els.btnSolo.classList.toggle("active", state.audioSolo);
+    els.btnSolo.setAttribute("aria-pressed", String(state.audioSolo));
     els.btnSolo.textContent = state.audioSolo ? "防回声: 开" : "防回声: 关";
   }
 
   function setLayout(mode, manual = false) {
+    if (state.disconnected) return;
     if (manual) state.userLayout = true;
     state.layout = mode;
     const corners = ["", "pip-bl", "pip-tl", "pip-tr"];
@@ -412,6 +440,10 @@
     els.btnDual60.classList.toggle("active", mode === "dual-60");
     els.btnPip.classList.toggle("active", mode === "pip");
     els.btnSingle.classList.toggle("active", mode === "single");
+    els.btnDual.setAttribute("aria-pressed", String(mode === "dual"));
+    els.btnDual60.setAttribute("aria-pressed", String(mode === "dual-60"));
+    els.btnPip.setAttribute("aria-pressed", String(mode === "pip"));
+    els.btnSingle.setAttribute("aria-pressed", String(mode === "single"));
     els.pipCornerBtn.style.display = mode === "pip" ? "" : "none";
     if (mode === "single") {
       destroyPlayer("B");
@@ -420,6 +452,7 @@
       attachPlayer("B", findStream(state.idB));
     }
     applyAudio();
+    updateHud();
   }
 
   function syncSecondaryToPrimary(forceSeek = false) {
@@ -488,10 +521,43 @@
   function updateHud() {
     const sA = findStream(state.idA);
     const sB = findStream(state.idB);
-    els.emptyBanner.classList.toggle("hidden", state.streams.length > 0);
+    const hasStreams = !state.disconnected && state.streams.length > 0;
+    const overlayActive = state.disconnected || !hasStreams;
+    els.disconnectBanner.classList.toggle("hidden", !state.disconnected);
+    els.emptyBanner.classList.toggle("hidden", state.disconnected || hasStreams);
+    els.slotA.inert = overlayActive;
+    els.slotA.setAttribute("aria-hidden", String(overlayActive));
+    const slotBHidden = overlayActive || state.layout === "single";
+    els.slotB.inert = slotBHidden;
+    els.slotB.setAttribute("aria-hidden", String(slotBHidden));
+    els.selA.disabled = state.disconnected || !hasStreams;
+    els.selB.disabled = state.disconnected || !hasStreams;
+    els.btnDual.disabled = state.disconnected;
+    els.btnDual60.disabled = state.disconnected;
+    els.btnPip.disabled = state.disconnected;
+    els.btnSingle.disabled = state.disconnected;
+    els.btnSync.disabled = state.disconnected;
+    els.btnSolo.disabled = state.disconnected;
+    els.btnSwap.disabled = !hasStreams || !state.idB;
+    els.btnPlay.disabled = !hasStreams || !sA;
+    els.btnBack10.disabled = !hasStreams || !sA;
+    els.scrubber.disabled = !hasStreams || !sA;
+    els.btnLive.disabled = !hasStreams || !sA;
+    if (state.disconnected) {
+      els.epTitle.textContent = "本地流服务已断开";
+      els.badgeA.textContent = "镜头 A · 已断开";
+      els.badgeB.textContent = "镜头 B · 已断开";
+      els.badgeA.classList.remove("live");
+      els.badgeB.classList.remove("live");
+      els.btnLive.classList.remove("active");
+      els.btnPlay.textContent = "播放";
+      return;
+    }
     els.epTitle.textContent = sA ? `${sA.title || "#" + sA.episode_id}` : "等待直播流…";
     els.badgeA.textContent = sA ? `${sA.camera_label}${sA.active ? " · LIVE" : " · 已结束"}` : "镜头 A";
     els.badgeB.textContent = sB ? `${sB.camera_label}${sB.active ? " · LIVE" : " · 已结束"}` : "镜头 B";
+    els.badgeA.classList.toggle("live", Boolean(sA && sA.active));
+    els.badgeB.classList.toggle("live", Boolean(sB && sB.active));
     const fmtMeta = (s, vid) => {
       if (!s) return "--";
       const res = vid.videoWidth ? `${vid.videoWidth}x${vid.videoHeight}` : "";
@@ -515,24 +581,75 @@
       const lag = Math.max(0, end - vA.currentTime);
       els.timeReadout.textContent = `${fmtTime(vA.currentTime)} / ${fmtTime(end)}`;
       els.btnLive.classList.toggle("active", lag < 9);
+    } else if (!hasStreams) {
+      els.scrubber.min = "0";
+      els.scrubber.max = "0";
+      els.scrubber.value = "0";
+      els.timeReadout.textContent = "00:00 / 00:00";
+      els.btnLive.classList.remove("active");
     }
     els.btnPlay.textContent = vA.paused ? "播放" : "暂停";
   }
 
+  function handlePollFailure(reasonText) {
+    state.pollFailures += 1;
+    if (!state.disconnected) {
+      state.disconnected = true;
+      destroyPlayer("A");
+      destroyPlayer("B");
+    }
+    els.disconnectDetail.textContent = reasonText;
+    updateHud();
+  }
+
+  function pickPreferredStreams() {
+    if (!preferredEp) return state.streams;
+    const matched = state.streams.filter((s) => s.episode_id === preferredEp);
+    return matched.length > 0 ? matched : state.streams;
+  }
+
   async function pollStreams() {
+    const mySeq = ++state.pollSeq;
+    if (state.pollAbort) {
+      try { state.pollAbort.abort(); } catch (_e) {}
+    }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.pollAbort = ctrl;
+    const timeoutId = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_e) {} }, 1800) : null;
     try {
-      const resp = await fetch("streams.json", { cache: "no-store" });
-      if (!resp.ok) return;
+      const fetchOpts = ctrl ? { cache: "no-store", signal: ctrl.signal } : { cache: "no-store" };
+      const resp = await fetch("streams.json", fetchOpts);
+      if (mySeq !== state.pollSeq) return;
+      if (!resp.ok) {
+        handlePollFailure(
+          resp.status === 403
+            ? "会话令牌已失效或被拒绝（HTTP 403），请重新从桌面端打开实时观看。"
+            : `本地流服务返回异常状态（HTTP ${resp.status}），正在等待恢复…`
+        );
+        return;
+      }
       const data = await resp.json();
+      if (mySeq !== state.pollSeq) return;
+      state.pollFailures = 0;
+      state.disconnected = false;
       state.streams = Array.isArray(data.streams) ? data.streams : [];
     } catch (_err) {
+      if (mySeq !== state.pollSeq) return;
+      handlePollFailure("无法连接到本地只读流服务，请确认录制仍在运行；如桌面端已重启，请重新从桌面端打开实时观看。");
       return;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (state.pollAbort === ctrl) state.pollAbort = null;
     }
 
-    if (!state.userSelected) {
-      const chosen = preferredEp
-        ? state.streams.filter((s) => s.episode_id === preferredEp)
-        : state.streams;
+    if (state.streams.length === 0) {
+      state.idA = "";
+      state.idB = "";
+      state.userSelected = false;
+      state.userLayout = false;
+      if (state.layout !== "single") setLayout("single", false);
+    } else if (!state.userSelected) {
+      const chosen = pickPreferredStreams();
       const nextA = chosen[0] ? chosen[0].stream_id : "";
       const nextB = chosen[1] ? chosen[1].stream_id : "";
       state.idA = nextA;
@@ -544,6 +661,12 @@
     } else {
       if (state.idA && !findStream(state.idA)) state.idA = "";
       if (state.idB && !findStream(state.idB)) state.idB = "";
+      if (!state.idA && !state.idB) {
+        state.userSelected = false;
+        const chosen = pickPreferredStreams();
+        state.idA = chosen[0] ? chosen[0].stream_id : "";
+        state.idB = chosen[1] ? chosen[1].stream_id : "";
+      }
     }
 
     renderSelectors();
@@ -555,12 +678,14 @@
   }
 
   els.selA.addEventListener("change", () => {
+    if (state.disconnected) return;
     state.userSelected = true;
     state.idA = els.selA.value;
     attachPlayer("A", findStream(state.idA));
     updateHud();
   });
   els.selB.addEventListener("change", () => {
+    if (state.disconnected) return;
     state.userSelected = true;
     state.idB = els.selB.value;
     if (state.idB && state.layout === "single") setLayout("dual", true);
@@ -573,12 +698,13 @@
   els.btnPip.addEventListener("click", () => setLayout("pip", true));
   els.btnSingle.addEventListener("click", () => setLayout("single", true));
   els.pipCornerBtn.addEventListener("click", () => {
+    if (state.disconnected) return;
     state.pipCorner = (state.pipCorner + 1) % 4;
     setLayout("pip", true);
   });
 
   function swapSlots() {
-    if (!state.idB) return;
+    if (state.disconnected || !state.idB) return;
     state.userSelected = true;
     const tmp = state.idA;
     state.idA = state.idB;
@@ -596,6 +722,7 @@
   els.btnSync.addEventListener("click", () => {
     state.syncLock = !state.syncLock;
     els.btnSync.classList.toggle("active", state.syncLock);
+    els.btnSync.setAttribute("aria-pressed", String(state.syncLock));
     els.btnSync.textContent = state.syncLock ? "同步锁: 开" : "同步锁: 关";
     if (state.syncLock) syncSecondaryToPrimary(true);
   });
@@ -659,16 +786,20 @@
 
   document.addEventListener("keydown", (ev) => {
     if (ev.target && ["INPUT", "SELECT", "TEXTAREA"].includes(ev.target.tagName)) return;
-    if (ev.code === "Space") { ev.preventDefault(); els.btnPlay.click(); }
-    else if (ev.key === "1") setLayout("dual", true);
+    if (ev.key.toLowerCase() === "f") { els.btnFull.click(); return; }
+    if (state.disconnected) return;
+    if (ev.code === "Space") {
+      if (!els.btnPlay.disabled) { ev.preventDefault(); els.btnPlay.click(); }
+    } else if (ev.key === "1") setLayout("dual", true);
     else if (ev.key === "2") setLayout("pip", true);
     else if (ev.key === "3") setLayout("single", true);
     else if (ev.key.toLowerCase() === "s") swapSlots();
     else if (ev.key.toLowerCase() === "m") {
+      if (!state.streams.length) return;
       if (state.soundFocus === "A") els.audioA.click(); else els.audioB.click();
+    } else if (ev.key.toLowerCase() === "l") {
+      if (!els.btnLive.disabled) jumpLive();
     }
-    else if (ev.key.toLowerCase() === "l") jumpLive();
-    else if (ev.key.toLowerCase() === "f") els.btnFull.click();
   });
 
   applyAudio();

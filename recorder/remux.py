@@ -504,7 +504,7 @@ def deliver_recording(
         else "0:a:0"
     )
     part_path = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:8]}.part.mp4")
-    cmd = [
+    base_cmd = [
         str(resolved_tools.ffmpeg),
         "-nostdin",
         "-hide_banner",
@@ -523,8 +523,8 @@ def deliver_recording(
         "copy",
     ]
     if staging_metrics.audio_codec.lower() == "aac":
-        cmd.extend(["-bsf:a", "aac_adtstoasc"])
-    cmd.extend(["-movflags", "+faststart", str(part_path)])
+        base_cmd.extend(["-bsf:a", "aac_adtstoasc"])
+    cmd = [*base_cmd, "-movflags", "+faststart", str(part_path)]
 
     remux_ok = False
     mp4_metrics = MediaMetrics()
@@ -543,6 +543,39 @@ def deliver_recording(
             mp4_metrics = probe_media(part_path, ffprobe=resolved_tools.ffprobe)
             if mp4_metrics.valid:
                 remux_ok = True
+        elif (
+            proc.returncode != 0
+            and not part_path.exists()
+            and "permission denied" in (proc.stderr or "").lower()
+        ):
+            # Fallback when OS security policy (e.g. Controlled Folder Access) blocks
+            # ffmpeg.exe from creating output files directly while Python can write.
+            pipe_cmd = [
+                *base_cmd,
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]
+            try:
+                with part_path.open("wb") as fh:
+                    pipe_proc = subprocess.run(
+                        pipe_cmd,
+                        stdout=fh,
+                        stderr=subprocess.PIPE,
+                        timeout=timeout_s,
+                        check=False,
+                        creationflags=_SUBPROCESS_FLAGS,
+                    )
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if pipe_proc.returncode == 0 and part_path.is_file() and part_path.stat().st_size > 0:
+                    mp4_metrics = probe_media(part_path, ffprobe=resolved_tools.ffprobe)
+                    if mp4_metrics.valid:
+                        remux_ok = True
+            except (subprocess.TimeoutExpired, OSError):
+                remux_ok = False
     except (subprocess.TimeoutExpired, OSError):
         remux_ok = False
 

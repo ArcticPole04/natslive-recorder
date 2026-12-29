@@ -291,6 +291,48 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
             self.assertTrue(res_ts.file_path.is_file())
             self.assertFalse(staging_ts.exists())
 
+    def test_deliver_recording_pipe_fallback_on_permission_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out_dir = tmp_dir / "out"
+            staging = tmp_dir / "staging_perm.ts"
+            _generate_synthetic_ts(self.tools, staging, size="320x180", fps=25, duration=2)
+            mp4_bytes = _remux_ts_to_mp4_bytes(self.tools, staging)
+            target = out_dir / "episode_perm.mp4"
+
+            real_run = subprocess.run
+            ffmpeg_calls: list[list[str]] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                if Path(cmd[0]).name.lower().startswith("ffmpeg"):
+                    ffmpeg_calls.append(list(cmd))
+                    if cmd[-1] == "pipe:1":
+                        fh = kwargs.get("stdout")
+                        assert fh is not None
+                        fh.write(mp4_bytes)
+                        return subprocess.CompletedProcess(cmd, returncode=0, stdout=None, stderr=b"")
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        returncode=-13,
+                        stdout="",
+                        stderr=f"Error opening output {cmd[-1]}: Permission denied\n",
+                    )
+                return real_run(cmd, *args, **kwargs)
+
+            with patch("recorder.remux.subprocess.run", side_effect=fake_run):
+                res = deliver_recording(staging, target, container="mp4", tools=self.tools, delete_staging=True)
+
+            self.assertEqual(len(ffmpeg_calls), 2)
+            self.assertIn("+faststart", ffmpeg_calls[0])
+            self.assertEqual(ffmpeg_calls[1][-1], "pipe:1")
+            self.assertTrue(res.ok, res)
+            self.assertEqual(res.container, "mp4")
+            self.assertFalse(res.fallback_to_ts)
+            self.assertEqual(res.file_path, target)
+            self.assertTrue(target.is_file())
+            self.assertFalse(staging.exists())
+            self.assertTrue(res.metrics.valid)
+
     def test_deliver_recording_fallback_to_ts_on_ffmpeg_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

@@ -1,0 +1,153 @@
+"""Offline contract tests for the repeatable acceptance harness and watch.html a11y/failure UX."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import run_acceptance as acc  # noqa: E402
+
+
+class TestWatchHtmlAccessibilityAndResilience(unittest.TestCase):
+    def setUp(self) -> None:
+        self.html = (REPO_ROOT / "desktop" / "assets" / "watch.html").read_text(encoding="utf-8")
+
+    def test_inline_favicon_prevents_403_console_error(self) -> None:
+        self.assertIn('<link rel="icon" href="data:,">', self.html)
+
+    def test_all_sliders_have_aria_labels(self) -> None:
+        self.assertIn('id="volA"', self.html)
+        self.assertIn('aria-label="镜头 A 音量"', self.html)
+        self.assertIn('id="volB"', self.html)
+        self.assertIn('aria-label="镜头 B 音量"', self.html)
+        self.assertIn('id="scrubber"', self.html)
+        self.assertIn('aria-label="直播回看进度"', self.html)
+
+    def test_status_and_disconnect_alert_landmarks_present(self) -> None:
+        self.assertIn('id="emptyBanner" role="status" aria-live="polite"', self.html)
+        self.assertIn('id="disconnectBanner" role="alert" aria-live="assertive"', self.html)
+        self.assertIn("handlePollFailure", self.html)
+        self.assertIn("els.slotA.inert = overlayActive", self.html)
+        self.assertIn("els.slotB.inert = slotBHidden", self.html)
+
+    def test_disconnected_guards_abort_and_preferred_fallback(self) -> None:
+        self.assertIn("if (state.disconnected) return;", self.html)
+        self.assertIn("els.selA.disabled = state.disconnected", self.html)
+        self.assertIn("AbortController", self.html)
+        self.assertIn("if (mySeq !== state.pollSeq) return;", self.html)
+        self.assertIn("function pickPreferredStreams()", self.html)
+
+    def test_no_v1_jargon_in_empty_banner(self) -> None:
+        self.assertNotIn("phase=live", self.html)
+        self.assertNotIn("查看录制素材", self.html)
+        self.assertIn("成片库", self.html)
+
+
+class TestAcceptanceHarnessContract(unittest.TestCase):
+    def test_no_assert_statements_in_acceptance_runner(self) -> None:
+        src = (REPO_ROOT / "scripts" / "run_acceptance.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="scripts/run_acceptance.py")
+        asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(asserts, [], f"Found ast.Assert lines vulnerable to python -O: {asserts}")
+
+    def test_sanitize_evidence_redacts_tokens_secrets_and_user_paths(self) -> None:
+        raw = (
+            "GET http://127.0.0.1:51234/ZdJ8b4pvBTqibUqsuqpxUloGaSAXLm6G/streams.json "
+            "rel=/ZdJ8b4pvBTqibUqsuqpxUloGaSAXLm6G/streams.json "
+            "proxy=http://alice:TopSecret99@proxy.example.com:8080 tok=EPHEMERAL_TOK_123 "
+            r"win=C:\Users\alice_dev\AppData\Local\Temp\run1 posix=/Users/bob_dev/tmp/x"
+        )
+        cleaned = acc.sanitize_evidence_text(raw, ("EPHEMERAL_TOK_123",))
+        self.assertNotIn("ZdJ8b4pvBTqibUqsuqpxUloGaSAXLm6G", cleaned)
+        self.assertNotIn("TopSecret99", cleaned)
+        self.assertNotIn("EPHEMERAL_TOK_123", cleaned)
+        self.assertNotIn("alice_dev", cleaned)
+        self.assertNotIn("bob_dev", cleaned)
+        self.assertIn("/<REDACTED_TOKEN>/streams.json", cleaned)
+        self.assertIn("<REDACTED_SECRET>", cleaned)
+        self.assertIn("<USER_HOME>", cleaned)
+
+    def test_console_parser_fails_closed_on_unrecognized_output(self) -> None:
+        self.assertEqual(acc._parse_console_error_count("Total messages: 0 (Errors: 0, Warnings: 0)"), (0, 0))
+        self.assertEqual(acc._parse_console_error_count("Total messages: 2 (Errors: 2, Warnings: 0)"), (2, 0))
+        with self.assertRaises(acc.AcceptanceAssertionError):
+            acc._parse_console_error_count("Error: browser_console_messages failed")
+
+    def test_rejects_non_empty_out_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="natslive_acc_nonempty_") as td:
+            out_dir = Path(td)
+            (out_dir / "stale_artifact.txt").write_text("old", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                acc.run_acceptance(out_dir=out_dir, mode="quick", suite="cli")
+
+    def test_rejects_out_dir_inside_repo_root(self) -> None:
+        in_repo = REPO_ROOT / "_should_never_be_created_acceptance_out"
+        with self.assertRaises(ValueError):
+            acc.run_acceptance(out_dir=in_repo, mode="quick", suite="cli")
+        self.assertFalse(in_repo.exists())
+        with self.assertRaises(ValueError):
+            acc.run_acceptance(out_dir=REPO_ROOT, mode="quick", suite="cli")
+
+    def test_git_unavailable_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="natslive_acc_nogit_") as td:
+            out_dir = Path(td) / "evidence"
+            fake_snap = {"available": False, "head": "", "status_lines": [], "status_sha256": ""}
+            with mock.patch.object(acc, "_git_snapshot", return_value=fake_snap):
+                report = acc.run_acceptance(out_dir=out_dir, mode="quick", suite="cli")
+            self.assertFalse(report["git"]["repo_unchanged"])
+            self.assertFalse(report["ok"])
+
+    def test_require_still_enforced_under_python_dash_o(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cp = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-O",
+                "-c",
+                "from scripts.run_acceptance import _require; _require(False, 'boom_under_O')",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("boom_under_O", cp.stderr)
+
+    def test_quick_cli_suite_produces_redacted_evidence_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="natslive_acc_unit_") as td:
+            out_dir = Path(td) / "evidence"
+            report = acc.run_acceptance(out_dir=out_dir, mode="quick", suite="cli")
+            self.assertTrue(report["ok"], report)
+            self.assertTrue(report["git"]["repo_unchanged"])
+            self.assertEqual(report["counts"]["fail"], 0)
+            self.assertGreaterEqual(report["counts"]["pass"], 2)
+            json_path = Path(report["report_json"])
+            md_path = Path(report["report_md"])
+            self.assertTrue(json_path.is_file())
+            self.assertTrue(md_path.is_file())
+            raw_json = json_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw_json)
+            self.assertEqual(parsed["schema"], acc.SCHEMA_VERSION)
+            self.assertEqual(parsed["evidence_dir"], "evidence")
+            self.assertNotIn("C:\\Users\\", raw_json)
+            self.assertIn("cli_doctor_bundle.txt", parsed["artifact_checksums"])
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("cli.status_and_doctor_readonly_bundle", md_text)
+            self.assertIn("cli.failure_invalid_proxy_zero_leak", md_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
