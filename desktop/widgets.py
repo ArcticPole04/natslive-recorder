@@ -9,7 +9,7 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
-from . import icons, theme
+from . import chrome, icons, theme
 
 BOOKING_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("自动判断（推荐）", "auto"),
@@ -18,15 +18,15 @@ BOOKING_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
 )
 
 BOOKING_CAMERA_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("仅主机位", "main"),
     ("双机位（主+副）", "both"),
+    ("仅主机位", "main"),
     ("仅副机位", "secondary"),
 )
 
 DIALOG_SIZE_PRESETS: dict[str, tuple[int, int]] = {
-    "compact": (500, 340),
-    "standard": (700, 500),
-    "wide": (760, 540),
+    "compact": (500, 360),
+    "standard": (700, 520),
+    "wide": (760, 560),
 }
 MAX_DIALOG_HEIGHT = 600
 
@@ -55,7 +55,7 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("warning", "question_circle", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("待确认",),
+        ("待确认", "已中断"),
         StatusSpec("warning", "question_circle", False, "st-warning", "st-warning-tint"),
     ),
     (
@@ -63,7 +63,7 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("warning", "person_question", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("等待回放", "等待补全", "等待补录"),
+        ("等待回放", "等待补全", "等待补录", "排队等待"),
         StatusSpec("warning", "clock", False, "st-warning", "st-warning-tint"),
     ),
     (
@@ -358,11 +358,13 @@ class StatusBadgeDelegate(W.QStyledItemDelegate):
         index: C.QModelIndex,
     ) -> C.QSize:
         text = str(index.data(C.Qt.DisplayRole) or "")
-        if index.data(C.Qt.UserRole + 4) == "timestamp":
+        role_kind = index.data(C.Qt.UserRole + 4)
+        if role_kind in ("timestamp", "telemetry"):
             mono = G.QFont("Cascadia Mono")
             mono.setStyleHint(G.QFont.Monospace)
             mono.setPixelSize(12)
-            w = max(124, G.QFontMetrics(mono).horizontalAdvance(text) + 24)
+            min_w = 152 if role_kind == "telemetry" else 124
+            w = max(min_w, G.QFontMetrics(mono).horizontalAdvance(text) + 24)
             return C.QSize(w, 52)
         f = G.QFont(option.font)
         f.setPixelSize(12)
@@ -382,15 +384,19 @@ class StatusBadgeDelegate(W.QStyledItemDelegate):
         _paint_row_bg(painter, option, index, draw_left_bar=False)
         text = str(index.data(C.Qt.DisplayRole) or "")
         inner = option.rect.adjusted(6, 0, -10, 0)
-        if index.data(C.Qt.UserRole + 4) == "timestamp":
+        role_kind = index.data(C.Qt.UserRole + 4)
+        if role_kind in ("timestamp", "telemetry"):
             m = theme.current_mode()
             painter.save()
             mono = G.QFont("Cascadia Mono")
             mono.setStyleHint(G.QFont.Monospace)
             mono.setPixelSize(12)
             painter.setFont(mono)
-            painter.setPen(G.QColor(theme.token(m, "text-secondary")))
-            painter.drawText(inner, C.Qt.AlignRight | C.Qt.AlignVCenter, text)
+            color_tok = "brand" if role_kind == "telemetry" else "text-secondary"
+            painter.setPen(G.QColor(theme.token(m, color_tok)))
+            fm = G.QFontMetrics(mono)
+            elided = fm.elidedText(text, C.Qt.ElideRight, max(20, inner.width()))
+            painter.drawText(inner, C.Qt.AlignRight | C.Qt.AlignVCenter, elided)
             painter.restore()
             return
         if text == "查看详情":
@@ -630,19 +636,19 @@ class MonitorBar(W.QFrame):
             "录制中",
             "record",
             accent_token="st-live-dot",
-            tooltip="点击查看正在录制的任务",
+            tooltip="点击前往任务中心查看正在录制的任务",
         )
         self.card_pending = MetricCard(
-            "录制队列",
+            "待录/排队",
             "clock",
             accent_token="st-warning",
-            tooltip="点击查看录制队列（按场次计）",
+            tooltip="点击前往任务中心查看预约守候与排队下载任务",
         )
         self.card_error = MetricCard(
             "异常",
             "warning",
             accent_token="text-secondary",
-            tooltip="点击前往通知页查看异常详情",
+            tooltip="点击查看异常任务或同步异常详情",
         )
         self.card_disk = MetricCard(
             "磁盘剩余",
@@ -680,24 +686,28 @@ class MonitorBar(W.QFrame):
         active: int,
         pending: int,
         pending_jobs: int | None = None,
+        pending_sub: str = "",
         errors: int,
         disk_text: str,
     ) -> None:
         active_sub = "路" if active > 0 else ""
-        pending_sub = ""
-        if pending_jobs is not None and pending_jobs > pending:
-            pending_sub = f"{pending_jobs} 路"
+        if pending_sub:
+            resolved_pending_sub = pending_sub
+        elif pending_jobs is not None and pending_jobs > pending:
+            resolved_pending_sub = f"{pending_jobs} 路"
+        else:
+            resolved_pending_sub = ""
         err_sub = "查看" if errors > 0 else ""
 
         self.card_active.set_value(str(active), danger=False, sub_text=active_sub)
-        self.card_pending.set_value(str(pending), danger=False, sub_text=pending_sub)
+        self.card_pending.set_value(str(pending), danger=False, sub_text=resolved_pending_sub)
         self.card_error.set_value(str(errors), danger=errors > 0, sub_text=err_sub)
         self.card_disk.set_value(disk_text, danger=False)
 
         pending_part = (
-            f"{pending} 场队列（{pending_jobs} 路）"
-            if pending_jobs is not None and pending_jobs > pending
-            else f"{pending} 场队列"
+            f"{pending} 项待录（{resolved_pending_sub}）"
+            if resolved_pending_sub
+            else f"{pending} 项待录"
         )
         parts = [f"{active} 路录制中", pending_part]
         if errors > 0:
@@ -1023,18 +1033,6 @@ class TaskCard(W.QFrame):
             lay.addWidget(alert_box)
 
 
-def apply_dialog_shadow(dialog: W.QDialog) -> None:
-    """Attach subtle Fluent drop shadow when supported (no-op if offscreen)."""
-    try:
-        effect = W.QGraphicsDropShadowEffect(dialog)
-        effect.setBlurRadius(24)
-        effect.setOffset(0, 8)
-        effect.setColor(G.QColor(0, 0, 0, 46))
-        dialog.setGraphicsEffect(effect)
-    except Exception:
-        pass
-
-
 def _screen_max_dialog_height(parent: W.QWidget | None = None) -> int:
     screen = None
     if parent is not None:
@@ -1061,7 +1059,7 @@ def build_dialog_chrome(
     min_height: int = 0,
     preset: str | None = None,
 ) -> tuple[W.QVBoxLayout, W.QHBoxLayout]:
-    """Apply Fluent 3 dialog skeleton with unified grid sizing & screen-height clamping."""
+    """Apply frameless Fluent 3 dialog skeleton with single compact titlebar & zero black corners."""
     dlg.setWindowTitle(title_text)
     max_h = _screen_max_dialog_height(dlg.parentWidget())
     if preset and preset in DIALOG_SIZE_PRESETS:
@@ -1076,17 +1074,22 @@ def build_dialog_chrome(
         if min_height:
             dlg.setMinimumHeight(min(min_height, max_h))
     dlg.setMaximumHeight(max_h)
-    apply_dialog_shadow(dlg)
-    theme.sync_window_titlebar(dlg)
 
     outer = W.QVBoxLayout(dlg)
     outer.setContentsMargins(0, 0, 0, 0)
     outer.setSpacing(0)
 
-    # Reuse the native OS title bar and close button (no redundant inner header).
+    # Single compact integrated titlebar (replaces OS caption cleanly without double headers).
+    titlebar = chrome.DialogTitleBar(title_text, dlg)
+    outer.addWidget(titlebar)
+    dlg.titlebar = titlebar  # type: ignore[attr-defined]
+    set_tb = getattr(dlg, "set_frameless_titlebar", None)
+    if callable(set_tb):
+        set_tb(titlebar)
+
     body_wrap = W.QWidget()
     body_lay = W.QVBoxLayout(body_wrap)
-    body_lay.setContentsMargins(24, 18, 24, 16)
+    body_lay.setContentsMargins(24, 14, 24, 16)
     body_lay.setSpacing(12)
     outer.addWidget(body_wrap, 1)
 
@@ -1111,8 +1114,8 @@ def build_message_dialog(
     cancel_text: str = "",
     danger: bool = False,
 ) -> W.QDialog:
-    """Build a localized Fluent 3 alert/confirm dialog (zero native QMessageBox)."""
-    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    """Build a localized frameless Fluent 3 alert/confirm dialog (zero native QMessageBox)."""
+    dlg = chrome.FramelessDialog(parent if isinstance(parent, W.QWidget) else None, resizable=False)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("fluent_message_dialog")
     body_lay, footer_lay = build_dialog_chrome(dlg, title, min_width=420, min_height=0)
@@ -1167,8 +1170,8 @@ def build_input_dialog(
     confirm_text: str = "保存",
     cancel_text: str = "取消",
 ) -> W.QDialog:
-    """Build a localized Fluent 3 single-line text input dialog (zero native QInputDialog)."""
-    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    """Build a localized frameless Fluent 3 single-line text input dialog (zero native QInputDialog)."""
+    dlg = chrome.FramelessDialog(parent if isinstance(parent, W.QWidget) else None, resizable=False)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("fluent_input_dialog")
     body_lay, footer_lay = build_dialog_chrome(dlg, title, min_width=440, min_height=0)
@@ -1195,8 +1198,8 @@ def build_input_dialog(
 
 
 def build_close_confirm_dialog(parent: W.QWidget | None) -> W.QDialog:
-    """Build close-window action prompt (Minimize to tray vs Quit + Remember)."""
-    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    """Build frameless close-window action prompt (Minimize to tray vs Quit + Remember)."""
+    dlg = chrome.FramelessDialog(parent if isinstance(parent, W.QWidget) else None, resizable=False)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("close_confirm_dialog")
     body_lay, footer_lay = build_dialog_chrome(dlg, "关闭主窗口", min_width=440, min_height=0)

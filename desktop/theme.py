@@ -249,7 +249,6 @@ def build_qss(mode: str) -> str:
     t = TOKENS[resolved]
     r_ctrl = RADIUS["control"]
     r_card = RADIUS["card"]
-    r_dlg = RADIUS["dialog"]
     chevron_down = _chevron_url("down", resolved)
     chevron_up = _chevron_url("up", resolved)
     down_arrow_rule = (
@@ -279,7 +278,42 @@ QMainWindow, QWidget#root {{
 }}
 QDialog {{
     background: {t["bg-layer"]};
-    border-radius: {r_dlg}px;
+    border: 1px solid {t["stroke-default"]};
+}}
+QFrame#window_titlebar {{
+    background: {t["bg-layer-alt"]};
+    border: none;
+    border-bottom: 1px solid {t["stroke-subtle"]};
+}}
+QLabel#window_title_lbl {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {t["text-primary"]};
+}}
+QFrame#window_ctrl_sep {{
+    background: {t["stroke-default"]};
+    border: none;
+    max-width: 1px;
+    min-width: 1px;
+}}
+QPushButton#window_ctrl_btn, QPushButton#window_close_btn {{
+    background: transparent;
+    border: none;
+    border-radius: {r_ctrl}px;
+    padding: 0px;
+    min-height: 0px;
+}}
+QPushButton#window_ctrl_btn:hover, QPushButton#window_ctrl_btn[nc_hover="true"] {{
+    background: {t["bg-control-hover"]};
+}}
+QPushButton#window_ctrl_btn:pressed {{
+    background: {t["bg-control-pressed"]};
+}}
+QPushButton#window_close_btn:hover {{
+    background: #C42B1C;
+}}
+QPushButton#window_close_btn:pressed {{
+    background: #A82215;
 }}
 QFrame#appbar, QFrame#monitor_bar, QFrame#toolbar, QFrame#statusbar {{
     background: {t["bg-canvas"]};
@@ -622,6 +656,82 @@ QPushButton#tab:checked {{
     border: 1px solid {t["stroke-default"]};
     color: {t["text-primary"]};
     font-weight: 600;
+}}
+
+QFrame#subtab_bar {{
+    background: {t["bg-layer-alt"]};
+    border-bottom: 1px solid {t["stroke-subtle"]};
+}}
+QPushButton#subtab {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 13px;
+    padding: 3px 11px;
+    min-height: 20px;
+    font-size: 12px;
+    color: {t["text-secondary"]};
+    font-weight: 500;
+}}
+QPushButton#subtab:hover {{
+    color: {t["text-primary"]};
+    background: {t["bg-control-hover"]};
+}}
+QPushButton#subtab:checked {{
+    background: {t["brand-tint"]};
+    border: 1px solid {t["brand"]};
+    color: {t["brand"]};
+    font-weight: 600;
+}}
+QPushButton#subtab[danger="true"] {{
+    color: {t["st-danger"]};
+}}
+QPushButton#subtab[danger="true"]:checked {{
+    background: {t["st-danger-tint"]};
+    border: 1px solid {t["st-danger"]};
+    color: {t["st-danger"]};
+}}
+
+QPushButton#follow_toggle {{
+    border: 1px solid {t["stroke-default"]};
+    background: {t["bg-control"]};
+    color: {t["text-primary"]};
+    border-radius: 15px;
+    padding: 4px 12px;
+    min-height: 20px;
+    font-weight: 500;
+}}
+QPushButton#follow_toggle:hover {{
+    background: {t["bg-control-hover"]};
+    border-color: {t["stroke-strong"]};
+}}
+QPushButton#follow_toggle[followed="true"] {{
+    background: {t["brand-tint"]};
+    border: 1px solid {t["brand"]};
+    color: {t["brand"]};
+    font-weight: 600;
+}}
+QPushButton#follow_toggle[followed="true"]:hover {{
+    background: {t["st-danger-tint"]};
+    border-color: {t["st-danger"]};
+    color: {t["st-danger"]};
+}}
+QPushButton#follow_toggle:disabled {{
+    background: {t["bg-layer-alt"]};
+    color: {t["text-disabled"]};
+    border-color: {t["stroke-subtle"]};
+}}
+
+QProgressBar#task_progress {{
+    border: none;
+    border-radius: 3px;
+    background: {t["stroke-subtle"]};
+    height: 6px;
+    max-height: 6px;
+    text-align: center;
+}}
+QProgressBar#task_progress::chunk {{
+    background: {t["brand"]};
+    border-radius: 3px;
 }}
 
 QPushButton#auth_pill {{
@@ -992,8 +1102,18 @@ def _build_palette(mode: str) -> G.QPalette:
     return G.QPalette(pal)
 
 
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int] | None:
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) != 6:
+        return None
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return None
+
+
 def sync_window_titlebar(widget: W.QWidget | None, mode: str | None = None) -> bool:
-    """Sync Win11 native title bar dark/light chrome for a top-level widget."""
+    """Sync Win10/11 native DWM chrome (dark mode, rounded corners, border, frameless frame)."""
     if widget is None or os.name != "nt":
         return False
     try:
@@ -1006,7 +1126,16 @@ def sync_window_titlebar(widget: W.QWidget | None, mode: str | None = None) -> b
     except Exception:
         return False
     resolved = resolve_mode(mode or _ACTIVE_MODE)
-    return windows.apply_window_dark_titlebar(hwnd, resolved == "dark")
+    border_rgb = _hex_to_rgb(TOKENS[resolved]["stroke-default"])
+    opts_fn = getattr(widget, "frameless_chrome_options", None)
+    opts = opts_fn() if callable(opts_fn) else {"frameless": False}
+    return windows.apply_window_dwm_chrome(
+        hwnd,
+        dark=(resolved == "dark"),
+        border_rgb=border_rgb,
+        rounded=True,
+        **opts,
+    )
 
 
 def apply_theme(app: W.QApplication | None, mode: str) -> str:
@@ -1026,6 +1155,9 @@ def apply_theme(app: W.QApplication | None, mode: str) -> str:
         if callable(top_levels):
             for w in top_levels():
                 sync_window_titlebar(w, resolved)
+                refresh_chrome = getattr(w, "refresh_chrome_theme", None)
+                if callable(refresh_chrome):
+                    refresh_chrome(resolved)
     return resolved
 
 

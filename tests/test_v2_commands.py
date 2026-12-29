@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from recorder.auth import AuthManager
 from recorder.commands import main
-from recorder.db import DB_FILENAME, AppDB
+from recorder.db import DB_FILENAME, SCHEMA_VERSION, AppDB
 from recorder.orchestrator import JobRunOutcome
 
 _FAKE_RT = "FAKE_REFRESH_TOKEN_SHOULD_NEVER_LEAK_1234567890"
@@ -522,7 +522,7 @@ class CommandsTests(unittest.TestCase):
             self.assertIn(rc, (0, 1))
             payload = json.loads(stdout)
             self.assertEqual(payload["technical"]["output_dir"], str(out_dir.resolve()))
-            self.assertEqual(payload["technical"]["db_version"], 1)
+            self.assertEqual(payload["technical"]["db_version"], SCHEMA_VERSION)
             self.assertEqual(sorted(p.name for p in data_dir.iterdir()), before_files)
             self.assertEqual((data_dir / DB_FILENAME).read_bytes(), before_bytes)
 

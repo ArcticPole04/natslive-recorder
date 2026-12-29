@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import datetime
+import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -1479,6 +1481,238 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(out2.final_state, "DONE")
         self.assertEqual(len(deliver_calls), 1)
         self.assertFalse(resume_file.exists())
+
+    def test_known_single_camera_silently_skips_secondary_while_unknown_reports_no_camera(self) -> None:
+        start_ts = 1_750_200_000
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9901",
+                gid=episode_gid("9901"),
+                title="明确单机位直播",
+                program_id="601",
+                series="单机位系列",
+                start_ts=start_ts,
+                end_ts=start_ts + 3600,
+                is_live=True,
+                cameras=("main",),
+            ),
+            EpisodeMeta(
+                eid="9902",
+                gid=episode_gid("9902"),
+                title="未开播未知机位",
+                program_id="602",
+                series="未知机位系列",
+                start_ts=start_ts + 7200,
+                end_ts=start_ts + 10800,
+                is_live=False,
+                cameras=(),
+            ),
+        ])
+        self.source.live_cameras["9902"] = ["main"]
+        orch = self._make_orch(
+            hls_runner=lambda *a, **kw: HlsResult(
+                staging_path=Path(a[1]),
+                mode="live",
+                ended_cleanly=True,
+                cancelled=False,
+                stop_reason="ENDLIST",
+                bytes_written=10,
+                duration_s=10.0,
+                expected_duration_s=10.0,
+                segments_written=1,
+                segments_missing=0,
+            ),
+            deliver_fn=_make_deliver_fn([_make_metrics()]),
+        )
+
+        # 1. Known single-camera: dual request silently converges to main only, zero notices
+        jobs_single = orch.book_episode("9901", cameras=("main", "secondary"), mode="live")
+        self.assertEqual([j["camera"] for j in jobs_single], ["main"])
+        self.assertEqual(self.db.list_jobs(eid="9901"), jobs_single)
+        self.assertEqual(self.db.list_notices(), [])
+
+        # 1b. Explicit secondary-only request is respected (not silently dropped)
+        jobs_explicit_sec = orch.book_episode("9901", cameras=("secondary",), mode="live")
+        self.assertEqual([j["camera"] for j in jobs_explicit_sec], ["secondary"])
+
+        # 2. Unknown cameras at booking time: both jobs created; runtime NO_CAMERA fails & notifies
+        jobs_unknown = orch.book_episode("9902", cameras=("main", "secondary"), mode="live")
+        self.assertEqual({j["camera"] for j in jobs_unknown}, {"main", "secondary"})
+        sec_job = [j for j in jobs_unknown if j["camera"] == "secondary"][0]
+        outcome = orch.run_job(sec_job["job_id"])
+        self.assertEqual(outcome.final_state, "FAILED")
+        self.assertEqual(outcome.error, "NO_CAMERA")
+        notices = self.db.list_notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("副机位不可用", notices[0]["title"])
+        self.assertIn("本场未提供副机位", notices[0]["body"])
+
+        # 3. retry_job & dismiss_job lifecycle transitions
+        retried = orch.retry_job(sec_job["job_id"])
+        self.assertEqual(retried["state"], "BOOKED")
+        self.assertEqual(retried["last_error"], "")
+        self.assertEqual(retried["retries"], 0)
+        # Re-fail then dismiss -> CANCELLED
+        orch.run_job(sec_job["job_id"])
+        self.assertTrue(orch.dismiss_job(sec_job["job_id"]))
+        self.assertEqual(self.db.get_job(sec_job["job_id"])["state"], "CANCELLED")
+        self.assertFalse(orch.dismiss_job(sec_job["job_id"]))
+
+    def test_continuity_json_persisted_and_active_telemetry_populated(self) -> None:
+        start_ts = 1_750_210_000
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9903",
+                gid=episode_gid("9903"),
+                title="遥测与连续性落库",
+                program_id="603",
+                series="遥测系列",
+                start_ts=start_ts,
+                end_ts=start_ts + 3600,
+                is_live=False,
+                cameras=("main",),
+                has_archive=True,
+            ),
+        ])
+        self.source.archive_targets[("9903", "main")] = StreamTarget(
+            url="https://cdn.example/vod/9903.m3u8", mode="vod", episode_id="9903", camera="main"
+        )
+        observed_views: list = []
+
+        def fake_hls(url, staging_path, cfg, **kwargs):
+            on_progress = kwargs.get("on_progress")
+            p = Path(staging_path)
+            p.write_bytes(b"vod-telemetry")
+            if on_progress:
+                on_progress({"bytes_written": 1_000_000, "segments_written": 5, "segments_total": 10, "duration_s": 25.0, "expected_duration_s": 50.0})
+                time.sleep(0.08)
+                on_progress({"bytes_written": 2_000_000, "segments_written": 10, "segments_total": 10, "duration_s": 50.0, "expected_duration_s": 50.0})
+                observed_views.extend(orch.active_watch_streams())
+            return HlsResult(
+                staging_path=p,
+                mode="vod",
+                ended_cleanly=True,
+                cancelled=False,
+                stop_reason="VOD_COMPLETE",
+                bytes_written=2_000_000,
+                duration_s=45.0,
+                expected_duration_s=50.0,
+                segments_written=9,
+                segments_missing=1,
+                playlist_start_seq=0,
+                playlist_total_segments=10,
+                gaps=[
+                    SegmentGap(
+                        seq=4,
+                        duration_s=5.0,
+                        reason="FETCH_FAILED",
+                        playlist_index=5,
+                        media_offset_s=20.0,
+                        segment_uri="seg_4.ts",
+                        detail="HTTP_404",
+                    )
+                ],
+            )
+
+        orch = self._make_orch(hls_runner=fake_hls, deliver_fn=_make_deliver_fn([_make_metrics()]))
+        job = orch.book_episode("9903", cameras=("main",), mode="vod")[0]
+        out = orch.run_job(job["job_id"])
+        self.assertEqual(out.final_state, "DONE")
+        self.assertEqual(out.grade, "USABLE")
+        self.assertTrue(observed_views)
+        self.assertEqual(observed_views[-1].segments_total, 10)
+        self.assertAlmostEqual(observed_views[-1].expected_duration_s, 50.0)
+        self.assertGreater(observed_views[-1].speed_bps, 0.0)
+
+        arts = self.db.list_artifacts(eid="9903", active_only=True)
+        self.assertEqual(len(arts), 1)
+        payload = json.loads(arts[0]["continuity_json"])
+        self.assertEqual(payload["playlist_total_segments"], 10)
+        self.assertEqual(payload["gaps"][0]["segment_uri"], "seg_4.ts")
+        self.assertEqual(payload["gaps"][0]["playlist_index"], 5)
+
+    def test_truncated_vod_never_supersedes_longer_live_and_speed_decays_on_stall(self) -> None:
+        from collections import deque
+        from recorder.orchestrator import _compute_live_speed_bps
+
+        # 1. Speed window decays to 0 after stall (> 5s without updates)
+        samples: deque[tuple[float, int]] = deque([(10.0, 1_000_000), (12.0, 3_000_000)])
+        self.assertAlmostEqual(_compute_live_speed_bps(samples, 13.0), 1_000_000.0)
+        self.assertEqual(_compute_live_speed_bps(samples, 18.0), 0.0)
+
+        # 2. Truncated VOD (1799s + 1s gap, ENDLIST cleanly) must NOT replace 3595s live (5s gap)
+        start_ts = 1_750_220_000
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9904",
+                gid=episode_gid("9904"),
+                title="截断回放保护",
+                program_id="604",
+                series="截断保护系列",
+                start_ts=start_ts,
+                end_ts=start_ts + 3600,
+                is_live=True,
+                cameras=("main",),
+            ),
+        ])
+        self.source.live_targets[("9904", "main")] = StreamTarget(
+            url="https://cdn.example/live/9904.m3u8", mode="live", episode_id="9904", camera="main"
+        )
+        self.source.archive_targets[("9904", "main")] = StreamTarget(
+            url="https://cdn.example/vod/9904.m3u8", mode="vod", episode_id="9904", camera="main"
+        )
+
+        def truncated_vod_hls(url, staging_path, cfg, **kwargs):
+            p = Path(staging_path)
+            if cfg.mode == "live":
+                p.write_bytes(b"live-3595s")
+                return HlsResult(
+                    staging_path=p,
+                    mode="live",
+                    ended_cleanly=True,
+                    cancelled=False,
+                    stop_reason="ENDLIST",
+                    bytes_written=10,
+                    duration_s=3595.0,
+                    expected_duration_s=3600.0,
+                    segments_written=719,
+                    segments_missing=1,
+                    gaps=[SegmentGap(seq=10, duration_s=5.0, reason="FETCH_FAILED")],
+                )
+            p.write_bytes(b"vod-1799s")
+            return HlsResult(
+                staging_path=p,
+                mode="vod",
+                ended_cleanly=True,
+                cancelled=False,
+                stop_reason="VOD_COMPLETE",
+                bytes_written=9,
+                duration_s=1799.0,
+                expected_duration_s=1800.0,
+                segments_written=359,
+                segments_missing=1,
+                gaps=[SegmentGap(seq=5, duration_s=1.0, reason="FETCH_FAILED")],
+            )
+
+        recycled: list[Path] = []
+        orch = self._make_orch(
+            hls_runner=truncated_vod_hls,
+            deliver_fn=_make_deliver_fn([
+                _make_metrics(duration_s=3595.0),
+                _make_metrics(duration_s=1799.0),
+            ]),
+            recycle_fn=lambda p: recycled.append(Path(p)),
+        )
+        job = orch.book_episode("9904", cameras=("main",), mode="live")[0]
+        live_out = orch.run_job(job["job_id"])
+        self.assertEqual(live_out.final_state, "HEALING_WAIT")
+        vod_out = orch.run_job(job["job_id"])
+        self.assertEqual(vod_out.final_state, "DONE")
+        self.assertFalse(vod_out.superseded_live)
+        self.assertTrue(vod_out.kept_both)
+        self.assertEqual(recycled, [])
+        self.assertTrue(live_out.file_path.is_file())
+        self.assertEqual(len(self.db.list_artifacts(eid="9904", active_only=True)), 2)
 
 
 if __name__ == "__main__":

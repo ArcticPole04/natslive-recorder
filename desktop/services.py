@@ -28,12 +28,18 @@ from recorder.db import (
     AppDB,
     DEFAULT_SETTINGS,
     VALID_CONTAINERS,
+    VALID_DEFAULT_CAMERAS,
     VALID_GRADES,
     VALID_JOB_STATES,
 )
 from recorder.diagnostics import format_diagnostic_bundle, run_diagnostics as run_v2_diagnostics
 from recorder.naming import ensure_within
-from recorder.orchestrator import JobOrchestrator
+from recorder.orchestrator import (
+    JobOrchestrator,
+    is_known_single_camera_list,
+    resolve_effective_cameras,
+)
+from recorder.remux import describe_continuity, format_media_timestamp
 from recorder.util import (
     ProxyConfigError,
     StorageError,
@@ -94,19 +100,25 @@ __all__ = [
     "StorageError",
     "UserError",
     "VALID_CONTAINERS",
+    "VALID_DEFAULT_CAMERAS",
     "VALID_GRADES",
     "VALID_JOB_STATES",
     "VALID_PROXY_MODES",
     "camera_display_label",
     "default_data_dir",
+    "describe_continuity",
     "describe_credential_error",
     "format_bytes",
+    "format_media_timestamp",
+    "format_speed",
+    "is_known_single_camera",
     "normalize_proxy_url",
     "grade_display_label",
     "humanize_error",
     "move_to_recycle_bin",
     "parse_auth_input",
     "redact_error",
+    "resolve_effective_cameras",
 ]
 
 
@@ -237,6 +249,30 @@ def humanize_error(exc_or_msg: object) -> UserError:
             detail=detail,
         )
 
+    if "no_camera" in low or "本场未提供副机位" in detail:
+        return UserError(
+            summary="开播后实测本场未提供副机位",
+            suggestion="主机位录制不受影响；确认后可点击「移除异常」清除该提醒。",
+            code="NO_CAMERA",
+            detail=detail,
+        )
+
+    if "recovered_after_crash" in low:
+        return UserError(
+            summary="上次录制意外中断",
+            suggestion="可点击「立即重试」继续录制，或点击「移除异常」忽略。",
+            code="RECOVERED_AFTER_CRASH",
+            detail=detail,
+        )
+
+    if "job_not_retryable" in low:
+        return UserError(
+            summary="当前任务状态暂不支持重试",
+            suggestion="请刷新列表查看最新任务状态。",
+            code="JOB_NOT_RETRYABLE",
+            detail=detail,
+        )
+
     if "offline_mode" in low:
         return UserError(
             summary="当前为离线预览模式，无法执行联网或写入操作",
@@ -341,6 +377,35 @@ def format_bytes(num_bytes: int | None) -> str:
             return f"{val_f:.1f} {unit}"
         val = val_f  # type: ignore[assignment]
     return f"{num_bytes} B"
+
+
+def format_speed(bytes_per_sec: float | None) -> str:
+    """Format transfer speed in bytes/sec into concise human-readable B/s, KB/s, MB/s."""
+    if bytes_per_sec is None or isinstance(bytes_per_sec, bool):
+        return ""
+    try:
+        val = float(bytes_per_sec)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0.0:
+        return ""
+    if val < 1024.0:
+        return f"{int(round(val))} B/s"
+    if val < 1024.0 * 1024.0:
+        return f"{val / 1024.0:.1f} KB/s"
+    if val < 1024.0 * 1024.0 * 1024.0:
+        return f"{val / (1024.0 * 1024.0):.1f} MB/s"
+    return f"{val / (1024.0 * 1024.0 * 1024.0):.2f} GB/s"
+
+
+def is_known_single_camera(ep: dict[str, Any] | None) -> bool:
+    """Return True iff episode metadata authoritatively confirms single-camera only."""
+    if not isinstance(ep, dict):
+        return False
+    cams = ep.get("cameras")
+    if not isinstance(cams, (list, tuple)):
+        return False
+    return is_known_single_camera_list(cams)
 
 
 def camera_display_label(camera: str) -> str:
@@ -934,6 +999,16 @@ class DesktopBackend:
                     exists = Path(file_path_str).is_file()
                 except OSError:
                     exists = False
+            try:
+                continuity = describe_continuity(art)
+            except Exception as exc:
+                self.log.warning("describe_continuity fallback for artifact %s: %s", art.get("artifact_id"), redact_error(exc))
+                continuity = {
+                    "user_summary": str(art.get("note") or "成片已就绪。"),
+                    "gap_rows": [],
+                    "technical_text": "",
+                    "has_technical": False,
+                }
             items.append(
                 {
                     "artifact_id": str(art.get("artifact_id") or ""),
@@ -954,12 +1029,198 @@ class DesktopBackend:
                     "exists": exists,
                     "container": str(art.get("container") or "mp4"),
                     "note": str(art.get("note") or ""),
+                    "continuity": continuity,
+                    "continuity_summary": str(continuity.get("user_summary") or ""),
+                    "continuity_gaps": list(continuity.get("gap_rows") or ()),
+                    "continuity_technical": str(continuity.get("technical_text") or ""),
+                    "has_continuity_technical": bool(continuity.get("has_technical")),
+                    "episode_start_ts": ep.get("start_ts"),
+                    "has_archive": bool(ep.get("has_archive")),
                     "created_at": str(art.get("created_at") or ""),
                     "is_active_job": job.get("state") == "RUNNING",
                 }
             )
         items.sort(key=lambda item: (item["created_at"], item["artifact_id"]), reverse=True)
         return items
+
+    def list_task_items(self) -> list[dict[str, Any]]:
+        """Assemble job-granularity task hub views split into active/scheduled/queued/attention."""
+        now_ts = float(self._clock())
+        jobs = self.db.list_jobs()
+        episodes_map = {str(ep["eid"]): ep for ep in self.db.list_episodes()}
+        active_by_job = {
+            str(getattr(view, "job_id", "") or ""): view
+            for view in self.active_streams()
+            if getattr(view, "job_id", "")
+        }
+
+        buckets: dict[str, list[dict[str, Any]]] = {
+            "active": [],
+            "scheduled": [],
+            "queued": [],
+            "attention": [],
+        }
+
+        for job in jobs:
+            state = str(job.get("state") or "")
+            mode = str(job.get("mode") or "live").lower()
+            if state == "RUNNING":
+                bucket = "active"
+            elif state == "HEALING_WAIT" or (state == "BOOKED" and mode == "live"):
+                bucket = "scheduled"
+            elif state == "BOOKED" and mode == "vod":
+                bucket = "queued"
+            elif state in ("FAILED", "INTERRUPTED"):
+                bucket = "attention"
+            else:
+                continue
+
+            job_id = str(job.get("job_id") or "")
+            eid = str(job.get("eid") or "")
+            ep = episodes_map.get(eid) or {}
+            camera = str(job.get("camera") or "main")
+            cam_label = camera_display_label(camera)
+            mode_label = "回放补录" if mode == "vod" else "直播录制"
+            title = str(ep.get("title") or f"节目 {eid}")
+            series = str(ep.get("series") or "单期节目")
+            cast_name = str(ep.get("cast_name") or ep.get("cast") or "")
+            start_ts = ep.get("start_ts")
+
+            live_view = active_by_job.get(job_id)
+            bytes_written = int(getattr(live_view, "bytes_written", 0) or 0) if live_view else 0
+            segments_written = int(getattr(live_view, "segments_written", 0) or 0) if live_view else 0
+            resumed_segments = max(0, int(getattr(live_view, "resumed_segments", 0) or 0)) if live_view else 0
+            raw_seg_total = getattr(live_view, "segments_total", None) if live_view else None
+            segments_total = (
+                int(raw_seg_total)
+                if isinstance(raw_seg_total, int) and not isinstance(raw_seg_total, bool) and raw_seg_total > 0
+                else None
+            )
+            duration_s = float(getattr(live_view, "duration_s", 0.0) or 0.0) if live_view else 0.0
+            expected_duration_s = (
+                float(getattr(live_view, "expected_duration_s", 0.0) or 0.0) if live_view else 0.0
+            )
+            speed_bps = float(getattr(live_view, "speed_bps", 0.0) or 0.0) if live_view else 0.0
+            reconnects = int(getattr(live_view, "reconnects", 0) or 0) if live_view else 0
+            started_at = float(getattr(live_view, "started_at", 0.0) or 0.0) if live_view else 0.0
+
+            progress_pct: float | None = None
+            eta_s: float | None = None
+            if mode == "vod" and segments_total and segments_total > 0:
+                progress_pct = round(min(100.0, max(0.0, (segments_written / segments_total) * 100.0)), 1)
+                written_this_run = max(0, segments_written - resumed_segments)
+                if (
+                    written_this_run > 0
+                    and started_at > 0
+                    and now_ts > started_at
+                    and segments_written < segments_total
+                ):
+                    elapsed = now_ts - started_at
+                    rate_seg = written_this_run / elapsed
+                    if rate_seg > 0:
+                        eta_s = max(0.0, (segments_total - segments_written) / rate_seg)
+
+            next_retry_at = job.get("next_retry_at")
+            retry_in_s: int | None = None
+            if state == "HEALING_WAIT" and isinstance(next_retry_at, (int, float)):
+                retry_in_s = max(0, int(round(float(next_retry_at) - now_ts)))
+
+            if state == "RUNNING":
+                status_label = "补录中" if mode == "vod" else "录制中"
+            elif state == "HEALING_WAIT":
+                status_label = "等待回放补全"
+            elif state == "BOOKED":
+                status_label = "等待补录" if mode == "vod" else "已预约"
+            elif state == "INTERRUPTED":
+                status_label = "已中断"
+            else:
+                status_label = "失败"
+
+            raw_err = str(job.get("last_error") or "").strip()
+            if raw_err:
+                uerr = humanize_error(raw_err)
+                err_summary = uerr.summary
+                err_suggestion = uerr.suggestion
+                err_detail = uerr.detail
+            else:
+                err_summary = ""
+                err_suggestion = ""
+                err_detail = ""
+
+            buckets[bucket].append(
+                {
+                    "job_id": job_id,
+                    "eid": eid,
+                    "title": title,
+                    "series": series,
+                    "cast_name": cast_name,
+                    "camera": camera,
+                    "camera_label": cam_label,
+                    "mode": mode,
+                    "mode_label": mode_label,
+                    "state": state,
+                    "bucket": bucket,
+                    "status_label": status_label,
+                    "start_ts": start_ts,
+                    "important": bool(job.get("important")),
+                    "auto_replay": bool(job.get("auto_replay", True)),
+                    "quality_override": job.get("quality_override"),
+                    "max_runtime_override": job.get("max_runtime_override"),
+                    "retries": int(job.get("retries") or 0),
+                    "next_retry_at": next_retry_at,
+                    "retry_in_s": retry_in_s,
+                    "bytes_written": bytes_written,
+                    "size_label": format_bytes(bytes_written) if bytes_written > 0 else "0 B",
+                    "segments_written": segments_written,
+                    "segments_total": segments_total,
+                    "progress_pct": progress_pct,
+                    "duration_s": duration_s,
+                    "expected_duration_s": expected_duration_s,
+                    "speed_bps": speed_bps,
+                    "speed_label": format_speed(speed_bps),
+                    "eta_s": eta_s,
+                    "reconnects": reconnects,
+                    "started_at": started_at,
+                    "last_error": raw_err,
+                    "error_summary": err_summary,
+                    "error_suggestion": err_suggestion,
+                    "error_detail": err_detail,
+                    "created_at": str(job.get("created_at") or ""),
+                    "updated_at": str(job.get("updated_at") or ""),
+                    "queue_position": None,
+                    "can_retry": state in ("FAILED", "INTERRUPTED"),
+                    "can_dismiss": state in ("FAILED", "INTERRUPTED"),
+                    "can_cancel": state in ("BOOKED", "RUNNING", "HEALING_WAIT"),
+                    "can_watch": state == "RUNNING" and live_view is not None,
+                }
+            )
+
+        buckets["active"].sort(key=lambda t: (float(t["started_at"] or 0.0), t["job_id"]))
+        buckets["scheduled"].sort(
+            key=lambda t: (
+                0 if t["state"] == "HEALING_WAIT" else 1,
+                float(t["next_retry_at"]) if t["state"] == "HEALING_WAIT" and t["next_retry_at"] is not None else float(t["start_ts"] or 0),
+                t["job_id"],
+            )
+        )
+        buckets["queued"].sort(
+            key=lambda t: (
+                0 if t["important"] else 1,
+                0 if t["camera"] == "main" else 1,
+                t["created_at"],
+                t["job_id"],
+            )
+        )
+        for idx, item in enumerate(buckets["queued"], start=1):
+            item["queue_position"] = idx
+        buckets["attention"].sort(key=lambda t: (t["updated_at"], t["job_id"]), reverse=True)
+
+        return [
+            *buckets["active"],
+            *buckets["scheduled"],
+            *buckets["queued"],
+            *buckets["attention"],
+        ]
 
     def resolve_notice_location(self, notice: dict[str, Any] | None) -> dict[str, Any] | None:
         """Resolve an inspectable local directory for a job/episode notice.
@@ -1216,13 +1477,11 @@ class DesktopBackend:
             eid_clean = str(eid or "").strip()
             if not eid_clean:
                 raise ValueError("eid must be non-empty")
+            ep_row = self.db.get_episode(eid_clean)
+            known_cams = ep_row.get("cameras") if isinstance(ep_row, dict) else None
+            effective_cams = resolve_effective_cameras(cameras, known_cams)
             jobs: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            for raw_cam in cameras:
-                cam = str(raw_cam or "").strip().casefold()
-                if not cam or cam in seen:
-                    continue
-                seen.add(cam)
+            for cam in effective_cams:
                 job = self.db.upsert_job(
                     eid_clean,
                     camera=cam,
@@ -1276,6 +1535,10 @@ class DesktopBackend:
         if not selected_cams:
             raise ValueError("cameras must be non-empty")
 
+        ep_row = self.db.get_episode(eid_clean)
+        known_cams = ep_row.get("cameras") if isinstance(ep_row, dict) else None
+        selected_cams = resolve_effective_cameras(selected_cams, known_cams)
+
         active_states = {"BOOKED", "RUNNING", "HEALING_WAIT"}
         active_jobs = [
             job for job in self.jobs_for_episode(eid_clean) if str(job.get("state") or "") in active_states
@@ -1320,6 +1583,44 @@ class DesktopBackend:
                 self._push_event({"event": "cancelled", "job_id": job_id})
             return ok
         return self.orchestrator.cancel_job(job_id)
+
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        self._require_open()
+        if self.offline or self.orchestrator is None:
+            jid = str(job_id or "").strip()
+            if not jid:
+                raise ValueError("job_id must be non-empty")
+            job = self.db.get_job(jid)
+            if job is None:
+                raise LookupError(f"job not found: {jid}")
+            ok = self.db.transition_job(
+                jid,
+                ("FAILED", "INTERRUPTED", "CANCELLED"),
+                "BOOKED",
+                retries=0,
+                next_retry_at=None,
+                last_error="",
+            )
+            if not ok:
+                raise RuntimeError("JOB_NOT_RETRYABLE")
+            updated = self.db.get_job(jid)
+            if updated is None:
+                raise RuntimeError("JOB_NOT_FOUND_AFTER_RETRY")
+            self._push_event({"event": "retried", "job_id": jid, "eid": updated["eid"]})
+            return updated
+        return self.orchestrator.retry_job(job_id)
+
+    def dismiss_job(self, job_id: str) -> bool:
+        self._require_open()
+        jid = str(job_id or "").strip()
+        if not jid:
+            return False
+        if self.offline or self.orchestrator is None:
+            ok = self.db.transition_job(jid, ("FAILED", "INTERRUPTED"), "CANCELLED")
+            if ok:
+                self._push_event({"event": "dismissed", "job_id": jid})
+            return ok
+        return self.orchestrator.dismiss_job(jid)
 
     def add_episode_by_ref(
         self,

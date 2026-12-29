@@ -107,6 +107,29 @@ class _DummyOrchestrator:
             job_id, ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED"), "CANCELLED"
         )
 
+    def retry_job(self, job_id: str) -> dict:
+        if self._db is None:
+            raise LookupError(job_id)
+        ok = self._db.transition_job(
+            job_id,
+            ("FAILED", "INTERRUPTED", "CANCELLED"),
+            "BOOKED",
+            retries=0,
+            next_retry_at=None,
+            last_error="",
+        )
+        if not ok:
+            raise RuntimeError("JOB_NOT_RETRYABLE")
+        job = self._db.get_job(job_id)
+        if job is None:
+            raise AssertionError(f"job not found after retry: {job_id}")
+        return job
+
+    def dismiss_job(self, job_id: str) -> bool:
+        if self._db is None:
+            return False
+        return self._db.transition_job(job_id, ("FAILED", "INTERRUPTED"), "CANCELLED")
+
     def add_episode_by_ref(self, raw_ref: str, **kwargs) -> dict:
         mode = str(kwargs.get("mode") or "auto")
         if mode not in ("auto", "live", "vod"):
@@ -522,20 +545,23 @@ class TestV2DesktopUI(unittest.TestCase):
         win.search_edit.clear()
         self.app.processEvents()
 
-        # Separate follow_btn / unfollow_btn reflect follow state accurately
+        # Single stateful follow_btn toggles between 关注 and 已关注 accurately (FB-FEAT-02)
+        self.assertFalse(hasattr(win, "unfollow_btn"))
         win.select_episode("900001")
         self.app.processEvents()
         self.assertIn("佐藤あおい", backend.get_follows())
-        self.assertFalse(win.follow_btn.isEnabled())
-        self.assertTrue(win.unfollow_btn.isEnabled())
-        win.unfollow_btn.click()
+        self.assertTrue(win.follow_btn.isEnabled())
+        self.assertEqual(win.follow_btn.text(), "已关注")
+        self.assertEqual(win.follow_btn.property("followed"), "true")
+        win.follow_btn.click()
         self.app.processEvents()
         self.assertNotIn("佐藤あおい", backend.get_follows())
-        self.assertTrue(win.follow_btn.isEnabled())
-        self.assertFalse(win.unfollow_btn.isEnabled())
+        self.assertEqual(win.follow_btn.text(), "关注")
+        self.assertEqual(win.follow_btn.property("followed"), "false")
         win.follow_btn.click()
         self.app.processEvents()
         self.assertIn("佐藤あおい", backend.get_follows())
+        self.assertEqual(win.follow_btn.text(), "已关注")
 
         # Empty follows + only_follows checked => 0 rows + clear hint
         backend.set_follows([])
@@ -719,9 +745,9 @@ class TestV2DesktopUI(unittest.TestCase):
 
     def test_17_monitor_bar_booked_card_and_sync_error_visible_in_notices(self) -> None:
         win, backend, _orch = self._make_online_window()
-        # MonitorBar must show V2 「录制队列」 (no V1 「待核对」) and align episode count 1:1 with queue.
-        self.assertEqual(win.monitor_bar.card_pending._title_lbl.text(), "录制队列")
-        self.assertEqual(win.tab_buttons["booked"].text(), "录制队列")
+        # MonitorBar uses Task Hub labels (no V1 「待核对」) and top nav shows 「任务中心」.
+        self.assertEqual(win.monitor_bar.card_pending._title_lbl.text(), "待录/排队")
+        self.assertEqual(win.tab_buttons["booked"].text(), "任务中心")
         self.assertNotIn("待核对", win.monitor_bar._summary_lbl.text())
 
         backend.db.upsert_episodes([
@@ -737,28 +763,35 @@ class TestV2DesktopUI(unittest.TestCase):
         win.render()
         self.app.processEvents()
 
-        # 3 queue episodes across 4 camera jobs: KPI primary count is 3 (exact 1:1 with queue rows),
-        # subtitle clarifies 4 camera streams.
-        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "3")
-        self.assertIn("4 路", win.monitor_bar.card_pending._sub_lbl.text())
+        # 1 active RUNNING, 2 pending BOOKED (main + secondary), 1 attention task (strict 1:1 with Task Hub)
+        self.assertEqual(win.monitor_bar.card_active._value_lbl.text(), "1")
+        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "2")
         self.assertEqual(win.monitor_bar.card_error._value_lbl.text(), "1")
         self.assertFalse(win.alert_banner.isHidden())
         self.assertIn("服务暂时繁忙", win.alert_banner.summary_text())
         self.assertNotIn("HTTP 502", win.alert_banner.summary_text())
         self.assertEqual(win.diag_btn.property("alert"), "true")
 
-        # Clicking 「录制队列」 opens booked tab with exact same 3 rows.
+        # Clicking 「待录/排队」 opens Task Hub -> scheduled sub-tab with exact 2 booked tasks.
         win.monitor_bar.card_clicked.emit("pending")
         self.app.processEvents()
         self.assertEqual(win.tab, "booked")
-        self.assertEqual(win.table.rowCount(), 3)
+        self.assertEqual(win._task_subtab, "scheduled")
+        self.assertEqual(win.table.rowCount(), 2)
 
-        # Clicking 「异常」 opens notices tab and displays humanized sync error (never empty).
+        # Clicking 「异常」 opens Task Hub -> attention sub-tab when attention tasks exist.
         win.monitor_bar.card_clicked.emit("error")
         self.app.processEvents()
-        self.assertEqual(win.tab, "notices")
+        self.assertEqual(win.tab, "booked")
+        self.assertEqual(win._task_subtab, "attention")
+        self.assertEqual(win.table.rowCount(), 1)
+
+        # Notices tab still displays humanized sync error without raw HTTP code in main body.
+        win.set_tab("notices")
+        self.app.processEvents()
         self.assertGreaterEqual(win.table.rowCount(), 1)
-        self.assertIn("502", win.table.item(0, 1).text())
+        self.assertIn("服务暂时繁忙", win.table.item(0, 1).text())
+        self.assertNotIn("HTTP_502", win.table.item(0, 1).text())
 
     def test_18_diagnostics_scroll_area_and_cards_not_squished(self) -> None:
         win, backend, _orch = self._make_online_window()
@@ -828,20 +861,23 @@ class TestV2DesktopUI(unittest.TestCase):
         win.select_episode("900001")
         self.app.processEvents()
 
+        self.assertFalse(hasattr(win, "unfollow_btn"))
         self.assertTrue(win.follow_btn.isEnabled())
-        self.assertFalse(win.unfollow_btn.isEnabled())
+        self.assertEqual(win.follow_btn.text(), "关注")
+        self.assertEqual(win.follow_btn.property("followed"), "false")
 
         win.follow_btn.click()
         self.app.processEvents()
         self.assertIn("佐藤あおい", backend.get_follows())
-        self.assertFalse(win.follow_btn.isEnabled())
-        self.assertTrue(win.unfollow_btn.isEnabled())
+        self.assertTrue(win.follow_btn.isEnabled())
+        self.assertEqual(win.follow_btn.text(), "已关注")
+        self.assertEqual(win.follow_btn.property("followed"), "true")
 
-        win.unfollow_btn.click()
+        win.follow_btn.click()
         self.app.processEvents()
         self.assertNotIn("佐藤あおい", backend.get_follows())
-        self.assertTrue(win.follow_btn.isEnabled())
-        self.assertFalse(win.unfollow_btn.isEnabled())
+        self.assertEqual(win.follow_btn.text(), "关注")
+        self.assertEqual(win.follow_btn.property("followed"), "false")
 
     def test_20_inline_star_replaces_inspector_important_chk(self) -> None:
         win, backend = self._make_preview_window()
@@ -971,6 +1007,9 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertIn("JST", str(win.table.item(0, 0).toolTip() or ""))
 
         win.set_tab("library")
+        self.app.processEvents()
+        self.assertGreaterEqual(win.table.columnWidth(0), 118)
+        win.set_tab("notices")
         self.app.processEvents()
         self.assertEqual(win.table.columnWidth(0), 100)
 
@@ -1824,7 +1863,6 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertIs(win_prev.left_stack.currentWidget(), win_prev.empty_state)
         self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_empty)
         self.assertFalse(win_prev.follow_btn.isEnabled())
-        self.assertFalse(win_prev.unfollow_btn.isEnabled())
         self.assertNotIn("点击左侧任意条目", win_prev.inspector_empty.text())
         self.assertEqual(win_prev.empty_state._btn.text(), "清空筛选")
         # Clicking "清空筛选" restores rows cleanly.
@@ -1873,11 +1911,11 @@ class TestV2DesktopUI(unittest.TestCase):
         win._set_hovered_row(-1)
         self.assertEqual(win.table.property("_hovered_row"), -1)
 
-        # UX-10 + UX-13: Sticky inspector header outside scroll, with follow/unfollow inside header
+        # UX-10 + UX-13 + FB-FEAT-02: Sticky inspector header outside scroll with single follow toggle
         self.assertFalse(win.inspector_scroll.isAncestorOf(win.inspector_header))
         self.assertTrue(win.inspector_header.isAncestorOf(win.title_lbl))
         self.assertTrue(win.inspector_header.isAncestorOf(win.follow_btn))
-        self.assertTrue(win.inspector_header.isAncestorOf(win.unfollow_btn))
+        self.assertFalse(hasattr(win, "unfollow_btn"))
 
         # UX-04: Notice timestamp column renders without pill truncation
         win.set_tab("notices")
@@ -2119,6 +2157,409 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertFalse(img_normal.isNull())
         self.assertFalse(img_disabled.isNull())
         self.assertNotEqual(img_normal.constBits().tobytes(), img_disabled.constBits().tobytes())
+
+    def test_41_wave2_task_hub_library_continuity_cross_year_and_default_dual_camera(self) -> None:
+        import json
+        from datetime import datetime, timezone
+
+        win, backend, orch = self._make_online_window()
+        win.show()
+        self.app.processEvents()
+
+        # FB-BUG-01 / FB-BUG-04: redundant top active_streams_bar completely removed
+        self.assertFalse(hasattr(win, "active_streams_bar"))
+
+        # Seed cross-year 2022 episode, known single-camera episode, and unknown-camera episode
+        ts_2022 = int(datetime(2022, 9, 2, 11, 0, tzinfo=timezone.utc).timestamp())
+        now_ts = int(time.time())
+        backend.db.upsert_episodes([
+            {
+                "eid": "202201",
+                "gid": "g202201",
+                "title": "結女祭SPクッキング カレーでクッキングLive!",
+                "series": "結女祭SP",
+                "cast": "出演A",
+                "start_ts": ts_2022,
+                "end_ts": ts_2022 + 3600,
+                "is_live": False,
+                "has_archive": True,
+                "cameras": ["main"],
+            },
+            {
+                "eid": "202601",
+                "gid": "g202601",
+                "title": "未开播未知机位",
+                "series": "测试系列",
+                "cast": "出演B",
+                "start_ts": now_ts + 3600,
+                "end_ts": now_ts + 7200,
+                "is_live": False,
+                "cameras": [],
+            },
+        ])
+        win.set_tab("past")
+        self.app.processEvents()
+
+        # FB-FEAT-03: 2022 episode shows explicit 4-digit year and widens Column 0 to 156px
+        self.assertEqual(win.table.rowCount(), 1)
+        self.assertTrue(win.table.item(0, 0).text().startswith("2022-"))
+        self.assertEqual(win.table.columnWidth(0), 156)
+
+        # FB-FEAT-04: Known single-camera defaults to 'main'; switching to unknown episode resets to 'both'
+        win.select_episode("202201")
+        self.app.processEvents()
+        self.assertEqual(win.cam_combo.currentData(), "main")
+        self.assertIn("仅提供主机位", win.multi_cam_lbl.text())
+
+        win.select_episode("202601")
+        self.app.processEvents()
+        self.assertEqual(win.cam_combo.currentData(), "both")
+
+        # Settings dialog & Add-episode dialog default to 'both' and persist default_camera
+        s_dlg = self._track(dialogs.build_settings_dialog(win, win))
+        self.assertEqual(s_dlg.default_camera_combo.currentData(), "both")
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        self.assertEqual(add_dlg.cam_combo.currentData(), "both")
+
+        # FB-FEAT-05: Task Hub 4 buckets + telemetry + retry/dismiss
+        j_run = backend.db.upsert_job("202601", camera="main", mode="vod", state="RUNNING")
+        j_sched = backend.db.upsert_job("202601", camera="secondary", mode="live", state="BOOKED")
+        j_queue = backend.db.upsert_job("202201", camera="main", mode="vod", state="BOOKED")
+        j_fail = backend.db.upsert_job("202201", camera="secondary", mode="live", state="FAILED")
+        backend.db.transition_job(j_fail["job_id"], ("FAILED",), "FAILED", last_error="NO_CAMERA")
+
+        fake_view = SimpleNamespace(
+            job_id=j_run["job_id"],
+            eid="202601",
+            camera="main",
+            mode="vod",
+            title="未开播未知机位",
+            staging_path=self.tmp_path / "staging.ts",
+            output_dir=self.tmp_path,
+            segment_index=None,
+            run_token="tok1",
+            bytes_written=20 * 1024 * 1024,
+            segments_written=40,
+            resumed_segments=0,
+            segments_total=100,
+            duration_s=200.0,
+            expected_duration_s=500.0,
+            speed_bps=2.0 * 1024 * 1024,
+            reconnects=0,
+            started_at=time.time() - 10.0,
+        )
+        with mock.patch.object(backend, "active_streams", return_value=[fake_view]):
+            win.set_task_view("active")
+            self.app.processEvents()
+            self.assertEqual(win.table.rowCount(), 1)
+            self.assertEqual(win.table.item(0, 0).text(), "40%")
+            self.assertNotIn("object at 0x", win.table.item(0, 2).text())
+            win.table.selectRow(0)
+            self.app.processEvents()
+            self.assertTrue(win.task_detail_card.isVisible())
+            self.assertEqual(win.task_progress_bar.value(), 40)
+            self.assertIn("40 / 100 段", win.task_metrics_lbl.text())
+
+        win.set_task_view("scheduled")
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 1)
+        self.assertEqual(j_sched["job_id"], win._rows[0][1]["job_id"])
+
+        win.set_task_view("queued")
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 1)
+        self.assertEqual(win.table.item(0, 0).text(), "#1")
+        self.assertEqual(j_queue["job_id"], win._rows[0][1]["job_id"])
+
+        win.set_task_view("attention")
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 1)
+        win.table.selectRow(0)
+        self.app.processEvents()
+        self.assertTrue(win.task_retry_btn.isVisible())
+        self.assertTrue(win.task_dismiss_btn.isVisible())
+        self.assertIn("副机位", win.task_error_lbl.text())
+        win.task_dismiss_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 0)
+
+        # Clear j_queue to DONE before checking library rebook availability
+        backend.db.transition_job(j_queue["job_id"], ("BOOKED",), "DONE")
+        # FB-BUG-03 + Library filter pills & TS manifest gap correspondence drawer
+        art_file = self.tmp_path / "gap_demo.mp4"
+        art_file.write_bytes(b"mp4")
+        backend.db.record_artifact(
+            j_queue["job_id"],
+            eid="202201",
+            camera="main",
+            mode="vod",
+            file_path=str(art_file),
+            container="mp4",
+            grade="USABLE",
+            duration_s=1800.0,
+            bytes_size=3_900_000_000,
+            segments_total=100,
+            segments_missing=1,
+            missing_duration_s=8.0,
+            continuity_json=json.dumps(
+                {
+                    "mode": "vod",
+                    "ended_cleanly": True,
+                    "playlist_start_seq": 0,
+                    "playlist_total_segments": 100,
+                    "segments_missing": 1,
+                    "missing_duration_s": 8.0,
+                    "duration_s": 1800.0,
+                    "gaps": [
+                        {
+                            "seq": 50,
+                            "duration_s": 8.0,
+                            "reason": "FETCH_FAILED",
+                            "playlist_index": 51,
+                            "media_offset_s": 900.0,
+                            "segment_uri": "seg_00050.ts",
+                            "detail": "HTTP_404",
+                        }
+                    ],
+                }
+            ),
+        )
+        win.set_tab("library")
+        self.app.processEvents()
+        self.assertTrue(win.library_filter_wrap.isVisible())
+        win.library_filter_buttons["COMPLETE"].click()
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 0)
+        win.library_filter_buttons["USABLE"].click()
+        self.app.processEvents()
+        self.assertEqual(win.table.rowCount(), 1)
+        win.table.selectRow(0)
+        self.app.processEvents()
+        self.assertIn("00:15:00", win.desc_edit.toPlainText())
+        self.assertNotIn("未收到完整结束标记", win.desc_edit.toPlainText())
+        self.assertTrue(win.continuity_panel_wrap.isVisible())
+        self.assertFalse(win.continuity_tech_frame.isVisible())
+        win.continuity_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(win.continuity_tech_frame.isVisible())
+        self.assertIn("seg_00050.ts", win.continuity_tech_edit.toPlainText())
+        self.assertTrue(win.rebook_vod_btn.isVisible())
+
+        # Regression 1 (Finding #1): 1s pulse() with active streams MUST preserve expanded continuity drawer
+        with mock.patch.object(backend, "active_streams", return_value=[fake_view]):
+            win.pulse()
+            self.app.processEvents()
+        self.assertTrue(win.continuity_tech_frame.isVisible())
+
+        # Regression 2 (Finding #4): Running/active job on same (eid, camera) MUST hide rebook_vod_btn
+        backend.db.upsert_job("202201", camera="main", mode="vod", state="RUNNING")
+        win.render()
+        self.app.processEvents()
+        self.assertFalse(win.rebook_vod_btn.isVisible())
+        # Restore non-active state for clean assertions
+        backend.db.transition_job(j_queue["job_id"], ("RUNNING",), "DONE")
+
+        # Regression 3 (Finding #1): Task attention tech drawer stays expanded across pulse()
+        backend.db.transition_job(j_fail["job_id"], ("CANCELLED",), "FAILED", last_error="NO_CAMERA")
+        win.set_task_view("attention")
+        self.app.processEvents()
+        win.table.selectRow(0)
+        self.app.processEvents()
+        self.assertTrue(win.task_tech_toggle.isVisible())
+        win.task_tech_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(win.task_tech_box.isVisible())
+        with mock.patch.object(backend, "active_streams", return_value=[fake_view]):
+            win.pulse()
+            self.app.processEvents()
+        self.assertTrue(win.task_tech_box.isVisible())
+
+        # Regression 4 (Finding #2): Theme switch refreshes follow_btn icon pixels for dark contrast
+        backend.set_follows(["出演B"])
+        win.select_episode("202601")
+        self.app.processEvents()
+        theme.apply_theme(self.app, "light")
+        win.refresh_theme()
+        light_bits = win.follow_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        theme.apply_theme(self.app, "dark")
+        win.refresh_theme()
+        dark_bits = win.follow_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        self.assertNotEqual(light_bits, dark_bits)
+        theme.apply_theme(self.app, "light")
+        win.refresh_theme()
+
+        # Regression 5 (Final Gate #1): MonitorBar pending count stays strictly 1:1 with clicked landing sub-tab
+        backend.db.upsert_job("202201", camera="main", mode="vod", state="BOOKED")
+        win.render()
+        self.app.processEvents()
+        self.assertEqual(win.monitor_bar.card_pending._value_lbl.text(), "1")
+        self.assertIn("另排队 1", win.monitor_bar.card_pending._sub_lbl.text())
+        win.monitor_bar.card_clicked.emit("pending")
+        self.app.processEvents()
+        self.assertEqual(win.tab, "booked")
+        self.assertEqual(win._task_subtab, "scheduled")
+        self.assertEqual(win.table.rowCount(), 1)
+
+        # Regression 6 (Final Gate #2): Multi-camera hint follows default_camera setting instead of hardcoding 'both'
+        backend.db.upsert_episodes([
+            {
+                "eid": "202699",
+                "gid": "g202699",
+                "title": "多机位默认测试",
+                "series": "测试系列",
+                "cast": "出演C",
+                "start_ts": now_ts + 7200,
+                "end_ts": now_ts + 10800,
+                "is_live": False,
+                "cameras": ["main", "secondary"],
+            }
+        ])
+        backend.update_settings({"default_camera": "main"})
+        win.set_tab("schedule")
+        win.select_episode("202699")
+        self.app.processEvents()
+        self.assertEqual(win.cam_combo.currentData(), "main")
+        self.assertIn("仅主机位", win.multi_cam_lbl.text())
+        self.assertNotIn("双机位", win.multi_cam_lbl.text())
+
+    def test_42_wave3_frameless_chrome_zero_black_corners_and_controls(self) -> None:
+        from desktop import chrome, windows
+
+        # FB-BUG-02: QDialog QSS must not apply border-radius (prevents black Win32 corner artifacts)
+        # and apply_dialog_shadow must be removed completely.
+        self.assertFalse(hasattr(widgets, "apply_dialog_shadow"))
+        for mode_name in ("light", "dark"):
+            qss = theme.build_qss(mode_name)
+            m = re.search(r"QDialog\s*\{([^}]*)\}", qss)
+            self.assertIsNotNone(m)
+            self.assertNotIn("border-radius", m.group(1))
+            self.assertIn("QFrame#window_titlebar", qss)
+            self.assertIn("QPushButton#window_close_btn", qss)
+
+        # FB-FEAT-01: Main window is FramelessMainWindow with integrated WindowControlsBar
+        win, _backend, _orch = self._make_online_window()
+        self.assertIsInstance(win, chrome.FramelessMainWindow)
+        self.assertIsNone(win.graphicsEffect())
+        self.assertTrue(bool(win.windowFlags() & C.Qt.WindowType.FramelessWindowHint))
+        self.assertIsInstance(win.window_controls, chrome.WindowControlsBar)
+        self.assertIsNotNone(win.window_controls.min_btn)
+        self.assertIsNotNone(win.window_controls.max_btn)
+        self.assertIsNotNone(win.window_controls.close_btn)
+        self.assertFalse(win.window_controls.close_btn.autoDefault())
+        self.assertFalse(win.window_controls.close_btn.isDefault())
+        win.show()
+        self.app.processEvents()
+
+        # Maximized state sync flips tooltip & icon cleanly
+        win.window_controls.sync_maximized(True)
+        self.assertEqual(win.window_controls.max_btn.toolTip(), "还原")
+        win.window_controls.sync_maximized(False)
+        self.assertEqual(win.window_controls.max_btn.toolTip(), "最大化")
+
+        # Theme switch updates caption control icons
+        theme.apply_theme(self.app, "light")
+        win.refresh_theme()
+        light_min = win.window_controls.min_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        theme.apply_theme(self.app, "dark")
+        win.refresh_theme()
+        dark_min = win.window_controls.min_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        self.assertNotEqual(light_min, dark_min)
+        theme.apply_theme(self.app, "light")
+        win.refresh_theme()
+
+        # All 8 dialogs are FramelessDialog with 0 dialog_header, 1 window_titlebar (36px),
+        # no graphicsEffect, and non-default close button.
+        all_dialogs = [
+            self._track(dialogs.build_settings_dialog(win, win)),
+            self._track(dialogs.build_library_dialog(win, win)),
+            self._track(dialogs.build_diagnostics_dialog(win, win)),
+            self._track(dialogs.build_auth_setup_dialog(win, win)),
+            self._track(dialogs.build_add_episode_dialog(win, win)),
+            self._track(
+                widgets.build_message_dialog(
+                    win, "停止录制", "确定要停止当前录制吗？", severity="warning", confirm_text="停止录制", cancel_text="继续录制", danger=True
+                )
+            ),
+            self._track(widgets.build_input_dialog(win, "重命名", "请输入目录名：")),
+            self._track(widgets.build_close_confirm_dialog(win)),
+        ]
+        for dlg in all_dialogs:
+            self.assertIsInstance(dlg, chrome.FramelessDialog)
+            self.assertIsNone(dlg.graphicsEffect())
+            self.assertTrue(bool(dlg.windowFlags() & C.Qt.WindowType.FramelessWindowHint))
+            self.assertEqual(dlg.findChildren(W.QFrame, "dialog_header"), [])
+            tbars = dlg.findChildren(W.QFrame, "window_titlebar")
+            self.assertEqual(len(tbars), 1)
+            self.assertEqual(tbars[0].height(), 36)
+            close_btn = tbars[0].close_btn
+            self.assertFalse(close_btn.autoDefault())
+            self.assertFalse(close_btn.isDefault())
+
+        # Real-pixel check: light-mode frameless message dialog has zero pure-black corner artifacts
+        msg_dlg = all_dialogs[5]
+        msg_dlg.show()
+        self.app.processEvents()
+        img = msg_dlg.grab().toImage().convertToFormat(G.QImage.Format_RGB32)
+        w, h = img.width(), img.height()
+        self.assertGreater(w, 200)
+        self.assertGreater(h, 100)
+        for cx, cy in ((0, 0), (1, 1), (w - 1, 0), (w - 2, 1), (0, h - 1), (w - 1, h - 1)):
+            c = img.pixelColor(cx, cy)
+            self.assertGreater(
+                c.red() + c.green() + c.blue(),
+                120,
+                f"Unexpected dark/black corner pixel at ({cx},{cy}): {c.name()}",
+            )
+
+        # Open dialog titlebar icon refreshes automatically on theme switch
+        tb_light = msg_dlg.titlebar.close_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        theme.apply_theme(self.app, "dark")
+        self.app.processEvents()
+        tb_dark = msg_dlg.titlebar.close_btn.icon().pixmap(14, 14).toImage().constBits().tobytes()
+        self.assertNotEqual(tb_light, tb_dark)
+        theme.apply_theme(self.app, "light")
+
+        # Return inside input dialog QLineEdit triggers accept, NOT titlebar close reject
+        inp_dlg = all_dialogs[6]
+        inp_dlg.show()
+        self.app.processEvents()
+        accepted_flag = [False]
+        inp_dlg.accepted.connect(lambda: accepted_flag.__setitem__(0, True))
+        inp_dlg.text_edit.setText("自定义目录")
+        inp_dlg.text_edit.returnPressed.emit()
+        self.app.processEvents()
+        self.assertTrue(accepted_flag[0])
+
+        # Maximize -> save -> restore preserves exact normal geometry without frame-margin drift
+        win.resize(940, 620)
+        self.app.processEvents()
+        self.assertEqual((win.width(), win.height()), (940, 620))
+        self.assertEqual(
+            (win.saved_normal_geometry().width(), win.saved_normal_geometry().height()),
+            (940, 620),
+        )
+        win.setWindowState(win.windowState() | C.Qt.WindowMaximized)
+        self.app.processEvents()
+        self.assertEqual(
+            (win.saved_normal_geometry().width(), win.saved_normal_geometry().height()),
+            (940, 620),
+        )
+        win._save_window_state()
+        saved_state = win.backend.get_setting("window_state")
+        self.assertEqual(saved_state.get("width"), 940)
+        self.assertEqual(saved_state.get("height"), 620)
+        self.assertTrue(saved_state.get("maximized"))
+        win.setWindowState(win.windowState() & ~C.Qt.WindowMaximized)
+        self.app.processEvents()
+
+        # Win32 helper multi-monitor signed coordinate unpacking & safe no-op guards
+        lp = ((-1920) & 0xFFFF) | (((-1080) & 0xFFFF) << 16)
+        self.assertEqual(windows.unpack_win32_signed_xy(lp), (-1920, -1080))
+        self.assertFalse(windows.apply_window_dwm_chrome(0, dark=True, frameless=True))
+        self.assertEqual(windows.handle_win32_frameless_nccalcsize(0), (False, 0))
+        self.assertIsNone(windows.hit_test_win32_resize_border(0, 0, 0, resizable=True))
+        self.assertIsNone(windows.screen_to_client_win32(0, 10, 20))
+        self.assertFalse(windows.post_syscommand_win32(0, windows.SC_MAXIMIZE))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
-from . import icons, services, theme, widgets
+from . import chrome, icons, services, theme, widgets
 from .windows import set_startup, startup
 
 LOG = logging.getLogger(__name__)
@@ -220,7 +220,7 @@ def _make_check_card(item: dict[str, object]) -> W.QFrame:
 
 
 def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
-    dlg = W.QDialog(_safe_parent(parent))
+    dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("settings_dialog")
     body_lay, footer_lay = widgets.build_dialog_chrome(
@@ -425,6 +425,15 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     q_idx = quality_combo.findData(cur_quality)
     quality_combo.setCurrentIndex(q_idx if q_idx >= 0 else 0)
     form.addRow("默认录制画质", quality_combo)
+
+    default_camera_combo = W.QComboBox()
+    default_camera_combo.setObjectName("default_camera_combo")
+    for cam_label, cam_val in widgets.BOOKING_CAMERA_OPTIONS:
+        default_camera_combo.addItem(cam_label, cam_val)
+    cur_def_cam = str(settings.get("default_camera") or "both").strip().lower()
+    dc_idx = default_camera_combo.findData(cur_def_cam)
+    default_camera_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
+    form.addRow("默认录制机位", default_camera_combo)
 
     runtime_wrap = W.QHBoxLayout()
     runtime_combo = W.QComboBox()
@@ -643,6 +652,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             "close_action": str(close_action_combo.currentData() or "ask"),
             "output_dir": out_dir_raw,
             "quality": str(quality_combo.currentData() or "best"),
+            "default_camera": str(default_camera_combo.currentData() or "both"),
             "max_runtime_s": max_rt,
             "max_concurrent": int(max_concurrent_spin.value()),
             "segment_threads": int(segment_threads_spin.value()),
@@ -711,6 +721,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.pages = pages  # type: ignore[attr-defined]
     dlg.out_dir_edit = out_dir_edit  # type: ignore[attr-defined]
     dlg.quality_combo = quality_combo  # type: ignore[attr-defined]
+    dlg.default_camera_combo = default_camera_combo  # type: ignore[attr-defined]
     dlg.runtime_combo = runtime_combo  # type: ignore[attr-defined]
     dlg.msg_lbl = settings_feedback  # type: ignore[attr-defined]
     dlg.runtime_spin = runtime_spin  # type: ignore[attr-defined]
@@ -742,7 +753,7 @@ def settings_dialog(win, parent=None) -> bool:
 
 
 def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
-    dlg = W.QDialog(_safe_parent(parent))
+    dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("library_dialog")
     body_lay, footer_lay = widgets.build_dialog_chrome(
@@ -957,7 +968,7 @@ def library_dialog(win, parent=None) -> bool:
 
 
 def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
-    dlg = W.QDialog(_safe_parent(parent))
+    dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("diagnostics_dialog")
     body_lay, footer_lay = widgets.build_dialog_chrome(
@@ -1101,7 +1112,7 @@ def diagnostics_dialog(win, parent=None) -> bool:
 
 
 def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
-    dlg = W.QDialog(_safe_parent(parent))
+    dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("auth_setup_dialog")
     body_lay, footer_lay = widgets.build_dialog_chrome(
@@ -1378,7 +1389,7 @@ def auth_setup_dialog(win, parent=None) -> bool:
 
 
 def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
-    dlg = W.QDialog(_safe_parent(parent))
+    dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=False)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setObjectName("add_episode_dialog")
     body_lay, footer_lay = widgets.build_dialog_chrome(
@@ -1404,6 +1415,9 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     cam_combo.setObjectName("add_ep_cam_combo")
     for label_text, val in widgets.BOOKING_CAMERA_OPTIONS:
         cam_combo.addItem(label_text, val)
+    def_cam = str(win.backend.get_setting("default_camera") or "both").strip().lower()
+    dc_idx = cam_combo.findData(def_cam)
+    cam_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
     form.addRow("录制机位", cam_combo)
     body_lay.addLayout(form)
 

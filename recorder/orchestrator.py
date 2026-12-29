@@ -5,8 +5,10 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+import json
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from .remux import (
     DeliveryResult,
     FfmpegTools,
     MediaMetrics,
+    build_continuity_payload,
     check_vod_quality_regression,
     deliver_recording,
     find_ffmpeg_tools,
@@ -34,6 +37,8 @@ __all__ = [
     "JobOrchestrator",
     "JobRunOutcome",
     "STAGING_DIR_NAME",
+    "is_known_single_camera_list",
+    "resolve_effective_cameras",
 ]
 
 HEAL_RETRY_DELAYS_S: tuple[float, ...] = (
@@ -72,7 +77,11 @@ class ActiveJobView:
     started_at: float
     bytes_written: int = 0
     segments_written: int = 0
+    resumed_segments: int = 0
+    segments_total: int | None = None
     duration_s: float = 0.0
+    expected_duration_s: float = 0.0
+    speed_bps: float = 0.0
     reconnects: int = 0
     run_token: str = ""
 
@@ -110,9 +119,37 @@ class _ActiveEntry:
     cancel_event: threading.Event
     bytes_written: int = 0
     segments_written: int = 0
+    resumed_segments: int = 0
+    segments_total: int | None = None
     duration_s: float = 0.0
+    expected_duration_s: float = 0.0
+    speed_bps: float = 0.0
     reconnects: int = 0
     run_token: str = ""
+    speed_samples: deque[tuple[float, int]] = field(default_factory=lambda: deque(maxlen=16))
+
+
+_SPEED_WINDOW_S = 5.0
+
+
+def _compute_live_speed_bps(
+    samples: deque[tuple[float, int]],
+    now_mono: float,
+    window_s: float = _SPEED_WINDOW_S,
+) -> float:
+    """Compute recent transfer speed over a strict sliding window; decay to 0 on stall."""
+    while samples and (now_mono - samples[0][0]) > window_s:
+        samples.popleft()
+    if len(samples) < 2:
+        return 0.0
+    t0, b0 = samples[0]
+    t1, b1 = samples[-1]
+    if (now_mono - t1) > window_s:
+        return 0.0
+    dt = t1 - t0
+    if dt <= 0.05 or b1 < b0:
+        return 0.0
+    return (b1 - b0) / dt
 
 
 def _normalize_cameras(cameras: Iterable[str]) -> list[str]:
@@ -140,6 +177,36 @@ def _pick_secondary_camera(available: list[str]) -> str | None:
         if c and c != "main":
             return c
     return None
+
+
+def is_known_single_camera_list(known_cameras: Iterable[str] | None) -> bool:
+    """Return True iff metadata authoritatively lists camera(s) and none is secondary."""
+    if not known_cameras:
+        return False
+    cleaned = [str(c or "").strip().casefold() for c in known_cameras if str(c or "").strip()]
+    if not cleaned:
+        return False
+    return _pick_secondary_camera(cleaned) is None
+
+
+def resolve_effective_cameras(
+    requested_cameras: Iterable[str],
+    known_ep_cameras: Iterable[str] | None = None,
+) -> list[str]:
+    """Silently omit secondary when booking dual-camera on a known single-camera episode.
+
+    Unknown metadata (`known_ep_cameras` empty) keeps all requested cameras so runtime
+    probing can still detect and explicitly report missing secondary cameras.
+    """
+    cam_list = _normalize_cameras(requested_cameras)
+    if (
+        len(cam_list) > 1
+        and "main" in cam_list
+        and "secondary" in cam_list
+        and is_known_single_camera_list(known_ep_cameras)
+    ):
+        return [c for c in cam_list if c != "secondary"]
+    return cam_list
 
 
 def _format_size(num_bytes: int) -> str:
@@ -338,7 +405,9 @@ class JobOrchestrator:
         eid_clean = str(eid or "").strip()
         if not eid_clean:
             raise ValueError("eid must be non-empty")
-        cam_list = _normalize_cameras(cameras)
+        ep_row = self.db.get_episode(eid_clean)
+        known_cams = ep_row.get("cameras") if isinstance(ep_row, dict) else None
+        cam_list = resolve_effective_cameras(cameras, known_cams)
         jobs: list[dict[str, Any]] = []
 
         for cam in cam_list:
@@ -395,9 +464,10 @@ class JobOrchestrator:
         else:
             raise ValueError(f"invalid mode: {mode!r}")
 
+        effective_cams = resolve_effective_cameras(cameras, ep.cameras)
         jobs = self.book_episode(
             ep.eid,
-            cameras=cameras,
+            cameras=effective_cams,
             mode=chosen_mode,
             important=important,
             auto_replay=auto_replay,
@@ -405,6 +475,49 @@ class JobOrchestrator:
             max_runtime_override=max_runtime_override,
         )
         return {"episode": ep, "jobs": jobs, "mode": chosen_mode}
+
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        """Re-queue a FAILED, INTERRUPTED, or CANCELLED job back to BOOKED."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            raise ValueError("job_id must be non-empty")
+        job = self.db.get_job(jid)
+        if job is None:
+            raise LookupError(f"job not found: {jid}")
+        with self._lock:
+            if jid in self._active or jid in self._starting:
+                raise RuntimeError("JOB_RUNNING")
+        ok = self.db.transition_job(
+            jid,
+            ("FAILED", "INTERRUPTED", "CANCELLED"),
+            "BOOKED",
+            retries=0,
+            next_retry_at=None,
+            last_error="",
+        )
+        if not ok:
+            current = self.db.get_job(jid)
+            if current is not None and current.get("state") == "RUNNING":
+                raise RuntimeError("JOB_RUNNING")
+            raise RuntimeError("JOB_NOT_RETRYABLE")
+        updated = self.db.get_job(jid)
+        if updated is None:
+            raise RuntimeError("JOB_NOT_FOUND_AFTER_RETRY")
+        self._emit_update({"event": "retried", "job_id": jid, "eid": updated["eid"]})
+        return updated
+
+    def dismiss_job(self, job_id: str) -> bool:
+        """Clear a FAILED or INTERRUPTED job from active attention by marking CANCELLED."""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return False
+        with self._lock:
+            if jid in self._active or jid in self._starting:
+                return False
+        ok = self.db.transition_job(jid, ("FAILED", "INTERRUPTED"), "CANCELLED")
+        if ok:
+            self._emit_update({"event": "dismissed", "job_id": jid})
+        return ok
 
     def cancel_job(self, job_id: str) -> bool:
         with self._lock:
@@ -424,26 +537,35 @@ class JobOrchestrator:
     # ── Read-only live monitoring views ───────────────────────────────────
 
     def active_watch_streams(self) -> list[ActiveJobView]:
+        now_mono = time.monotonic()
         with self._lock:
-            return [
-                ActiveJobView(
-                    job_id=e.job_id,
-                    eid=e.eid,
-                    camera=e.camera,
-                    mode=e.mode,
-                    title=e.title,
-                    staging_path=e.staging_path,
-                    output_dir=e.output_dir,
-                    segment_index=e.segment_index,
-                    started_at=e.started_at,
-                    bytes_written=e.bytes_written,
-                    segments_written=e.segments_written,
-                    duration_s=e.duration_s,
-                    reconnects=e.reconnects,
-                    run_token=e.run_token,
+            out: list[ActiveJobView] = []
+            for e in self._active.values():
+                live_speed = _compute_live_speed_bps(e.speed_samples, now_mono)
+                e.speed_bps = live_speed
+                out.append(
+                    ActiveJobView(
+                        job_id=e.job_id,
+                        eid=e.eid,
+                        camera=e.camera,
+                        mode=e.mode,
+                        title=e.title,
+                        staging_path=e.staging_path,
+                        output_dir=e.output_dir,
+                        segment_index=e.segment_index,
+                        started_at=e.started_at,
+                        bytes_written=e.bytes_written,
+                        segments_written=e.segments_written,
+                        resumed_segments=e.resumed_segments,
+                        segments_total=e.segments_total,
+                        duration_s=e.duration_s,
+                        expected_duration_s=e.expected_duration_s,
+                        speed_bps=live_speed,
+                        reconnects=e.reconnects,
+                        run_token=e.run_token,
+                    )
                 )
-                for e in self._active.values()
-            ]
+            return out
 
     # ── Non-blocking scheduler tick ───────────────────────────────────────
 
@@ -674,12 +796,20 @@ class JobOrchestrator:
         grade: str,
         *,
         late_start_s: float = 0.0,
+        early_end_s: float = 0.0,
         note: str = "",
     ) -> str:
         metrics = delivery.metrics
         seg_written = int(getattr(hls_res, "segments_written", 0) or 0)
         seg_missing = int(getattr(hls_res, "segments_missing", 0) or 0)
         missing_dur = _missing_duration_from_result(hls_res)
+        continuity_payload = build_continuity_payload(
+            hls_res,
+            delivery,
+            late_start_s=late_start_s,
+            early_end_s=early_end_s,
+        )
+        continuity_json = json.dumps(continuity_payload, ensure_ascii=False, separators=(",", ":"))
         return self.db.record_artifact(
             job["job_id"],
             eid=job["eid"],
@@ -701,6 +831,7 @@ class JobOrchestrator:
             late_start_s=late_start_s,
             reconnects=int(getattr(hls_res, "reconnects", 0) or 0),
             note=note or delivery.note,
+            continuity_json=continuity_json,
         )
 
     def _promote_vod_file(
@@ -850,7 +981,7 @@ class JobOrchestrator:
                 self.db.add_notice(
                     "warn",
                     f"副机位不可用：{title}",
-                    "本场未提供副机位",
+                    "开播后实测本场未提供副机位，主机位录制不受影响。",
                     job_id=job_id,
                 )
                 return JobRunOutcome(
@@ -1041,15 +1172,30 @@ class JobOrchestrator:
             self._emit_update({"event": "started", "job_id": job_id, "eid": eid, "camera": camera, "mode": mode})
 
             def _progress(info: dict[str, Any]) -> None:
+                now_mono = time.monotonic()
                 with self._lock:
                     cur = self._active.get(job_id)
                     if cur is not None:
                         if "bytes_written" in info:
-                            cur.bytes_written = int(info["bytes_written"] or 0)
+                            cur_bytes = int(info["bytes_written"] or 0)
+                            cur.bytes_written = cur_bytes
+                            cur.speed_samples.append((now_mono, cur_bytes))
+                            cur.speed_bps = _compute_live_speed_bps(cur.speed_samples, now_mono)
                         if "segments_written" in info:
                             cur.segments_written = int(info["segments_written"] or 0)
+                        if "resumed_segments" in info:
+                            cur.resumed_segments = max(0, int(info["resumed_segments"] or 0))
+                        if "segments_total" in info:
+                            raw_tot = info["segments_total"]
+                            cur.segments_total = (
+                                int(raw_tot)
+                                if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) and raw_tot > 0
+                                else None
+                            )
                         if "duration_s" in info:
                             cur.duration_s = float(info["duration_s"] or 0.0)
+                        if "expected_duration_s" in info:
+                            cur.expected_duration_s = float(info["expected_duration_s"] or 0.0)
                         if "reconnects" in info:
                             cur.reconnects = int(info["reconnects"] or 0)
 
@@ -1207,6 +1353,7 @@ class JobOrchestrator:
                         hls_res,
                         verdict.grade,
                         late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                         note="已手动取消",
                     )
                     saved_path = delivery.file_path
@@ -1240,6 +1387,7 @@ class JobOrchestrator:
                         hls_res,
                         "COMPLETE",
                         late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                     )
                     self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error="")
                     dur = delivery.metrics.duration_s or 0.0
@@ -1269,6 +1417,7 @@ class JobOrchestrator:
                         hls_res,
                         "USABLE",
                         late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                         note=verdict.summary,
                     )
                     if auto_vod_heal and job.get("auto_replay") and not cancelled_now:
@@ -1396,6 +1545,7 @@ class JobOrchestrator:
                         hls_res,
                         verdict.grade,
                         late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                         note=verdict.summary if verdict.grade == "USABLE" else "",
                     )
                     self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error="")
@@ -1481,6 +1631,7 @@ class JobOrchestrator:
                     hls_res,
                     verdict.grade,
                     late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                     note=quality.summary,
                 )
                 self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error="")
@@ -1505,15 +1656,56 @@ class JobOrchestrator:
                     summary=quality.summary,
                 )
 
-            # Branch A2: Continuity/completeness guard -> never replace better live file with worse/incomplete VOD!
+            # Branch A2: Continuity/completeness guard -> never replace better live file with worse/truncated VOD!
             prior_missing_dur = float(prior_live.get("missing_duration_s") or 0.0)
             prior_missing_segs = int(prior_live.get("segments_missing") or 0)
             vod_missing_segs = int(getattr(hls_res, "segments_missing", 0) or 0)
             vod_ended_cleanly = bool(getattr(hls_res, "ended_cleanly", False))
-            vod_not_worse = (
+            raw_live_dur = live_metrics.duration_s
+            live_dur = (
+                float(raw_live_dur)
+                if isinstance(raw_live_dur, (int, float))
+                and not isinstance(raw_live_dur, bool)
+                and raw_live_dur > 0
+                else 0.0
+            )
+            pos_delivery_dur = (
+                float(delivery.metrics.duration_s)
+                if isinstance(delivery.metrics.duration_s, (int, float))
+                and not isinstance(delivery.metrics.duration_s, bool)
+                and delivery.metrics.duration_s > 0
+                else 0.0
+            )
+            raw_hls_dur = getattr(hls_res, "duration_s", 0.0)
+            pos_hls_dur = (
+                float(raw_hls_dur)
+                if isinstance(raw_hls_dur, (int, float))
+                and not isinstance(raw_hls_dur, bool)
+                and raw_hls_dur > 0
+                else 0.0
+            )
+            if pos_delivery_dur > 0.0 and pos_hls_dur > 0.0:
+                vod_dur = min(pos_delivery_dur, pos_hls_dur)
+            else:
+                vod_dur = pos_delivery_dur or pos_hls_dur
+
+            live_coverage = live_dur + prior_missing_dur
+            vod_coverage = vod_dur + verdict.missing_duration_s
+            coverage_ok = True
+            if live_dur > 0.0:
+                if vod_dur <= 0.0:
+                    coverage_ok = False
+                elif vod_coverage < live_coverage - max(15.0, live_coverage * 0.02):
+                    coverage_ok = False
+            elif verdict.grade != "COMPLETE":
+                coverage_ok = False
+
+            vod_not_worse = coverage_ok and (
                 verdict.grade == "COMPLETE"
                 or (
                     vod_ended_cleanly
+                    and "EARLY_END" not in verdict.reasons
+                    and "CANCELLED" not in verdict.reasons
                     and verdict.missing_duration_s <= prior_missing_dur
                     and vod_missing_segs <= prior_missing_segs
                 )
@@ -1527,6 +1719,7 @@ class JobOrchestrator:
                     hls_res,
                     verdict.grade,
                     late_start_s=verdict.late_start_s,
+                    early_end_s=verdict.early_end_s,
                     note=note_msg,
                 )
                 self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error="")
@@ -1560,6 +1753,7 @@ class JobOrchestrator:
                     hls_res,
                     verdict.grade,
                     late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                     note="已按设置同时保留直播版与回放完整版",
                 )
                 self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error="")
@@ -1612,6 +1806,7 @@ class JobOrchestrator:
                     hls_res,
                     verdict.grade,
                     late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                     note="已由回放无损补全，旧直播版已移入回收站",
                 )
                 self.db.mark_superseded(prior_live["artifact_id"], art_id)
@@ -1645,6 +1840,7 @@ class JobOrchestrator:
                 hls_res,
                 verdict.grade,
                 late_start_s=verdict.late_start_s,
+                        early_end_s=verdict.early_end_s,
                 note=f"旧直播版占用未能回收（{recycle_err}），回放完整版已另存",
             )
             self.db.mark_superseded(prior_live["artifact_id"], art_id)

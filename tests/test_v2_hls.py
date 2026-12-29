@@ -392,15 +392,21 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
                 retry_backoff_base_s=0.02,
             )
             res = record_hls(f"{srv.base_url}/index.m3u8", out, cfg)
-            self.assertFalse(res.ended_cleanly)
+            self.assertTrue(res.ended_cleanly)
             self.assertEqual(res.stop_reason, "VOD_COMPLETE")
             self.assertEqual(res.segments_written, 3)
             self.assertEqual(res.segments_missing, 1)
+            self.assertEqual(res.playlist_start_seq, 0)
+            self.assertEqual(res.playlist_total_segments, 4)
             self.assertEqual(attempts[1], 3)
             self.assertEqual(attempts[2], 1)  # 404 is not retried
             self.assertEqual(len(res.gaps), 1)
             self.assertEqual(res.gaps[0].seq, 2)
             self.assertEqual(res.gaps[0].reason, "FETCH_FAILED")
+            self.assertEqual(res.gaps[0].playlist_index, 3)
+            self.assertAlmostEqual(res.gaps[0].media_offset_s or 0.0, 4.0)
+            self.assertEqual(res.gaps[0].segment_uri, "seg_2.ts")
+            self.assertEqual(res.gaps[0].detail, "HTTP_404")
             self.assertEqual(out.read_bytes(), segments[0] + segments[1] + segments[3])
 
     def test_live_window_skip_gap_detection(self) -> None:
@@ -1112,6 +1118,168 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
                 mgr2 = c_custom._manager_for("https://cdn.example/seg.ts")
                 self.assertIs(mgr2, proxy_pool)
             m_proxy.assert_called_once_with("http://127.0.0.1:7890", maxsize=10)
+
+    def test_vod_gap_strips_query_secrets_emits_progress_totals_and_resumes_legacy_v1_checkpoint(self) -> None:
+        segments = {i: _make_ts_payload(i, 188 * 4) for i in range(4)}
+        secret_tok = "SECRET_SIGNED_TOKEN_XYZ"
+        playlist_body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:6\n"
+            "#EXT-X-MEDIA-SEQUENCE:100\n"
+            f"#EXTINF:5.0,\nseg_100.ts?token={secret_tok}\n"
+            f"#EXTINF:6.0,\nseg_101.ts?token={secret_tok}\n"
+            f"#EXTINF:7.0,\nseg_102.ts?token={secret_tok}\n"
+            f"#EXTINF:4.0,\nseg_103.ts?token={secret_tok}\n"
+            "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        def handler(req: http.server.BaseHTTPRequestHandler) -> None:
+            path_only = req.path.split("?", 1)[0]
+            if path_only == "/vod.m3u8":
+                _send_bytes(req, 200, playlist_body, "application/vnd.apple.mpegurl")
+            elif path_only == "/seg_102.ts":
+                _send_bytes(req, 404, b"missing")
+            elif path_only.startswith("/seg_") and path_only.endswith(".ts"):
+                seq = int(path_only[5:-3]) - 100
+                _send_bytes(req, 200, segments[seq], "video/mp2t")
+            else:
+                _send_bytes(req, 404, b"")
+
+        progress_events: list[dict] = []
+        with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "signed.ts"
+            res = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                out,
+                HlsConfig(mode="vod", segment_threads=2),
+                on_progress=lambda info: progress_events.append(dict(info)),
+            )
+            self.assertTrue(res.ended_cleanly)
+            self.assertEqual(res.playlist_start_seq, 100)
+            self.assertEqual(res.playlist_total_segments, 4)
+            self.assertEqual(len(res.gaps), 1)
+            gap = res.gaps[0]
+            self.assertEqual(gap.seq, 102)
+            self.assertEqual(gap.playlist_index, 3)
+            self.assertAlmostEqual(gap.media_offset_s or 0.0, 11.0)
+            self.assertEqual(gap.segment_uri, "seg_102.ts")
+            self.assertNotIn(secret_tok, gap.segment_uri)
+            self.assertNotIn(secret_tok, gap.detail)
+            self.assertTrue(progress_events)
+            self.assertEqual(progress_events[-1]["segments_total"], 4)
+            self.assertAlmostEqual(progress_events[-1]["expected_duration_s"], 22.0)
+
+            # Legacy v1 checkpoint (gap without new fields) must resume and backfill metadata cleanly
+            import hashlib
+            import json
+            from recorder.hls import _vod_playlist_fingerprint, parse_m3u8
+
+            pl = parse_m3u8(playlist_body.decode("utf-8"), f"{srv.base_url}/vod.m3u8")
+            fp = _vod_playlist_fingerprint(pl)
+            out2 = Path(td) / "legacy_resume.ts"
+            rp2 = Path(td) / "legacy_resume.resume.json"
+            partial = segments[0] + segments[1]
+            out2.write_bytes(partial)
+            rp2.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "vod",
+                        "quality": "best",
+                        "selected_height": None,
+                        "media_sequence": 100,
+                        "total_segments": 4,
+                        "next_write_seq": 103,
+                        "bytes_written": len(partial),
+                        "duration_s": 11.0,
+                        "expected_duration_s": 18.0,
+                        "segments_written": 2,
+                        "segments_missing": 1,
+                        "gaps": [{"seq": 102, "duration_s": 7.0, "reason": "FETCH_FAILED"}],
+                        "discontinuities": 0,
+                        "first_pdt_ts": None,
+                        "last_pdt_end_ts": None,
+                        "playlist_fingerprint": fp,
+                        "tail_sha256": hashlib.sha256(partial).hexdigest(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res2 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                out2,
+                HlsConfig(mode="vod", segment_threads=2),
+                resume_state_path=rp2,
+            )
+            self.assertTrue(res2.resumed)
+            self.assertTrue(res2.ended_cleanly)
+            self.assertEqual(len(res2.gaps), 1)
+            self.assertEqual(res2.gaps[0].playlist_index, 3)
+            self.assertAlmostEqual(res2.gaps[0].media_offset_s or 0.0, 11.0)
+            self.assertEqual(res2.gaps[0].segment_uri, "seg_102.ts")
+
+            # Malicious checkpoint with signed query URL in segment_uri must never leak token
+            out3 = Path(td) / "malicious_resume.ts"
+            rp3 = Path(td) / "malicious_resume.resume.json"
+            out3.write_bytes(partial)
+            rp3.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "vod",
+                        "quality": "best",
+                        "selected_height": None,
+                        "media_sequence": 100,
+                        "total_segments": 4,
+                        "next_write_seq": 103,
+                        "bytes_written": len(partial),
+                        "duration_s": 11.0,
+                        "expected_duration_s": 18.0,
+                        "segments_written": 2,
+                        "segments_missing": 1,
+                        "gaps": [
+                            {
+                                "seq": 102,
+                                "duration_s": 7.0,
+                                "reason": "FETCH_FAILED",
+                                "segment_uri": "https://cdn.example?token=LEAK_SHOULD_NEVER_APPEAR",
+                                "detail": "https://cdn.example/x?token=LEAK_SHOULD_NEVER_APPEAR",
+                            }
+                        ],
+                        "discontinuities": 0,
+                        "first_pdt_ts": None,
+                        "last_pdt_end_ts": None,
+                        "playlist_fingerprint": fp,
+                        "tail_sha256": hashlib.sha256(partial).hexdigest(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res3 = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                out3,
+                HlsConfig(mode="vod", segment_threads=2),
+                resume_state_path=rp3,
+            )
+            self.assertTrue(res3.resumed)
+            self.assertEqual(res3.gaps[0].segment_uri, "seg_102.ts")
+            self.assertNotIn("LEAK_SHOULD_NEVER_APPEAR", res3.gaps[0].segment_uri)
+            self.assertNotIn("LEAK_SHOULD_NEVER_APPEAR", res3.gaps[0].detail)
+
+            # Live mode progress callback must forward result.playlist_total_segments
+            live_events: list[dict] = []
+            out_live = Path(td) / "live_progress.ts"
+            res_live = record_hls(
+                f"{srv.base_url}/vod.m3u8",
+                out_live,
+                HlsConfig(mode="live", segment_threads=2),
+                on_progress=lambda info: live_events.append(dict(info)),
+            )
+            self.assertTrue(res_live.ended_cleanly)
+            self.assertEqual(res_live.playlist_total_segments, 4)
+            self.assertTrue(live_events)
+            self.assertEqual(live_events[-1]["segments_total"], 4)
 
 
 if __name__ == "__main__":

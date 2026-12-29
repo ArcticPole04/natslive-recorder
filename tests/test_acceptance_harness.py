@@ -148,6 +148,61 @@ class TestAcceptanceHarnessContract(unittest.TestCase):
             self.assertIn("cli.status_and_doctor_readonly_bundle", md_text)
             self.assertIn("cli.failure_invalid_proxy_zero_leak", md_text)
 
+    def test_win32_live_gate_does_not_false_pass_at_100pct_dpr(self) -> None:
+        fake_payload = {
+            "platform": "windows",
+            "dpr": 1.0,
+            "init_wh": [1240, 780],
+            "init_frame_wh": [1240, 780],
+            "style_ok": True,
+            "hittest": {
+                "left": 10,
+                "top": 12,
+                "max_center": 9,
+                "max_neighbor_left": 1,
+                "max_neighbor_right": 1,
+                "max_neighbor_below": 1,
+                "settings_btn": 1,
+                "caption_empty": 2,
+            },
+            "resized_wh": [940, 620],
+            "saved_normal_wh": [940, 620],
+            "persisted_wh": [940, 620],
+            "persisted_max": True,
+            "restored_wh": [940, 620],
+            "relaunch_is_max": True,
+            "relaunch_saved_wh": [940, 620],
+            "relaunch_restored_wh": [940, 620],
+            "dlg_popup_cleared": True,
+            "dlg_corner_min_luma": 753,
+            "dlg_height": 180,
+            "dlg_titlebars": 1,
+            "dlg_headers": 0,
+        }
+        orig_capture = acc._run_cmd_capture
+
+        def _fake_capture(cmd, **kwargs):
+            if any("acceptance_win32" in str(part) for part in cmd):
+                return 0, json.dumps(fake_payload), ""
+            return orig_capture(cmd, **kwargs)
+
+        results: list[acc.ScenarioResult] = []
+        with (
+            mock.patch.object(acc.sys, "platform", "win32"),
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(acc, "_run_cmd_capture", side_effect=_fake_capture),
+        ):
+            orig_qpa = os.environ.pop("QT_QPA_PLATFORM", None)
+            try:
+                acc._run_desktop_pillar(results)
+            finally:
+                if orig_qpa is not None:
+                    os.environ["QT_QPA_PLATFORM"] = orig_qpa
+        live = [r for r in results if r.id == "desktop.win32_frameless_chrome_and_geometry"]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0].status, "SKIP")
+        self.assertIn("1.5x DPR", live[0].summary)
+
 
 if __name__ == "__main__":
     unittest.main()

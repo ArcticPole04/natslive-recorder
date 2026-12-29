@@ -202,6 +202,28 @@ class SegmentGap:
     seq: int
     duration_s: float
     reason: str  # "FETCH_FAILED" | "WINDOW_SKIPPED" | "DECLARED_GAP"
+    playlist_index: int | None = None
+    media_offset_s: float | None = None
+    segment_uri: str = ""
+    detail: str = ""
+
+
+def _sanitize_segment_name(uri: str) -> str:
+    """Extract a secret-free TS filename/path label from a media segment URI."""
+    raw = str(uri or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = urlsplit(raw).path
+    except ValueError:
+        return ""
+    cleaned = path.strip("/")
+    if not cleaned:
+        return ""
+    name = cleaned.rsplit("/", 1)[-1].strip()
+    if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return ""
+    return name[:120]
 
 
 def _is_strict_int(value: object) -> bool:
@@ -307,6 +329,8 @@ class HlsResult:
     last_pdt_end_ts: float | None = None
     selected_height: int | None = None
     target_duration_s: float | None = None
+    playlist_start_seq: int | None = None
+    playlist_total_segments: int | None = None
     error: str = ""
     resumed: bool = False
     resumed_bytes: int = 0
@@ -1032,6 +1056,12 @@ def _try_load_vod_resume(
     if not isinstance(raw_gaps, list) or len(raw_gaps) != segments_missing:
         return None
 
+    vod_meta_by_seq: dict[int, tuple[int, float, str]] = {}
+    acc_off = 0.0
+    for idx, seg in enumerate(playlist.segments, start=1):
+        vod_meta_by_seq[seg.seq] = (idx, round(acc_off, 3), _sanitize_segment_name(seg.uri))
+        acc_off += float(seg.duration)
+
     gaps: list[SegmentGap] = []
     seen_gap_seqs: set[int] = set()
     for entry in raw_gaps:
@@ -1048,8 +1078,44 @@ def _try_load_vod_resume(
             return None
         if not isinstance(g_reason, str) or g_reason not in _VALID_GAP_REASONS:
             return None
+        meta_idx, meta_off, meta_uri = vod_meta_by_seq.get(g_seq, (None, None, ""))
+        g_idx = entry.get("playlist_index")
+        if g_idx is not None:
+            if not _is_strict_int(g_idx) or g_idx < 1:
+                return None
+        else:
+            g_idx = meta_idx
+        g_off = entry.get("media_offset_s")
+        if g_off is not None:
+            if not _is_strict_finite_number(g_off) or float(g_off) < 0.0:
+                return None
+            g_off_val: float | None = float(g_off)
+        else:
+            g_off_val = meta_off
+        g_uri_raw = entry.get("segment_uri")
+        if g_uri_raw is not None:
+            if not isinstance(g_uri_raw, str):
+                return None
+            # Prefer current playlist's segment filename; never fall back to raw/signed URI text.
+            g_uri = meta_uri or _sanitize_segment_name(g_uri_raw)
+        else:
+            g_uri = meta_uri
+        g_detail_raw = entry.get("detail")
+        if g_detail_raw is not None and not isinstance(g_detail_raw, str):
+            return None
+        g_detail = redact_error(g_detail_raw, limit=160) if isinstance(g_detail_raw, str) and g_detail_raw.strip() else ""
         seen_gap_seqs.add(g_seq)
-        gaps.append(SegmentGap(seq=g_seq, duration_s=float(g_dur), reason=g_reason))
+        gaps.append(
+            SegmentGap(
+                seq=g_seq,
+                duration_s=float(g_dur),
+                reason=g_reason,
+                playlist_index=g_idx,
+                media_offset_s=g_off_val,
+                segment_uri=g_uri,
+                detail=g_detail,
+            )
+        )
 
     try:
         file_size = out_path.stat().st_size
@@ -1114,7 +1180,15 @@ def _write_vod_checkpoint(
         "segments_written": result.segments_written,
         "segments_missing": committed_missing,
         "gaps": [
-            {"seq": g.seq, "duration_s": g.duration_s, "reason": g.reason}
+            {
+                "seq": g.seq,
+                "duration_s": g.duration_s,
+                "reason": g.reason,
+                "playlist_index": g.playlist_index,
+                "media_offset_s": g.media_offset_s,
+                "segment_uri": g.segment_uri,
+                "detail": g.detail,
+            }
             for g in committed_gaps
         ],
         "discontinuities": result.discontinuities,
@@ -1280,6 +1354,23 @@ def record_hls(
         ready_map: dict[int, _FetchedSegment] = {}
         buffer_bytes = 0
 
+        playlist_start_seq = (
+            playlist.segments[0].seq if playlist.segments else playlist.media_sequence
+        )
+        result.playlist_start_seq = playlist_start_seq
+        vod_seg_meta: dict[int, tuple[int, float, str]] = {}
+        vod_total_segments: int | None = None
+        vod_expected_duration_s: float = 0.0
+        if cfg.mode == "vod":
+            vod_total_segments = len(playlist.segments)
+            result.playlist_total_segments = vod_total_segments
+            acc_off = 0.0
+            for idx, seg in enumerate(playlist.segments, start=1):
+                vod_seg_meta[seg.seq] = (idx, round(acc_off, 3), _sanitize_segment_name(seg.uri))
+                acc_off += float(seg.duration)
+            vod_expected_duration_s = acc_off
+
+        gap_idx_by_seq: dict[int, int] = {}
         if resumed_state is not None:
             result.bytes_written = resumed_state["bytes_written"]
             result.duration_s = resumed_state["duration_s"]
@@ -1290,6 +1381,8 @@ def record_hls(
             result.first_pdt_ts = resumed_state["first_pdt_ts"]
             result.last_pdt_end_ts = resumed_state["last_pdt_end_ts"]
             result.gaps = list(resumed_state["gaps"])
+            for g_i, g_obj in enumerate(result.gaps):
+                gap_idx_by_seq[g_obj.seq] = g_i
             result.resumed = True
             result.resumed_bytes = resumed_state["bytes_written"]
             result.resumed_segments = resumed_state["segments_written"]
@@ -1303,11 +1396,40 @@ def record_hls(
             next_write_seq = playlist.media_sequence
             highest_seen_seq = playlist.media_sequence - 1
 
-        def _record_gap(seq: int, dur: float, reason: str) -> None:
+        in_order_offset_s = float(result.expected_duration_s)
+
+        def _record_gap(
+            seq: int,
+            dur: float,
+            reason: str,
+            *,
+            uri: str = "",
+            detail: str = "",
+        ) -> None:
             if seq in recorded_gap_seqs:
                 return
             recorded_gap_seqs.add(seq)
-            result.gaps.append(SegmentGap(seq=seq, duration_s=dur, reason=reason))
+            if seq in vod_seg_meta:
+                pl_idx, media_off, seg_name = vod_seg_meta[seq]
+            else:
+                pl_idx = (seq - playlist_start_seq + 1) if seq >= playlist_start_seq else None
+                media_off = None
+                seg_name = _sanitize_segment_name(uri or latest_uris.get(seq, ""))
+            if not seg_name and uri:
+                seg_name = _sanitize_segment_name(uri)
+            clean_detail = redact_error(detail, limit=160) if detail else ""
+            gap_idx_by_seq[seq] = len(result.gaps)
+            result.gaps.append(
+                SegmentGap(
+                    seq=seq,
+                    duration_s=dur,
+                    reason=reason,
+                    playlist_index=pl_idx,
+                    media_offset_s=media_off,
+                    segment_uri=seg_name,
+                    detail=clean_detail,
+                )
+            )
             result.segments_missing += 1
             result.expected_duration_s += dur
 
@@ -1344,7 +1466,7 @@ def record_hls(
                 if seg.seq < next_write_seq or seg.seq in submitted_seqs or seg.seq in ready_map:
                     continue
                 if seg.gap:
-                    _record_gap(seg.seq, seg.duration, "DECLARED_GAP")
+                    _record_gap(seg.seq, seg.duration, "DECLARED_GAP", uri=seg.uri)
                     ready_map[seg.seq] = _FetchedSegment(
                         seq=seg.seq,
                         duration=seg.duration,
@@ -1355,6 +1477,8 @@ def record_hls(
                     submitted_seqs.add(seg.seq)
                     continue
                 pending_segments[seg.seq] = seg
+            if cfg.mode == "live" and highest_seen_seq >= playlist_start_seq:
+                result.playlist_total_segments = highest_seen_seq - playlist_start_seq + 1
 
         def _do_re_resolve() -> bool:
             nonlocal media_url, url_generation, last_re_resolve_mono, last_activity_mono
@@ -1402,8 +1526,19 @@ def record_hls(
                     {
                         "bytes_written": result.bytes_written,
                         "duration_s": result.duration_s,
+                        "expected_duration_s": (
+                            vod_expected_duration_s
+                            if cfg.mode == "vod" and vod_expected_duration_s > 0
+                            else result.expected_duration_s
+                        ),
                         "segments_written": result.segments_written,
+                        "resumed_segments": result.resumed_segments,
                         "segments_missing": result.segments_missing,
+                        "segments_total": (
+                            vod_total_segments
+                            if cfg.mode == "vod"
+                            else result.playlist_total_segments
+                        ),
                         "reconnects": result.reconnects,
                         "elapsed_s": now - start_mono,
                     }
@@ -1412,7 +1547,7 @@ def record_hls(
                 pass
 
         def _drain_ready() -> None:
-            nonlocal next_write_seq, buffer_bytes, last_activity_mono, checkpoint_dirty
+            nonlocal next_write_seq, buffer_bytes, last_activity_mono, checkpoint_dirty, in_order_offset_s
             written_batch: list[WrittenSegment] = []
             wrote_any = False
             advanced = False
@@ -1435,6 +1570,7 @@ def record_hls(
                     result.bytes_written += byte_len
                     result.duration_s += item.duration
                     result.expected_duration_s += item.duration
+                    in_order_offset_s += item.duration
                     result.segments_written += 1
                     if item.discontinuity:
                         result.discontinuities += 1
@@ -1455,6 +1591,21 @@ def record_hls(
                         )
                     last_activity_mono = time.monotonic()
                     wrote_any = True
+                else:
+                    g_pos = gap_idx_by_seq.get(item.seq)
+                    if g_pos is not None:
+                        cur_gap = result.gaps[g_pos]
+                        if cur_gap.media_offset_s is None:
+                            result.gaps[g_pos] = SegmentGap(
+                                seq=cur_gap.seq,
+                                duration_s=cur_gap.duration_s,
+                                reason=cur_gap.reason,
+                                playlist_index=cur_gap.playlist_index,
+                                media_offset_s=round(in_order_offset_s, 3),
+                                segment_uri=cur_gap.segment_uri,
+                                detail=cur_gap.detail,
+                            )
+                    in_order_offset_s += item.duration
                 next_write_seq += 1
                 advanced = True
             if wrote_any:
@@ -1531,13 +1682,25 @@ def record_hls(
                         submitted_seqs.discard(seg.seq)
                         pending_segments[seg.seq] = new_seg
                         return
-                _record_gap(seg.seq, seg.duration, "FETCH_FAILED")
+                _record_gap(
+                    seg.seq,
+                    seg.duration,
+                    "FETCH_FAILED",
+                    uri=seg.uri,
+                    detail=item.error,
+                )
                 ready_map[seg.seq] = item
                 return
 
             if item.data is None:
                 if item.missing_reason != "CANCELLED":
-                    _record_gap(seg.seq, seg.duration, "FETCH_FAILED")
+                    _record_gap(
+                        seg.seq,
+                        seg.duration,
+                        "FETCH_FAILED",
+                        uri=seg.uri,
+                        detail=item.error,
+                    )
                 ready_map[seg.seq] = item
                 return
 
@@ -1574,12 +1737,8 @@ def record_hls(
             if not in_flight and not pending_segments:
                 if is_endlist:
                     _drain_ready()
-                    if cfg.mode == "vod":
-                        result.ended_cleanly = (result.segments_missing == 0)
-                        result.stop_reason = "VOD_COMPLETE"
-                    else:
-                        result.ended_cleanly = True
-                        result.stop_reason = "ENDLIST"
+                    result.ended_cleanly = True
+                    result.stop_reason = "VOD_COMPLETE" if cfg.mode == "vod" else "ENDLIST"
                     break
                 if (now - last_activity_mono) >= cfg.stall_timeout_s:
                     stop_event.set()

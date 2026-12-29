@@ -75,6 +75,10 @@ class AcceptanceAssertionError(RuntimeError):
     """Explicit assertion failure immune to Python -O optimization stripping."""
 
 
+class AcceptanceSkip(RuntimeError):
+    """Environment-gated skip (e.g. non-Windows or headless session)."""
+
+
 def _require(condition: object, message: str) -> None:
     if not condition:
         raise AcceptanceAssertionError(message)
@@ -562,6 +566,17 @@ def _record_scenario(
                 summary=summary,
                 assertions=assertions,
                 artifacts=artifacts,
+            )
+        )
+    except AcceptanceSkip as exc:
+        results.append(
+            ScenarioResult(
+                id=sid,
+                pillar=pillar,
+                kind=kind,
+                status="SKIP",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                summary=str(exc),
             )
         )
     except Exception as exc:
@@ -1584,11 +1599,12 @@ def _run_desktop_pillar(results: list[ScenarioResult]) -> None:
     env["QT_QPA_PLATFORM"] = "offscreen"
 
     probe_code = r"""
-import json, sys, tempfile
+import json, re, sys, tempfile
 from pathlib import Path
 from PySide6 import QtCore as C
+from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
-from desktop import dialogs, services, theme, window as win_mod
+from desktop import chrome, dialogs, services, theme, widgets, window as win_mod
 
 repo_root = Path(sys.argv[1])
 app = W.QApplication.instance() or W.QApplication(["acceptance"])
@@ -1632,7 +1648,15 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
                 for btn in win.tab_buttons.values()
             )
         )
-        qss_cached = theme.build_qss("dark") is theme.build_qss("dark")
+        qss_dark = theme.build_qss("dark")
+        qss_cached = qss_dark is theme.build_qss("dark")
+        dlg_rule_match = re.search(r"QDialog\s*\{([^}]*)\}", qss_dark)
+        qdialog_has_border_radius = bool(dlg_rule_match and "border-radius" in dlg_rule_match.group(1))
+        has_active_streams_bar = hasattr(win, "active_streams_bar")
+        has_unfollow_btn = hasattr(win, "unfollow_btn")
+        frameless_main = isinstance(win, chrome.FramelessMainWindow) and hasattr(win, "window_controls")
+        task_subtabs = sorted(win.task_subtab_buttons.keys())
+        default_camera_val = str(backend.get_setting("default_camera") or "")
 
         loc_ok = backend.resolve_notice_location({"job_id": "a" * 32})
         loc_fallback = backend.resolve_notice_location({"job_id": "b" * 32})
@@ -1643,6 +1667,8 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         app.processEvents()
         dlg_height = dlg.height()
         settings_headers = len(dlg.findChildren(W.QFrame, "dialog_header"))
+        settings_titlebars = len(dlg.findChildren(W.QFrame, "window_titlebar"))
+        settings_frameless = isinstance(dlg, chrome.FramelessDialog) and (dlg.graphicsEffect() is None)
         settings_labels = " ".join(lbl.text() for lbl in dlg.findChildren(W.QLabel))
         idx_custom = dlg.proxy_mode_combo.findData("custom")
         dlg.proxy_mode_combo.setCurrentIndex(idx_custom)
@@ -1661,11 +1687,27 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
 
         add_dlg = dialogs.build_add_episode_dialog(win, win)
         add_headers = len(add_dlg.findChildren(W.QFrame, "dialog_header"))
+        add_titlebars = len(add_dlg.findChildren(W.QFrame, "window_titlebar"))
         add_text = " ".join(
             [lbl.text() for lbl in add_dlg.findChildren(W.QLabel)]
             + [add_dlg.ref_edit.placeholderText()]
         )
         add_dlg.close()
+        app.processEvents()
+
+        theme.apply_theme(app, "light")
+        msg_dlg = widgets.build_message_dialog(
+            win, "停止录制", "确定要停止吗？", severity="warning", confirm_text="停止录制", cancel_text="继续录制", danger=True
+        )
+        msg_dlg.show()
+        app.processEvents()
+        msg_img = msg_dlg.grab().toImage().convertToFormat(G.QImage.Format_RGB32)
+        mw, mh = msg_img.width(), msg_img.height()
+        corner_min_luma = min(
+            msg_img.pixelColor(cx, cy).red() + msg_img.pixelColor(cx, cy).green() + msg_img.pixelColor(cx, cy).blue()
+            for cx, cy in ((0, 0), (1, 1), (mw - 1, 0), (mw - 2, 1), (0, mh - 1), (mw - 1, mh - 1))
+        )
+        msg_dlg.close()
         app.processEvents()
 
         contrast_results = {}
@@ -1684,6 +1726,15 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
             "monitor_bar_height": monitor_bar_height,
             "all_tabs_focusable": all_tabs_focusable,
             "qss_cached": qss_cached,
+            "qdialog_has_border_radius": qdialog_has_border_radius,
+            "has_active_streams_bar": has_active_streams_bar,
+            "has_unfollow_btn": has_unfollow_btn,
+            "frameless_main": frameless_main,
+            "settings_frameless": settings_frameless,
+            "dialog_titlebars_count": [settings_titlebars, add_titlebars],
+            "corner_min_luma": corner_min_luma,
+            "task_subtabs": task_subtabs,
+            "default_camera": default_camera_val,
             "dialog_headers_count": settings_headers + add_headers,
             "vod_jargon_in_settings": "VOD" in settings_labels,
             "gid_jargon_in_add": "GID" in add_text,
@@ -1718,6 +1769,18 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         _require(payload["monitor_bar_height"] <= 36, f"MonitorBar too tall: {payload['monitor_bar_height']}px")
         _require(payload["all_tabs_focusable"] is True, "Not all 5 nav tabs are Tab-focusable")
         _require(payload["qss_cached"] is True, "theme.build_qss cache did not hit")
+        _require(payload["qdialog_has_border_radius"] is False, "QDialog QSS still contains border-radius")
+        _require(payload["has_active_streams_bar"] is False, "Deprecated active_streams_bar still present")
+        _require(payload["has_unfollow_btn"] is False, "Deprecated unfollow_btn still present")
+        _require(payload["frameless_main"] is True, "Main window missing FramelessMainWindow / window_controls")
+        _require(payload["settings_frameless"] is True, "Settings dialog missing FramelessDialog or has graphicsEffect")
+        _require(payload["dialog_titlebars_count"] == [1, 1], f"Unexpected window_titlebar counts: {payload['dialog_titlebars_count']}")
+        _require(payload["corner_min_luma"] > 120, f"Black/dark corner artifact detected (luma={payload['corner_min_luma']})")
+        _require(
+            payload["task_subtabs"] == ["active", "attention", "queued", "scheduled"],
+            f"Unexpected Task Hub subtabs: {payload['task_subtabs']}",
+        )
+        _require(payload["default_camera"] == "both", f"Expected default_camera='both', got {payload['default_camera']}")
         _require(payload["dialog_headers_count"] == 0, f"Redundant dialog_header found: {payload['dialog_headers_count']}")
         _require(payload["vod_jargon_in_settings"] is False, "VOD jargon leaked into Settings dialog")
         _require(payload["gid_jargon_in_add"] is False, "GID jargon leaked into Add Episode dialog")
@@ -1744,6 +1807,280 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         pillar="desktop",
         kind="failure_hunt",
         fn=_s_desktop_e2e,
+    )
+
+    live_win32_code = r"""
+import ctypes as ct, json, sys, tempfile, time
+from pathlib import Path
+from PySide6 import QtCore as C
+from PySide6 import QtWidgets as W
+from desktop import chrome, services, theme, widgets, window as win_mod, windows
+
+repo_root = Path(sys.argv[1])
+user32 = ct.windll.user32
+gdi32 = ct.windll.gdi32
+if not user32.GetDesktopWindow():
+    print(json.dumps({"skipped": "no_desktop"}))
+    sys.exit(0)
+
+def _pump(app, rounds=10):
+    for _ in range(rounds):
+        app.processEvents()
+        time.sleep(0.015)
+
+def _print_window_corner_min_luma(hwnd):
+    r = windows._RECT()
+    if not user32.GetWindowRect(ct.c_void_p(hwnd), ct.byref(r)):
+        return -1
+    w = max(1, int(r.right - r.left))
+    h = max(1, int(r.bottom - r.top))
+    hdc_win = user32.GetWindowDC(ct.c_void_p(hwnd))
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+    hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+    old = gdi32.SelectObject(hdc_mem, hbmp)
+    try:
+        # PW_RENDERFULLCONTENT = 2 captures real DWM-rendered window pixels
+        user32.PrintWindow(ct.c_void_p(hwnd), hdc_mem, 2)
+        class BITMAPINFOHEADER(ct.Structure):
+            _fields_ = [
+                ("biSize", ct.c_uint32), ("biWidth", ct.c_int32), ("biHeight", ct.c_int32),
+                ("biPlanes", ct.c_uint16), ("biBitCount", ct.c_uint16), ("biCompression", ct.c_uint32),
+                ("biSizeImage", ct.c_uint32), ("biXPelsPerMeter", ct.c_int32), ("biYPelsPerMeter", ct.c_int32),
+                ("biClrUsed", ct.c_uint32), ("biClrImportant", ct.c_uint32),
+            ]
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ct.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        buf = (ct.c_ubyte * (w * h * 4))()
+        gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ct.byref(bmi), 0)
+        # Inspect inner corner pixels (2px-6px inset avoids Win11 1px transparent anti-aliased corner clip)
+        pts = [(2, 2), (4, 4), (w - 3, 2), (w - 5, 4), (2, h - 3), (w - 3, h - 3)]
+        lumas = []
+        for x, y in pts:
+            idx = (y * w + x) * 4
+            b, g, red = int(buf[idx]), int(buf[idx + 1]), int(buf[idx + 2])
+            lumas.append(red + g + b)
+        return min(lumas) if lumas else -1
+    finally:
+        gdi32.SelectObject(hdc_mem, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(ct.c_void_p(hwnd), hdc_win)
+
+app = W.QApplication.instance() or W.QApplication(["acceptance_win32"])
+with tempfile.TemporaryDirectory(prefix="natslive_acc_win32_") as td:
+    root = Path(td)
+    data_dir = root / "data"
+    out_dir = root / "out"
+    data_dir.mkdir()
+    out_dir.mkdir()
+
+    class _StubSource:
+        def fetch_schedule(self, *args, **kwargs):
+            return [], {}
+        def close(self):
+            return None
+
+    backend = services.DesktopBackend(data_dir, offline=False, repo_root=repo_root, source=_StubSource())
+    backend.db.set_settings({"output_dir": str(out_dir)})
+    theme.apply_theme(app, "light")
+    win = win_mod.Window(backend, offline=False)
+    win2 = None
+    try:
+        win.show()
+        _pump(app, 12)
+        hwnd = int(win.winId())
+        init_wh = [win.width(), win.height()]
+        init_frame_wh = [win.frameGeometry().width(), win.frameGeometry().height()]
+
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        get_long.restype = ct.c_ssize_t
+        get_long.argtypes = [ct.c_void_p, ct.c_int]
+        style = int(get_long(ct.c_void_p(hwnd), -16))
+        style_ok = (
+            (style & 0x80000000) == 0  # WS_POPUP cleared
+            and bool(style & 0x00C00000)  # WS_CAPTION
+            and bool(style & 0x00080000)  # WS_SYSMENU
+            and bool(style & 0x00040000)  # WS_THICKFRAME
+            and bool(style & 0x00020000)  # WS_MINIMIZEBOX
+            and bool(style & 0x00010000)  # WS_MAXIMIZEBOX
+        )
+
+        # Synthetic WM_NCHITTEST matrix using lParam (independent of physical cursor position)
+        dpr = float(win.devicePixelRatioF() or 1.0)
+        def _hit_client_logical(lx, ly):
+            pt = windows._POINT(int(round(lx * dpr)), int(round(ly * dpr)))
+            user32.ClientToScreen(ct.c_void_p(hwnd), ct.byref(pt))
+            lp = (pt.x & 0xFFFF) | ((pt.y & 0xFFFF) << 16)
+            return int(user32.SendMessageW(ct.c_void_p(hwnd), windows.WM_NCHITTEST, 0, lp))
+
+        max_tl = win.window_controls.max_btn.mapTo(win, C.QPoint(0, 0))
+        max_w, max_h = win.window_controls.max_btn.width(), win.window_controls.max_btn.height()
+        min_tl = win.window_controls.min_btn.mapTo(win, C.QPoint(0, 0))
+        close_tl = win.window_controls.close_btn.mapTo(win, C.QPoint(0, 0))
+        set_tl = win.settings_btn.mapTo(win, C.QPoint(0, 0))
+        r_win = windows._RECT()
+        user32.GetWindowRect(ct.c_void_p(hwnd), ct.byref(r_win))
+        def _hit_screen(sx, sy):
+            lp = (sx & 0xFFFF) | ((sy & 0xFFFF) << 16)
+            return int(user32.SendMessageW(ct.c_void_p(hwnd), windows.WM_NCHITTEST, 0, lp))
+
+        hittest = {
+            "left": _hit_screen(r_win.left + 1, (r_win.top + r_win.bottom) // 2),
+            "top": _hit_screen((r_win.left + r_win.right) // 2, r_win.top + 1),
+            "max_center": _hit_client_logical(max_tl.x() + max_w // 2, max_tl.y() + max_h // 2),
+            "max_neighbor_left": _hit_client_logical(min_tl.x() + 18, min_tl.y() + 15),
+            "max_neighbor_right": _hit_client_logical(close_tl.x() + 18, close_tl.y() + 15),
+            "max_neighbor_below": _hit_client_logical(max_tl.x() + max_w // 2, max_tl.y() + max_h + 24),
+            "settings_btn": _hit_client_logical(set_tl.x() + 16, set_tl.y() + 16),
+            "caption_empty": _hit_client_logical(win.width() // 2, 16),
+        }
+
+        # Resize -> Maximize -> Restore (exact 940x620) -> Maximize -> Close -> Relaunch -> Restore (exact 940x620)
+        win.resize(940, 620)
+        _pump(app, 10)
+        resized_wh = [win.width(), win.height()]
+        win.showMaximized()
+        _pump(app, 10)
+        saved_normal_wh = [win.saved_normal_geometry().width(), win.saved_normal_geometry().height()]
+        win.showNormal()
+        _pump(app, 10)
+        restored_wh = [win.width(), win.height()]
+
+        # Maximize again and close while maximized so closeEvent persists maximized=True & 940x620
+        win.showMaximized()
+        _pump(app, 10)
+        win._quitting = True
+        win.close()
+        persisted_state = backend.get_setting("window_state")
+        backend.shutdown()
+        _pump(app, 6)
+        backend2 = services.DesktopBackend(data_dir, offline=False, repo_root=repo_root, source=_StubSource())
+        win2 = win_mod.Window(backend2, offline=False)
+        win2.show()
+        _pump(app, 10)
+        relaunch_is_max = bool(win2.isMaximized())
+        relaunch_saved_wh = [win2.saved_normal_geometry().width(), win2.saved_normal_geometry().height()]
+        win2.showNormal()
+        _pump(app, 10)
+        relaunch_restored_wh = [win2.width(), win2.height()]
+
+        # Live Win32 PrintWindow corner-pixel verification on light-mode FramelessDialog
+        msg_dlg = widgets.build_message_dialog(
+            win2, "停止录制", "确定要停止当前录制吗？", severity="warning", confirm_text="停止录制", cancel_text="继续录制", danger=True
+        )
+        msg_dlg.show()
+        _pump(app, 10)
+        dlg_hwnd = int(msg_dlg.winId())
+        dlg_style = int(get_long(ct.c_void_p(dlg_hwnd), -16))
+        dlg_corner_min_luma = _print_window_corner_min_luma(dlg_hwnd)
+        dlg_height = msg_dlg.height()
+        dlg_titlebars = len(msg_dlg.findChildren(W.QFrame, "window_titlebar"))
+        dlg_headers = len(msg_dlg.findChildren(W.QFrame, "dialog_header"))
+        msg_dlg.close()
+        _pump(app, 6)
+
+        print(json.dumps({
+            "platform": app.platformName(),
+            "dpr": round(dpr, 2),
+            "init_wh": init_wh,
+            "init_frame_wh": init_frame_wh,
+            "style_ok": style_ok,
+            "hittest": hittest,
+            "resized_wh": resized_wh,
+            "saved_normal_wh": saved_normal_wh,
+            "persisted_wh": [persisted_state.get("width"), persisted_state.get("height")],
+            "persisted_max": bool(persisted_state.get("maximized")),
+            "restored_wh": restored_wh,
+            "relaunch_is_max": relaunch_is_max,
+            "relaunch_saved_wh": relaunch_saved_wh,
+            "relaunch_restored_wh": relaunch_restored_wh,
+            "dlg_popup_cleared": (dlg_style & 0x80000000) == 0,
+            "dlg_corner_min_luma": dlg_corner_min_luma,
+            "dlg_height": dlg_height,
+            "dlg_titlebars": dlg_titlebars,
+            "dlg_headers": dlg_headers,
+        }, ensure_ascii=False))
+    finally:
+        if win2 is not None:
+            win2._quitting = True
+            win2.close()
+            win2.backend.shutdown()
+        win._quitting = True
+        win.close()
+        backend.shutdown()
+        _pump(app, 4)
+"""
+
+    def _s_desktop_win32_live() -> tuple[str, dict[str, Any], list[str]]:
+        if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            raise AcceptanceSkip("Live Win32 DWM desktop scenario requires native Windows GUI session")
+        live_env = dict(os.environ)
+        live_env.pop("QT_QPA_PLATFORM", None)
+        live_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        live_env["PYTHONUTF8"] = "1"
+        live_env["NO_PROXY"] = "*"
+        rc, out, err = _run_cmd_capture(
+            [sys.executable, "-B", "-c", live_win32_code, str(REPO_ROOT)],
+            cwd=REPO_ROOT,
+            env=live_env,
+            timeout_s=45.0,
+        )
+        _require(rc == 0, f"Live Win32 GUI probe exited rc={rc}: {err[:600]}")
+        payload = json.loads(out.strip().splitlines()[-1])
+        if payload.get("skipped"):
+            raise AcceptanceSkip(f"Live Win32 desktop unavailable: {payload['skipped']}")
+        _require(payload["platform"].lower() == "windows", f"Expected windows QPA platform: {payload}")
+        _require(
+            abs(payload["init_wh"][0] - 1240) <= 1 and abs(payload["init_wh"][1] - 780) <= 1,
+            f"First-frame geometry drifted from 1240x780: {payload['init_wh']}",
+        )
+        _require(payload["init_wh"] == payload["init_frame_wh"], f"Non-zero Qt frameMargins detected: {payload}")
+        _require(payload["style_ok"] is True, f"Win32 DWM style flags invalid: {payload}")
+        ht = payload["hittest"]
+        _require(ht["left"] == 10 and ht["top"] == 12, f"Resize border hit-test mismatch: {ht}")
+        _require(ht["max_center"] == 9, f"HTMAXBUTTON not returned on max_btn center: {ht}")
+        _require(
+            ht["max_neighbor_left"] == 1 and ht["max_neighbor_right"] == 1 and ht["max_neighbor_below"] == 1,
+            f"HTMAXBUTTON bounding box leaked outside max_btn (breaks Win11 Snap Layouts): {ht}",
+        )
+        _require(ht["settings_btn"] == 1 and ht["caption_empty"] == 2, f"Caption/interactive hit-test mismatch: {ht}")
+        _require(payload["resized_wh"] == [940, 620], f"Resized geometry mismatch: {payload}")
+        _require(payload["saved_normal_wh"] == [940, 620], f"Maximized saved_normal_geometry drifted: {payload}")
+        _require(payload["persisted_wh"] == [940, 620] and payload["persisted_max"] is True, f"Persisted window_state drifted: {payload}")
+        _require(payload["restored_wh"] == [940, 620], f"Restored geometry drifted: {payload}")
+        _require(
+            payload["relaunch_is_max"] is True
+            and payload["relaunch_saved_wh"] == [940, 620]
+            and payload["relaunch_restored_wh"] == [940, 620],
+            f"Relaunch maximize->restore round-trip drifted: {payload}",
+        )
+        _require(payload["dlg_popup_cleared"] is True, f"Dialog still has WS_POPUP: {payload}")
+        _require(payload["dlg_headers"] == 0 and payload["dlg_titlebars"] == 1, f"Dialog chrome invariant failed: {payload}")
+        _require(payload["dlg_height"] <= 600, f"Dialog too tall: {payload['dlg_height']}px")
+        _require(payload["dlg_corner_min_luma"] > 120, f"Real PrintWindow black corner detected (luma={payload['dlg_corner_min_luma']})")
+        actual_dpr = float(payload.get("dpr") or 0.0)
+        if abs(actual_dpr - 1.5) > 0.01:
+            raise AcceptanceSkip(
+                f"Live Win32 DWM checks passed at {actual_dpr}x DPR, but 150% DPI regression gate requires 1.5x DPR"
+            )
+        return (
+            f"Live Win32 DWM frameless chrome verified at {actual_dpr}x DPR "
+            f"(first-frame {payload['init_wh']}, max->restore->relaunch 940x620, exact HTMAXBUTTON bounds, "
+            f"PrintWindow corner luma={payload['dlg_corner_min_luma']})",
+            payload,
+            [],
+        )
+
+    _record_scenario(
+        results,
+        sid="desktop.win32_frameless_chrome_and_geometry",
+        pillar="desktop",
+        kind="positive",
+        fn=_s_desktop_win32_live,
     )
 
 

@@ -815,6 +815,158 @@ class DesktopBackendTests(unittest.TestCase):
             finally:
                 be_b.shutdown()
 
+    def test_task_hub_buckets_telemetry_retry_dismiss_and_library_continuity(self):
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            backend = DesktopBackend(data_dir, offline=True, clock=lambda: now)
+            try:
+                backend.db.upsert_episodes([
+                    {"eid": "7001", "gid": "g1", "title": "直播中", "series": "S1", "start_ts": int(now - 600), "is_live": True, "cameras": ["main", "sub"]},
+                    {"eid": "7002", "gid": "g2", "title": "待开播", "series": "S2", "start_ts": int(now + 3600), "is_live": False, "cameras": []},
+                    {"eid": "7003", "gid": "g3", "title": "排队回放", "series": "S3", "start_ts": int(now - 7200), "is_live": False, "has_archive": True, "cameras": ["main"]},
+                    {"eid": "7004", "gid": "g4", "title": "异常任务", "series": "S4", "start_ts": int(now - 3600), "is_live": False, "cameras": []},
+                ])
+                # Offline single-camera silent convergence + update_episode_booking cancels stale secondary
+                booked_single = backend.book_episode("7003", cameras=("main", "secondary"), mode="vod")
+                self.assertEqual([j["camera"] for j in booked_single], ["main"])
+                stale_sec = backend.book_episode("7003", cameras=("secondary",), mode="vod")[0]
+                self.assertEqual(stale_sec["camera"], "secondary")
+                upd_res = backend.update_episode_booking("7003", cameras=("main", "secondary"), mode="vod")
+                self.assertTrue(upd_res["updated"])
+                self.assertIn(stale_sec["job_id"], upd_res["cancelled"])
+                active_7003 = [
+                    j for j in backend.jobs_for_episode("7003") if j["state"] == "BOOKED"
+                ]
+                self.assertEqual([j["camera"] for j in active_7003], ["main"])
+
+                j_run = backend.db.upsert_job("7001", camera="main", mode="vod", state="RUNNING")
+                j_sched = backend.db.upsert_job("7002", camera="main", mode="live", state="BOOKED")
+                j_heal = backend.db.upsert_job("7002", camera="secondary", mode="vod", state="HEALING_WAIT")
+                backend.db.transition_job(j_heal["job_id"], ("HEALING_WAIT",), "HEALING_WAIT", next_retry_at=now + 120)
+                j_fail = backend.db.upsert_job("7004", camera="secondary", mode="live", state="FAILED")
+                backend.db.transition_job(j_fail["job_id"], ("FAILED",), "FAILED", last_error="NO_CAMERA")
+
+                fake_view = SimpleNamespace(
+                    job_id=j_run["job_id"],
+                    eid="7001",
+                    camera="main",
+                    mode="vod",
+                    title="直播中",
+                    bytes_written=50 * 1024 * 1024,
+                    segments_written=50,
+                    segments_total=100,
+                    duration_s=250.0,
+                    expected_duration_s=500.0,
+                    speed_bps=2.5 * 1024 * 1024,
+                    reconnects=1,
+                    started_at=now - 20.0,
+                )
+                with mock.patch.object(backend, "active_streams", return_value=[fake_view]):
+                    tasks = backend.list_task_items()
+
+                by_id = {t["job_id"]: t for t in tasks}
+                self.assertEqual(by_id[j_run["job_id"]]["bucket"], "active")
+                self.assertEqual(by_id[j_run["job_id"]]["progress_pct"], 50.0)
+                self.assertEqual(by_id[j_run["job_id"]]["speed_label"], "2.5 MB/s")
+                self.assertTrue(by_id[j_run["job_id"]]["can_watch"])
+                self.assertEqual(by_id[j_sched["job_id"]]["bucket"], "scheduled")
+                self.assertEqual(by_id[j_heal["job_id"]]["bucket"], "scheduled")
+                self.assertEqual(by_id[j_heal["job_id"]]["retry_in_s"], 120)
+                self.assertEqual(by_id[booked_single[0]["job_id"]]["bucket"], "queued")
+                self.assertEqual(by_id[booked_single[0]["job_id"]]["queue_position"], 1)
+                self.assertEqual(by_id[j_fail["job_id"]]["bucket"], "attention")
+                self.assertIn("副机位", by_id[j_fail["job_id"]]["error_summary"])
+                self.assertTrue(by_id[j_fail["job_id"]]["can_retry"])
+                self.assertTrue(by_id[j_fail["job_id"]]["can_dismiss"])
+
+                # Offline retry & dismiss (including whitespace-padded job_id)
+                retried = backend.retry_job(j_fail["job_id"])
+                self.assertEqual(retried["state"], "BOOKED")
+                backend.db.transition_job(j_fail["job_id"], ("BOOKED",), "FAILED", last_error="NO_CAMERA")
+                self.assertTrue(backend.dismiss_job(f"  {j_fail['job_id']}  "))
+                self.assertEqual(backend.db.get_job(j_fail["job_id"])["state"], "CANCELLED")
+
+                # Resumed VOD ETA uses only segments written in the current run
+                resumed_view = SimpleNamespace(
+                    job_id=j_run["job_id"],
+                    eid="7001",
+                    camera="main",
+                    mode="vod",
+                    title="直播中",
+                    bytes_written=91 * 1024 * 1024,
+                    segments_written=91,
+                    resumed_segments=90,
+                    segments_total=100,
+                    duration_s=455.0,
+                    expected_duration_s=500.0,
+                    speed_bps=1024 * 1024,
+                    reconnects=0,
+                    started_at=now - 1.0,
+                )
+                with mock.patch.object(backend, "active_streams", return_value=[resumed_view]):
+                    resumed_tasks = {t["job_id"]: t for t in backend.list_task_items()}
+                self.assertAlmostEqual(resumed_tasks[j_run["job_id"]]["eta_s"], 9.0)
+
+                # Library continuity metadata exposure + isolation of corrupt continuity_json rows
+                backend.db.record_artifact(
+                    j_run["job_id"],
+                    eid="7003",
+                    camera="main",
+                    mode="vod",
+                    file_path=str(Path(tmp) / "out.mp4"),
+                    container="mp4",
+                    grade="USABLE",
+                    duration_s=1800.0,
+                    bytes_size=1024,
+                    segments_total=100,
+                    segments_missing=1,
+                    missing_duration_s=8.0,
+                    continuity_json=json.dumps(
+                        {
+                            "mode": "vod",
+                            "ended_cleanly": True,
+                            "playlist_start_seq": 0,
+                            "playlist_total_segments": 100,
+                            "segments_missing": 1,
+                            "missing_duration_s": 8.0,
+                            "duration_s": 1800.0,
+                            "gaps": [
+                                {
+                                    "seq": 50,
+                                    "duration_s": 8.0,
+                                    "reason": "FETCH_FAILED",
+                                    "playlist_index": 51,
+                                    "media_offset_s": 900.0,
+                                    "segment_uri": "seg_00050.ts",
+                                    "detail": "HTTP_404",
+                                }
+                            ],
+                        }
+                    ),
+                )
+                backend.db.record_artifact(
+                    j_run["job_id"],
+                    eid="7003",
+                    camera="main",
+                    mode="vod",
+                    file_path=str(Path(tmp) / "corrupt_meta.mp4"),
+                    container="mp4",
+                    grade="USABLE",
+                    duration_s=600.0,
+                    bytes_size=512,
+                    continuity_json='{"late_start_s":"bad","gaps_truncated":"bad","reconnects":{"x":1}}',
+                )
+                lib_items = backend.list_library_items()
+                self.assertEqual(len(lib_items), 2)
+                valid_item = [i for i in lib_items if i["file_path"].endswith("out.mp4")][0]
+                self.assertIn("00:15:00", valid_item["continuity_summary"])
+                self.assertTrue(valid_item["has_continuity_technical"])
+                self.assertEqual(valid_item["continuity_gaps"][0]["segment_uri"], "seg_00050.ts")
+                self.assertTrue(valid_item["has_archive"])
+            finally:
+                backend.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

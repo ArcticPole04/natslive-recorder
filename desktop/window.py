@@ -13,7 +13,7 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
-from . import dialogs, icons, services, theme, watch_bridge, widgets
+from . import chrome, dialogs, icons, services, theme, watch_bridge, widgets
 from .windows import Power
 
 LOG = logging.getLogger(__name__)
@@ -29,7 +29,12 @@ _QUALITY_OPTIONS: tuple[tuple[str, str | None], ...] = (
 )
 
 
-def _format_local_and_jst(ts: object) -> tuple[str, str]:
+def _format_local_and_jst(
+    ts: object,
+    *,
+    now_year: int | None = None,
+    always_show_year: bool = False,
+) -> tuple[str, str]:
     try:
         epoch = int(ts or 0)
     except (TypeError, ValueError):
@@ -38,7 +43,34 @@ def _format_local_and_jst(ts: object) -> tuple[str, str]:
         return "—", ""
     local_dt = datetime.fromtimestamp(epoch).astimezone()
     jst_dt = datetime.fromtimestamp(epoch, tz=JST)
-    return local_dt.strftime("%m-%d %H:%M"), f"JST {jst_dt.strftime('%m-%d %H:%M')}"
+    cur_local_year = (
+        int(now_year) if now_year is not None else datetime.now().astimezone().year
+    )
+    cur_jst_year = int(now_year) if now_year is not None else datetime.now(tz=JST).year
+    local_fmt = (
+        "%Y-%m-%d %H:%M"
+        if (always_show_year or local_dt.year != cur_local_year)
+        else "%m-%d %H:%M"
+    )
+    jst_fmt = (
+        "%Y-%m-%d %H:%M"
+        if (always_show_year or jst_dt.year != cur_jst_year)
+        else "%m-%d %H:%M"
+    )
+    return local_dt.strftime(local_fmt), f"JST {jst_dt.strftime(jst_fmt)}"
+
+
+def _format_short_countdown(seconds: int | None) -> str:
+    if seconds is None:
+        return "等待重试"
+    sec = max(0, int(seconds))
+    if sec <= 5:
+        return "即将重试"
+    if sec < 60:
+        return f"{sec}秒后重试"
+    if sec < 3600:
+        return f"{sec // 60}分后重试"
+    return f"{sec // 3600}小时后重试"
 
 
 def _format_runtime_label(seconds: int) -> str:
@@ -72,9 +104,6 @@ def _is_past_episode(ep: dict, now_ts: int) -> bool:
         return False
 
 
-_QUEUE_JOB_STATES: tuple[str, ...] = ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
-
-
 def _notice_stable_key(payload: dict | None) -> str:
     if not isinstance(payload, dict):
         return ""
@@ -87,28 +116,40 @@ def _notice_stable_key(payload: dict | None) -> str:
     return ""
 
 
-def _format_notice_local_time(value: object, *, short: bool = False) -> str:
+def _format_notice_local_time(
+    value: object,
+    *,
+    short: bool = False,
+    now_year: int | None = None,
+) -> str:
     if value is None or value == "":
         return ""
-    fmt = "%m-%d %H:%M" if short else "%Y-%m-%d %H:%M"
+    dt_local: datetime | None = None
     if isinstance(value, (int, float)):
         if value <= 0:
             return ""
         try:
-            return datetime.fromtimestamp(float(value)).astimezone().strftime(fmt)
+            dt_local = datetime.fromtimestamp(float(value)).astimezone()
         except (OSError, OverflowError, ValueError):
             return ""
-    raw = str(value).strip()
-    if not raw:
-        return ""
-    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        dt = datetime.fromisoformat(iso)
-    except ValueError:
-        return raw
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone().strftime(fmt)
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return ""
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return raw
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_local = dt.astimezone()
+    if short:
+        cur_year = int(now_year) if now_year is not None else datetime.now().astimezone().year
+        fmt = "%Y-%m-%d %H:%M" if dt_local.year != cur_year else "%m-%d %H:%M"
+    else:
+        fmt = "%Y-%m-%d %H:%M"
+    return dt_local.strftime(fmt)
 
 
 def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> str:
@@ -143,8 +184,8 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
     return "待开播"
 
 
-class Window(W.QMainWindow):
-    """Thin Fluent 3 main window subscribing exclusively to DesktopBackend."""
+class Window(chrome.FramelessMainWindow):
+    """Thin frameless Fluent 3 main window subscribing exclusively to DesktopBackend."""
 
     def __init__(
         self,
@@ -157,8 +198,17 @@ class Window(W.QMainWindow):
         self.offline = bool(offline or backend.offline)
         self.tab = "schedule"
         self.key: str = ""
+        self._task_subtab: str = "active"
+        self._task_subtab_pinned: bool = False
+        self._selected_task_job_id: str = ""
+        self._selected_task_item: dict | None = None
+        self._library_grade_filter: str = "all"
         self._selected_library_item: dict | None = None
         self._selected_notice: dict | None = None
+        self._expanded_continuity_art_id: str = ""
+        self._expanded_task_tech_key: str = ""
+        self._inspector_bound_eid: str = ""
+        self._inspector_bound_had_jobs: bool = False
         self._rows: list[tuple[str, dict]] = []
         self._quitting = False
         self._shutdown_done = False
@@ -252,15 +302,16 @@ class Window(W.QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         outer = W.QVBoxLayout(root)
-        outer.setContentsMargins(16, 10, 16, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # AppBar
+        # Integrated frameless AppBar (spans full width at top, acts as draggable caption bar)
         appbar = W.QFrame()
         appbar.setObjectName("appbar")
         ab_lay = W.QHBoxLayout(appbar)
-        ab_lay.setContentsMargins(0, 0, 0, 0)
-        ab_lay.setSpacing(10)
+        ab_lay.setContentsMargins(16, 6, 8, 6)
+        ab_lay.setSpacing(8)
+        self.appbar = appbar
 
         logo = widgets.label("NATSLIVE", "logo")
         ab_lay.addWidget(logo)
@@ -280,7 +331,7 @@ class Window(W.QMainWindow):
             (
                 ("schedule", "节目表"),
                 ("past", "过往回放"),
-                ("booked", "录制队列"),
+                ("booked", "任务中心"),
                 ("library", "成片库"),
                 ("notices", "通知"),
             ),
@@ -346,26 +397,32 @@ class Window(W.QMainWindow):
         self.theme_btn.setCursor(C.Qt.PointingHandCursor)
         self.theme_btn.clicked.connect(self._toggle_theme)
         ab_lay.addWidget(self.theme_btn)
+
+        ctrl_sep = W.QFrame()
+        ctrl_sep.setObjectName("window_ctrl_sep")
+        ctrl_sep.setFixedSize(1, 18)
+        ab_lay.addWidget(ctrl_sep)
+
+        self.window_controls = chrome.WindowControlsBar(self)
+        ab_lay.addWidget(self.window_controls)
+        self.set_frameless_titlebar(appbar, controls=self.window_controls)
         outer.addWidget(appbar)
+
+        body_wrap = W.QWidget()
+        body_lay = W.QVBoxLayout(body_wrap)
+        body_lay.setContentsMargins(16, 4, 16, 10)
+        body_lay.setSpacing(8)
+        outer.addWidget(body_wrap, 1)
 
         # MonitorBar
         self.monitor_bar = widgets.MonitorBar()
         self.monitor_bar.card_clicked.connect(self._on_monitor_card_clicked)
-        outer.addWidget(self.monitor_bar)
+        body_lay.addWidget(self.monitor_bar)
 
         # Persistent actionable error/alert banner (P0-2)
         self.alert_banner = widgets.InlineBanner()
         self.alert_banner.dismissed.connect(self._on_alert_banner_dismissed)
-        outer.addWidget(self.alert_banner)
-
-        # Active streams quick-jump strip
-        self.active_streams_bar = W.QFrame()
-        self.active_streams_bar.setObjectName("info_banner")
-        self.active_streams_lay = W.QHBoxLayout(self.active_streams_bar)
-        self.active_streams_lay.setContentsMargins(10, 6, 10, 6)
-        self.active_streams_lay.setSpacing(8)
-        self.active_streams_bar.setVisible(False)
-        outer.addWidget(self.active_streams_bar)
+        body_lay.addWidget(self.alert_banner)
 
         # Toolbar (context-driven per tab, P1-5)
         toolbar = W.QFrame()
@@ -422,7 +479,7 @@ class Window(W.QMainWindow):
         )
         self.add_btn.setEnabled(not self.offline)
         tb_lay.addWidget(self.add_btn)
-        outer.addWidget(toolbar)
+        body_lay.addWidget(toolbar)
 
         # Main Splitter: Left Table + Right Inspector
         splitter = W.QSplitter(C.Qt.Horizontal)
@@ -436,6 +493,59 @@ class Window(W.QMainWindow):
         left_lay = W.QVBoxLayout(left_sheet)
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(0)
+
+        # Context sub-tab strip for Task Hub (4 buckets) & Library (grade filter)
+        self.subtab_bar = W.QFrame()
+        self.subtab_bar.setObjectName("subtab_bar")
+        stb_lay = W.QHBoxLayout(self.subtab_bar)
+        stb_lay.setContentsMargins(10, 6, 10, 6)
+        stb_lay.setSpacing(6)
+
+        self.task_subtab_wrap = W.QWidget()
+        ts_lay = W.QHBoxLayout(self.task_subtab_wrap)
+        ts_lay.setContentsMargins(0, 0, 0, 0)
+        ts_lay.setSpacing(4)
+        self.task_subtab_buttons: dict[str, W.QPushButton] = {}
+        for sub_key, sub_label in (
+            ("active", "进行中"),
+            ("scheduled", "预约守候"),
+            ("queued", "排队下载"),
+            ("attention", "异常"),
+        ):
+            sbtn = W.QPushButton(sub_label)
+            sbtn.setObjectName("subtab")
+            sbtn.setCheckable(True)
+            sbtn.setAutoExclusive(False)
+            sbtn.setFocusPolicy(C.Qt.StrongFocus)
+            sbtn.setCursor(C.Qt.PointingHandCursor)
+            sbtn.clicked.connect(lambda _c=False, k=sub_key: self._set_task_subtab(k, pinned=True))
+            ts_lay.addWidget(sbtn)
+            self.task_subtab_buttons[sub_key] = sbtn
+        self.task_subtab_buttons["active"].setChecked(True)
+        ts_lay.addStretch(1)
+        stb_lay.addWidget(self.task_subtab_wrap, 1)
+
+        self.library_filter_wrap = W.QWidget()
+        lf_lay = W.QHBoxLayout(self.library_filter_wrap)
+        lf_lay.setContentsMargins(0, 0, 0, 0)
+        lf_lay.setSpacing(4)
+        self.library_filter_buttons: dict[str, W.QPushButton] = {}
+        for f_key, f_label in (("all", "全部"), ("COMPLETE", "完整"), ("USABLE", "含瑕疵")):
+            fbtn = W.QPushButton(f_label)
+            fbtn.setObjectName("subtab")
+            fbtn.setCheckable(True)
+            fbtn.setAutoExclusive(False)
+            fbtn.setFocusPolicy(C.Qt.StrongFocus)
+            fbtn.setCursor(C.Qt.PointingHandCursor)
+            fbtn.clicked.connect(lambda _c=False, k=f_key: self._set_library_filter(k))
+            lf_lay.addWidget(fbtn)
+            self.library_filter_buttons[f_key] = fbtn
+        self.library_filter_buttons["all"].setChecked(True)
+        lf_lay.addStretch(1)
+        stb_lay.addWidget(self.library_filter_wrap, 1)
+
+        self.subtab_bar.setVisible(False)
+        left_lay.addWidget(self.subtab_bar)
 
         self.left_stack = W.QStackedWidget()
         self.table = W.QTableWidget(0, 3)
@@ -509,12 +619,10 @@ class Window(W.QMainWindow):
         self.status_pill = widgets.StatusPill("")
         head_top.addWidget(self.status_pill)
         head_top.addStretch(1)
-        self.follow_btn = widgets.button("关注", self._follow_current)
+        self.follow_btn = widgets.button("关注", self._toggle_follow_current, "follow_toggle")
+        self.follow_btn.setProperty("followed", "false")
         self.follow_btn.setToolTip("关注当前节目出演者")
         head_top.addWidget(self.follow_btn)
-        self.unfollow_btn = widgets.button("取消关注", self._unfollow_current)
-        self.unfollow_btn.setToolTip("取消关注当前节目出演者")
-        head_top.addWidget(self.unfollow_btn)
         ih_lay.addLayout(head_top)
 
         series_row = W.QHBoxLayout()
@@ -563,6 +671,74 @@ class Window(W.QMainWindow):
         self.desc_empty_lbl = widgets.label("暂无官方简介", "tertiary")
         self.desc_empty_lbl.setVisible(False)
         s_lay.addWidget(self.desc_empty_lbl)
+
+        # Task Hub live telemetry & error details card
+        self.task_detail_card = W.QFrame()
+        self.task_detail_card.setObjectName("card")
+        td_lay = W.QVBoxLayout(self.task_detail_card)
+        td_lay.setContentsMargins(12, 10, 12, 10)
+        td_lay.setSpacing(8)
+        self.task_detail_title = widgets.label("任务状态", "section_title")
+        td_lay.addWidget(self.task_detail_title)
+        self.task_progress_bar = W.QProgressBar()
+        self.task_progress_bar.setObjectName("task_progress")
+        self.task_progress_bar.setTextVisible(False)
+        self.task_progress_bar.setFixedHeight(6)
+        self.task_progress_bar.setVisible(False)
+        td_lay.addWidget(self.task_progress_bar)
+        self.task_metrics_lbl = widgets.label("", "mono", wrap=True)
+        td_lay.addWidget(self.task_metrics_lbl)
+        self.task_error_lbl = widgets.label("", "alert", wrap=True)
+        self.task_error_lbl.setVisible(False)
+        td_lay.addWidget(self.task_error_lbl)
+        self.task_suggestion_lbl = widgets.label("", "muted", wrap=True)
+        self.task_suggestion_lbl.setVisible(False)
+        td_lay.addWidget(self.task_suggestion_lbl)
+        self.task_tech_toggle = W.QPushButton("展开技术详情 ▸")
+        self.task_tech_toggle.setObjectName("advanced_toggle")
+        self.task_tech_toggle.setCursor(C.Qt.PointingHandCursor)
+        self.task_tech_toggle.clicked.connect(self._toggle_task_tech_panel)
+        self.task_tech_toggle.setVisible(False)
+        td_lay.addWidget(self.task_tech_toggle)
+        self.task_tech_box = W.QPlainTextEdit()
+        self.task_tech_box.setReadOnly(True)
+        self.task_tech_box.setMaximumHeight(96)
+        self.task_tech_box.setVisible(False)
+        td_lay.addWidget(self.task_tech_box)
+        self.task_detail_card.setVisible(False)
+        s_lay.addWidget(self.task_detail_card)
+
+        # Library continuity & TS manifest gap correspondence drawer (FB-BUG-03)
+        self.continuity_panel_wrap = W.QWidget()
+        cp_lay = W.QVBoxLayout(self.continuity_panel_wrap)
+        cp_lay.setContentsMargins(0, 0, 0, 0)
+        cp_lay.setSpacing(6)
+        self.continuity_toggle = W.QPushButton("展开原 TS 分片对照明细 ▸")
+        self.continuity_toggle.setObjectName("advanced_toggle")
+        self.continuity_toggle.setCursor(C.Qt.PointingHandCursor)
+        self.continuity_toggle.clicked.connect(self._toggle_continuity_panel)
+        cp_lay.addWidget(self.continuity_toggle)
+        self.continuity_tech_frame = W.QFrame()
+        self.continuity_tech_frame.setObjectName("advanced_panel")
+        ct_lay = W.QVBoxLayout(self.continuity_tech_frame)
+        ct_lay.setContentsMargins(10, 8, 10, 8)
+        ct_lay.setSpacing(6)
+        self.continuity_tech_edit = W.QPlainTextEdit()
+        self.continuity_tech_edit.setObjectName("continuity_tech_edit")
+        self.continuity_tech_edit.setReadOnly(True)
+        self.continuity_tech_edit.setLineWrapMode(W.QPlainTextEdit.NoWrap)
+        self.continuity_tech_edit.setMaximumHeight(130)
+        ct_lay.addWidget(self.continuity_tech_edit)
+        ct_btn_row = W.QHBoxLayout()
+        ct_btn_row.setContentsMargins(0, 0, 0, 0)
+        ct_btn_row.addStretch(1)
+        self.copy_continuity_btn = widgets.button("复制对照明细", self._copy_continuity_technical)
+        ct_btn_row.addWidget(self.copy_continuity_btn)
+        ct_lay.addLayout(ct_btn_row)
+        self.continuity_tech_frame.setVisible(False)
+        cp_lay.addWidget(self.continuity_tech_frame)
+        self.continuity_panel_wrap.setVisible(False)
+        s_lay.addWidget(self.continuity_panel_wrap)
 
         # Booking configuration block
         self.booking_group = W.QWidget()
@@ -682,6 +858,37 @@ class Window(W.QMainWindow):
         file_row.addWidget(self.open_folder_btn, 1)
         act_lay.addLayout(file_row)
 
+        lib_extra_row = W.QHBoxLayout()
+        self.rebook_vod_btn = widgets.button("重新补录", self._rebook_selected_library_vod)
+        self.rebook_vod_btn.setVisible(False)
+        self.recycle_library_btn = widgets.button(
+            "移入回收站", self._recycle_selected_library_item, "subtle_danger"
+        )
+        self.recycle_library_btn.setVisible(False)
+        lib_extra_row.addWidget(self.rebook_vod_btn, 1)
+        lib_extra_row.addWidget(self.recycle_library_btn, 1)
+        act_lay.addLayout(lib_extra_row)
+
+        task_act_row = W.QHBoxLayout()
+        self.task_retry_btn = widgets.button("立即重试", self._retry_selected_task, "primary")
+        self.task_retry_btn.setVisible(False)
+        self.task_cancel_btn = widgets.button("停止录制", self._cancel_selected_task, "danger")
+        self.task_cancel_btn.setVisible(False)
+        self.task_dismiss_btn = widgets.button(
+            "移除异常", self._dismiss_selected_task, "subtle_danger"
+        )
+        self.task_dismiss_btn.setVisible(False)
+        task_act_row.addWidget(self.task_retry_btn, 2)
+        task_act_row.addWidget(self.task_cancel_btn, 1)
+        task_act_row.addWidget(self.task_dismiss_btn, 1)
+        act_lay.addLayout(task_act_row)
+
+        self.task_open_episode_btn = widgets.button(
+            "查看原节目", self._open_selected_task_episode
+        )
+        self.task_open_episode_btn.setVisible(False)
+        act_lay.addWidget(self.task_open_episode_btn)
+
         book_row = W.QHBoxLayout()
         self.book_btn = widgets.button("预约录制", self._book_selected, "primary")
         self.cancel_btn = widgets.button("取消预约", self._cancel_selected, "subtle_danger")
@@ -697,7 +904,7 @@ class Window(W.QMainWindow):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([720, 380])
-        outer.addWidget(splitter, 1)
+        body_lay.addWidget(splitter, 1)
 
         # StatusBar
         status_bar = W.QFrame()
@@ -706,7 +913,7 @@ class Window(W.QMainWindow):
         st_lay.setContentsMargins(2, 2, 2, 0)
         self.status = widgets.label(self._baseline_status_text(), "muted")
         st_lay.addWidget(self.status, 1)
-        outer.addWidget(status_bar)
+        body_lay.addWidget(status_bar)
 
         self.refresh_theme()
 
@@ -774,7 +981,7 @@ class Window(W.QMainWindow):
         self._banner_sync_error = ""
 
     def _on_header_clicked(self, logical_index: int) -> None:
-        if logical_index == 0 and self.tab in ("schedule", "past", "booked"):
+        if logical_index == 0 and self.tab in ("schedule", "past"):
             self._sort_desc[self.tab] = not self._sort_desc.get(self.tab, False)
             self.render()
 
@@ -815,6 +1022,13 @@ class Window(W.QMainWindow):
         self.custom_folder_btn.setIcon(
             icons.icon("edit", 15, color="text-secondary", mode=mode)
         )
+        self.window_controls.refresh_icons(mode)
+        cur_ep = (
+            self.backend.get_episode(self.key)
+            if self.tab in ("schedule", "past") and self.key
+            else None
+        )
+        self._sync_follow_buttons(cur_ep)
 
     def _toggle_theme(self, _checked: bool = False) -> None:
         cur_pref = theme.normalize_theme_pref(self.backend.get_setting("ui_theme"))
@@ -838,8 +1052,14 @@ class Window(W.QMainWindow):
             return
         if tab_key != self.tab:
             self.key = ""
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
             self._selected_library_item = None
             self._selected_notice = None
+            self._inspector_bound_eid = ""
+            self._inspector_bound_had_jobs = False
+            if tab_key == "booked":
+                self._task_subtab_pinned = False
             self.table.blockSignals(True)
             self.table.clearSelection()
             sm = self.table.selectionModel()
@@ -849,6 +1069,46 @@ class Window(W.QMainWindow):
         self.tab = tab_key
         for k, btn in self.tab_buttons.items():
             btn.setChecked(k == tab_key)
+        self.render()
+
+    def set_task_view(self, subtab: str) -> None:
+        if subtab in self.task_subtab_buttons:
+            self._task_subtab = subtab
+            self._task_subtab_pinned = True
+            for k, b in self.task_subtab_buttons.items():
+                b.setChecked(k == subtab)
+        if self.tab != "booked":
+            self.key = ""
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
+            self._selected_library_item = None
+            self._selected_notice = None
+            self._inspector_bound_eid = ""
+            self._inspector_bound_had_jobs = False
+            self.tab = "booked"
+            for k, btn in self.tab_buttons.items():
+                btn.setChecked(k == "booked")
+        self.render()
+
+    def _set_task_subtab(self, subtab: str, *, pinned: bool = True) -> None:
+        if subtab not in self.task_subtab_buttons:
+            return
+        if subtab != self._task_subtab:
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
+        self._task_subtab = subtab
+        if pinned:
+            self._task_subtab_pinned = True
+        for k, btn in self.task_subtab_buttons.items():
+            btn.setChecked(k == subtab)
+        self.render()
+
+    def _set_library_filter(self, grade_key: str) -> None:
+        if grade_key not in self.library_filter_buttons:
+            return
+        self._library_grade_filter = grade_key
+        for k, btn in self.library_filter_buttons.items():
+            btn.setChecked(k == grade_key)
         self.render()
 
     def select_episode(self, eid: str) -> None:
@@ -882,10 +1142,22 @@ class Window(W.QMainWindow):
         self._render_inspector()
 
     def _on_monitor_card_clicked(self, card_key: str) -> None:
-        if card_key in ("active", "pending"):
-            self.set_tab("booked")
+        if card_key == "active":
+            self.set_task_view("active")
+        elif card_key == "pending":
+            tasks = self.backend.list_task_items()
+            has_sched = any(t.get("bucket") == "scheduled" for t in tasks)
+            has_queued = any(t.get("bucket") == "queued" for t in tasks)
+            if not has_sched and has_queued:
+                self.set_task_view("queued")
+            else:
+                self.set_task_view("scheduled")
         elif card_key == "error":
-            self.set_tab("notices")
+            tasks = self.backend.list_task_items()
+            if any(t.get("bucket") == "attention" for t in tasks):
+                self.set_task_view("attention")
+            else:
+                self.set_tab("notices")
         elif card_key == "disk":
             self._open_library_dialog()
 
@@ -898,6 +1170,57 @@ class Window(W.QMainWindow):
                 0,
                 lambda: self.inspector_scroll.ensureWidgetVisible(self.adv_panel, 0, 16),
             )
+
+    def _current_task_tech_key(self) -> str:
+        if self.tab == "booked" and self._selected_task_item is not None:
+            jid = str(self._selected_task_item.get("job_id") or "")
+            return f"task:{jid}" if jid else ""
+        if self.tab == "notices" and self._selected_notice is not None:
+            nk = _notice_stable_key(self._selected_notice)
+            return f"notice:{nk}" if nk else ""
+        return ""
+
+    def _toggle_task_tech_panel(self, _checked: bool = False) -> None:
+        show = not self.task_tech_box.isVisible()
+        self._expanded_task_tech_key = self._current_task_tech_key() if show else ""
+        self.task_tech_box.setVisible(show)
+        self.task_tech_toggle.setText("收起技术详情 ▾" if show else "展开技术详情 ▸")
+        if show:
+            C.QTimer.singleShot(
+                0,
+                lambda: self.inspector_scroll.ensureWidgetVisible(self.task_tech_box, 0, 16),
+            )
+
+    def _toggle_continuity_panel(self, _checked: bool = False) -> None:
+        show = not self.continuity_tech_frame.isVisible()
+        art_id = (
+            str(self._selected_library_item.get("artifact_id") or "")
+            if self._selected_library_item is not None
+            else ""
+        )
+        self._expanded_continuity_art_id = art_id if show else ""
+        self.continuity_tech_frame.setVisible(show)
+        self.continuity_toggle.setText(
+            "收起原 TS 分片对照明细 ▾" if show else "展开原 TS 分片对照明细 ▸"
+        )
+        if show:
+            C.QTimer.singleShot(
+                0,
+                lambda: self.inspector_scroll.ensureWidgetVisible(
+                    self.continuity_tech_frame, 0, 16
+                ),
+            )
+
+    def _copy_continuity_technical(self, _checked: bool = False) -> None:
+        text = self.continuity_tech_edit.toPlainText().strip()
+        if not text:
+            return
+        cb = W.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            self.set_status("已复制原 TS 分片对照明细", level="success")
+        else:
+            self.set_status("剪贴板不可用", level="warning")
 
     # ── Rendering ─────────────────────────────────────────────────────────
 
@@ -971,20 +1294,58 @@ class Window(W.QMainWindow):
         if not self._status_timer.isActive():
             self._restore_baseline_status()
 
-        # Monitor bar (1A: single source of truth shared with 录制队列 tab -> strict 1:1 row count)
-        active_streams = list(snap["active_streams"])
-        episode_eids = {str(ep.get("eid") or "") for ep in episodes if ep.get("eid")}
-        queue_jobs = [
-            j
-            for j in jobs
-            if j.get("state") in _QUEUE_JOB_STATES
-            and str(j.get("eid") or "") in episode_eids
-        ]
-        queue_eids = {str(j.get("eid") or "") for j in queue_jobs}
-        queue_ep_count = len(queue_eids)
-        error_count = sum(1 for j in jobs if j.get("state") == "FAILED")
-        if sync_err_raw:
-            error_count += 1
+        # Single source of truth for Task Hub & MonitorBar (FB-BUG-04 + FB-FEAT-05)
+        all_tasks = self.backend.list_task_items()
+        task_counts = {"active": 0, "scheduled": 0, "queued": 0, "attention": 0}
+        for t in all_tasks:
+            b = str(t.get("bucket") or "")
+            if b in task_counts:
+                task_counts[b] += 1
+        active_count = task_counts["active"]
+        scheduled_count = task_counts["scheduled"]
+        queued_count = task_counts["queued"]
+        # Strict 1:1 with _on_monitor_card_clicked("pending"): show the exact row count
+        # of the landing sub-tab (scheduled when non-empty, else queued), with the
+        # secondary bucket surfaced in sub_text when both are non-empty.
+        if scheduled_count > 0:
+            pending_primary = scheduled_count
+            pending_sub = f"另排队 {queued_count}" if queued_count > 0 else ""
+        elif queued_count > 0:
+            pending_primary = queued_count
+            pending_sub = "排队"
+        else:
+            pending_primary = 0
+            pending_sub = ""
+        error_count = task_counts["attention"]
+        total_tasks = len(all_tasks)
+
+        self.tab_buttons["booked"].setText(
+            f"任务中心 ({total_tasks})" if total_tasks > 0 else "任务中心"
+        )
+        sub_labels = (
+            ("active", "进行中"),
+            ("scheduled", "预约守候"),
+            ("queued", "排队下载"),
+            ("attention", "异常"),
+        )
+        for sub_key, base_lbl in sub_labels:
+            cnt = task_counts[sub_key]
+            btn = self.task_subtab_buttons[sub_key]
+            btn.setText(f"{base_lbl} ({cnt})" if cnt > 0 else base_lbl)
+            if sub_key == "attention":
+                btn.setProperty("danger", "true" if cnt > 0 else "false")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+        if self.tab == "booked" and not self._task_subtab_pinned:
+            if task_counts.get(self._task_subtab, 0) == 0:
+                for pref in ("active", "attention", "queued", "scheduled"):
+                    if task_counts[pref] > 0:
+                        self._task_subtab = pref
+                        break
+            for k, btn in self.task_subtab_buttons.items():
+                btn.setChecked(k == self._task_subtab)
+
         disk_text = "—"
         try:
             out_dir = Path(str(snap["output_dir"]))
@@ -994,22 +1355,21 @@ class Window(W.QMainWindow):
         except OSError:
             disk_text = "—"
         self.monitor_bar.update_metrics(
-            active=len(active_streams),
-            pending=queue_ep_count,
-            pending_jobs=len(queue_jobs),
+            active=active_count,
+            pending=pending_primary,
+            pending_sub=pending_sub,
             errors=error_count,
             disk_text=disk_text,
         )
-        # Diagnostics alert indicator when runtime errors exist (P0-4)
+        # Diagnostics alert indicator when runtime errors or sync errors exist (P0-4)
         if not self.offline:
-            has_alert = error_count > 0
+            has_alert = error_count > 0 or bool(sync_err_raw)
             self.diag_btn.setProperty("alert", "true" if has_alert else "false")
             self.diag_btn.style().unpolish(self.diag_btn)
             self.diag_btn.style().polish(self.diag_btn)
             self.diag_btn.setToolTip(
                 "环境自检（发现异常，点击排查）" if has_alert else "环境自检"
             )
-        self._render_active_streams_bar(active_streams)
 
         # Index jobs & artifacts by eid
         jobs_by_eid: dict[str, list[dict]] = {}
@@ -1019,14 +1379,21 @@ class Window(W.QMainWindow):
         for a in artifacts:
             arts_by_eid.setdefault(str(a.get("eid") or ""), []).append(a)
 
-        # Context-driven toolbar convergence (P1-5; follow/unfollow now live in inspector header)
-        is_ep_tab = self.tab in ("schedule", "past", "booked")
+        # Context-driven toolbar & sub-tab bar convergence
+        is_ep_tab = self.tab in ("schedule", "past")
+        is_task_tab = self.tab == "booked"
+        self.subtab_bar.setVisible(is_task_tab or self.tab == "library")
+        self.task_subtab_wrap.setVisible(is_task_tab)
+        self.library_filter_wrap.setVisible(self.tab == "library")
+
         self.only_follows_chk.setVisible(is_ep_tab)
         self.refresh_btn.setVisible(is_ep_tab)
-        self.add_btn.setVisible(is_ep_tab)
+        self.add_btn.setVisible(is_ep_tab or is_task_tab)
         self.mark_read_btn.setVisible(self.tab == "notices")
         self.open_library_root_btn.setVisible(self.tab == "library")
-        if self.tab == "library":
+        if is_task_tab:
+            self.search_edit.setPlaceholderText("搜索任务标题 / 系列 / 机位 / 原因（Ctrl+F）")
+        elif self.tab == "library":
             self.search_edit.setPlaceholderText("搜索成片标题 / 系列 / 评级（Ctrl+F）")
         elif self.tab == "notices":
             self.search_edit.setPlaceholderText("搜索通知标题 / 内容（Ctrl+F）")
@@ -1038,13 +1405,6 @@ class Window(W.QMainWindow):
         now_ts = int(time.time())
         starred_eids = set(self.backend.get_starred_eids())
 
-        if is_ep_tab:
-            self.table.setColumnWidth(0, 118)
-            self.table.setColumnWidth(2, 160)
-        else:
-            self.table.setColumnWidth(0, 100)
-            self.table.setColumnWidth(2, 160)
-
         self._rows = []
         if is_ep_tab:
             desc = self._sort_desc.get(self.tab, self.tab == "past")
@@ -1052,19 +1412,11 @@ class Window(W.QMainWindow):
             self.table.setHorizontalHeaderLabels([time_hdr, "节目", "状态"])
             ep_candidates: list[dict] = []
             for ep in episodes:
-                eid = str(ep.get("eid") or "")
-                ep_jobs = jobs_by_eid.get(eid, [])
                 is_past = _is_past_episode(ep, now_ts)
                 if self.tab == "schedule" and is_past:
                     continue
                 if self.tab == "past" and not is_past:
                     continue
-                if self.tab == "booked":
-                    if not any(
-                        j.get("state") in _QUEUE_JOB_STATES
-                        for j in ep_jobs
-                    ):
-                        continue
                 cast = _episode_cast_name(ep)
                 if only_follows:
                     if not follows:
@@ -1094,9 +1446,50 @@ class Window(W.QMainWindow):
                     reverse=desc,
                 )
             self._rows = [("episode", ep) for ep in ep_candidates]
+        elif is_task_tab:
+            if self._task_subtab == "active":
+                self.table.setHorizontalHeaderLabels(["进度", "任务", "实时状态"])
+            elif self._task_subtab == "scheduled":
+                self.table.setHorizontalHeaderLabels(["时间 / 重试", "任务", "状态"])
+            elif self._task_subtab == "queued":
+                self.table.setHorizontalHeaderLabels(["顺位", "任务", "状态"])
+            else:
+                self.table.setHorizontalHeaderLabels(["时间", "任务", "状态"])
+            for task in all_tasks:
+                if task.get("bucket") != self._task_subtab:
+                    continue
+                hay = " ".join(
+                    (
+                        str(task.get("title") or ""),
+                        str(task.get("series") or ""),
+                        str(task.get("camera_label") or ""),
+                        str(task.get("status_label") or ""),
+                        str(task.get("error_summary") or ""),
+                    )
+                ).casefold()
+                if query and query not in hay:
+                    continue
+                self._rows.append(("task", task))
         elif self.tab == "library":
-            self.table.setHorizontalHeaderLabels(["大小", "成片", "评级"])
-            for item in self.backend.list_library_items():
+            self.table.setHorizontalHeaderLabels(["时间", "成片", "评级"])
+            all_lib_items = self.backend.list_library_items()
+            lib_counts = {"all": len(all_lib_items), "COMPLETE": 0, "USABLE": 0}
+            for it in all_lib_items:
+                g = str(it.get("grade") or "").upper()
+                if g == "COMPLETE":
+                    lib_counts["COMPLETE"] += 1
+                elif g == "USABLE":
+                    lib_counts["USABLE"] += 1
+            for fk, flbl in (("all", "全部"), ("COMPLETE", "完整"), ("USABLE", "含瑕疵")):
+                cnt = lib_counts[fk]
+                self.library_filter_buttons[fk].setText(f"{flbl} ({cnt})" if cnt > 0 else flbl)
+                self.library_filter_buttons[fk].setChecked(fk == self._library_grade_filter)
+            for item in all_lib_items:
+                if (
+                    self._library_grade_filter != "all"
+                    and str(item.get("grade") or "").upper() != self._library_grade_filter
+                ):
+                    continue
                 hay = " ".join(
                     (
                         str(item.get("series") or ""),
@@ -1113,7 +1506,7 @@ class Window(W.QMainWindow):
             notice_items = list(notices)
             if sync_err_raw:
                 uerr = services.humanize_error(sync_err_raw)
-                human_body = f"{uerr.summary}。{uerr.suggestion}（{uerr.code}）"
+                human_body = f"{uerr.summary}。{uerr.suggestion}"
                 if not any(
                     not n.get("read")
                     and (
@@ -1130,7 +1523,7 @@ class Window(W.QMainWindow):
                             "title": "刷新节目表失败",
                             "body": human_body,
                             "suggestion": uerr.suggestion,
-                            "detail": uerr.detail,
+                            "detail": f"{uerr.code}: {uerr.detail}" if uerr.detail else uerr.code,
                             "read": False,
                             "eid": "",
                         },
@@ -1150,18 +1543,25 @@ class Window(W.QMainWindow):
         self.table.setRowCount(len(self._rows))
         selected_row = -1
         target_notice_key = _notice_stable_key(self._selected_notice)
+        matched_task_item: dict | None = None
         matched_lib_item: dict | None = None
         matched_notice_item: dict | None = None
+        needs_wide_col0 = False
         for row_idx, (kind, payload) in enumerate(self._rows):
             if kind == "episode":
                 eid = str(payload.get("eid") or "")
                 ep_jobs = jobs_by_eid.get(eid, [])
                 ep_arts = arts_by_eid.get(eid, [])
                 local_t, jst_t = _format_local_and_jst(payload.get("start_ts"))
+                full_local, full_jst = _format_local_and_jst(
+                    payload.get("start_ts"), always_show_year=True
+                )
+                if len(local_t) > 11:
+                    needs_wide_col0 = True
                 c0 = W.QTableWidgetItem(local_t)
                 c0.setData(C.Qt.UserRole + 2, jst_t)
-                if jst_t:
-                    c0.setToolTip(f"本地 {local_t} · {jst_t}")
+                if full_jst:
+                    c0.setToolTip(f"本地 {full_local} · {full_jst}")
                 cast = _episode_cast_name(payload)
                 series = str(payload.get("series") or "")
                 title = str(payload.get("title") or "")
@@ -1172,11 +1572,81 @@ class Window(W.QMainWindow):
                 c2 = W.QTableWidgetItem(_episode_status_text(payload, ep_jobs, ep_arts))
                 if eid == self.key:
                     selected_row = row_idx
+            elif kind == "task":
+                bucket = str(payload.get("bucket") or "")
+                jid = str(payload.get("job_id") or "")
+                cam_lbl = str(payload.get("camera_label") or "")
+                mode_lbl = str(payload.get("mode_label") or "")
+                series = str(payload.get("series") or "")
+                title = str(payload.get("title") or "")
+                if bucket == "active":
+                    pct = payload.get("progress_pct")
+                    if pct is not None:
+                        c0_txt = f"{pct:.0f}%"
+                    else:
+                        dur_s = float(payload.get("duration_s") or 0.0)
+                        c0_txt = (
+                            services.format_media_timestamp(dur_s) if dur_s > 0 else "录制中"
+                        )
+                    telem_parts: list[str] = []
+                    sz_lbl = str(payload.get("size_label") or "")
+                    if sz_lbl and sz_lbl != "0 B":
+                        telem_parts.append(sz_lbl)
+                    spd = str(payload.get("speed_label") or "")
+                    if spd:
+                        telem_parts.append(spd)
+                    else:
+                        sw = int(payload.get("segments_written") or 0)
+                        st = payload.get("segments_total")
+                        if st:
+                            telem_parts.append(f"{sw}/{st} 段")
+                        elif sw > 0:
+                            telem_parts.append(f"{sw} 段")
+                    c2_txt = " · ".join(telem_parts) if telem_parts else str(payload.get("status_label") or "录制中")
+                    c2_is_telemetry = bool(telem_parts)
+                    line2 = f"{series} · {cam_lbl} · {mode_lbl}"
+                elif bucket == "scheduled":
+                    if payload.get("state") == "HEALING_WAIT":
+                        c0_txt = _format_short_countdown(payload.get("retry_in_s"))
+                    else:
+                        c0_txt, _ = _format_local_and_jst(payload.get("start_ts"))
+                    c2_txt = str(payload.get("status_label") or "已预约")
+                    c2_is_telemetry = False
+                    line2 = f"{series} · {cam_lbl} · {mode_lbl}"
+                elif bucket == "queued":
+                    qpos = payload.get("queue_position")
+                    c0_txt = f"#{qpos}" if qpos else "排队"
+                    c2_txt = "排队等待下载"
+                    c2_is_telemetry = False
+                    line2 = f"{series} · {cam_lbl} · {mode_lbl}"
+                else:
+                    c0_txt = _format_notice_local_time(payload.get("updated_at"), short=True) or "—"
+                    c2_txt = str(payload.get("status_label") or "失败")
+                    c2_is_telemetry = False
+                    err_s = str(payload.get("error_summary") or "").strip()
+                    line2 = f"{series} · {cam_lbl}" + (f" · {err_s}" if err_s else "")
+                if len(c0_txt) > 11:
+                    needs_wide_col0 = True
+                c0 = W.QTableWidgetItem(c0_txt)
+                c1 = W.QTableWidgetItem(f"{title}\n{line2}")
+                c1.setData(C.Qt.UserRole + 3, False)
+                c2 = W.QTableWidgetItem(c2_txt)
+                if c2_is_telemetry:
+                    c2.setData(C.Qt.UserRole + 4, "telemetry")
+                if jid and jid == self._selected_task_job_id:
+                    selected_row = row_idx
+                    matched_task_item = payload
             elif kind == "library":
-                c0 = W.QTableWidgetItem(str(payload.get("size_label") or "—"))
+                short_dt = _format_notice_local_time(payload.get("created_at"), short=True)
+                if len(short_dt) > 11:
+                    needs_wide_col0 = True
+                c0 = W.QTableWidgetItem(short_dt or str(payload.get("size_label") or "—"))
+                full_dt = _format_notice_local_time(payload.get("created_at"), short=False)
+                if full_dt:
+                    c0.setToolTip(full_dt)
                 c1 = W.QTableWidgetItem(
                     f"[{payload['series']}] {payload['title']}\n"
-                    f"{payload['camera_label']} · {payload['quality_label']}"
+                    f"{payload['camera_label']} · {payload['quality_label']} · {payload['size_label']}"
                 )
                 c1.setData(C.Qt.UserRole + 3, False)
                 c2 = W.QTableWidgetItem(str(payload.get("grade_label") or ""))
@@ -1211,8 +1681,21 @@ class Window(W.QMainWindow):
             self.table.setItem(row_idx, 1, c1)
             self.table.setItem(row_idx, 2, c2)
 
+        # Adaptive Column 0 width so 4-digit cross-year timestamps (YYYY-MM-DD HH:MM) never clip
+        if needs_wide_col0:
+            self.table.setColumnWidth(0, 156)
+        elif self.tab == "notices":
+            self.table.setColumnWidth(0, 100)
+        else:
+            self.table.setColumnWidth(0, 118)
+        self.table.setColumnWidth(2, 168 if is_task_tab and self._task_subtab == "active" else 160)
+
         if is_ep_tab and selected_row < 0:
             self.key = ""
+        elif is_task_tab:
+            self._selected_task_item = matched_task_item
+            if matched_task_item is None:
+                self._selected_task_job_id = ""
         elif self.tab == "library":
             self._selected_library_item = matched_lib_item
         elif self.tab == "notices":
@@ -1287,16 +1770,52 @@ class Window(W.QMainWindow):
                     action_text = "立即刷新"
                     self._empty_action_kind = "refresh"
         elif self.tab == "booked":
-            icon_name = "clock"
-            et = "录制队列为空"
-            ed = "在「节目表」或「过往回放」中选择节目即可加入录制队列。"
-            action_text = "前往节目表"
+            sub_empty_map = {
+                "active": (
+                    "record",
+                    "当前无进行中任务",
+                    "开播自动录制或开始补录回放后，实时进度与速率将显示在此。",
+                    "前往节目表",
+                    "goto_schedule",
+                ),
+                "scheduled": (
+                    "clock",
+                    "暂无预约守候任务",
+                    "在「节目表」中预约未开播节目，开播前将自动守候并开始录制。",
+                    "前往节目表",
+                    "goto_schedule",
+                ),
+                "queued": (
+                    "clock",
+                    "暂无排队下载任务",
+                    "在「过往回放」中批量发起补录时，等待并发空位的任务会排在此处。",
+                    "前往过往回放",
+                    "goto_past",
+                ),
+                "attention": (
+                    "checkmark_circle",
+                    "暂无异常任务",
+                    "所有录制与补录任务运行正常。",
+                    "",
+                    "",
+                ),
+            }
+            icon_name, et, ed, action_text, self._empty_action_kind = sub_empty_map.get(
+                self._task_subtab, sub_empty_map["active"]
+            )
             action_role = ""
-            self._empty_action_kind = "goto_schedule"
         elif self.tab == "library":
-            icon_name = "film"
-            et = "暂无成片记录"
-            ed = "完成录制后，成片将按系列和标题自动整理在此。"
+            if self._library_grade_filter != "all":
+                icon_name = "film"
+                et = "该评级下暂无成片"
+                ed = "可切换回「全部」查看已保存的所有成片。"
+                action_text = "查看全部成片"
+                action_role = ""
+                self._empty_action_kind = "clear_library_filter"
+            else:
+                icon_name = "film"
+                et = "暂无成片记录"
+                ed = "完成录制后，成片将按系列和标题自动整理在此。"
         elif self.tab == "notices":
             icon_name = "bell"
             et = "暂无通知"
@@ -1334,58 +1853,49 @@ class Window(W.QMainWindow):
             self.search_edit.blockSignals(False)
             self.only_follows_chk.blockSignals(False)
             self.render()
+        elif kind == "clear_library_filter":
+            self._set_library_filter("all")
         elif kind == "goto_schedule":
             self.set_tab("schedule")
-
-    def _render_active_streams_bar(self, streams: list[object]) -> None:
-        while self.active_streams_lay.count():
-            item = self.active_streams_lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        if not streams:
-            self.active_streams_bar.setVisible(False)
-            return
-        self.active_streams_bar.setVisible(True)
-        self.active_streams_lay.addWidget(widgets.label("正在录制：", "teal"))
-        for view in streams[:4]:
-            eid = str(getattr(view, "eid", "") or "")
-            title = str(getattr(view, "title", "") or eid)
-            cam = services.camera_display_label(str(getattr(view, "camera", "main") or "main"))
-            sz = services.format_bytes(int(getattr(view, "bytes_written", 0) or 0))
-            segs = getattr(view, "segment_index", None)
-            seg_txt = f" · {segs} 段" if segs is not None else ""
-            chip = widgets.button(
-                f"{title} · {cam} · {sz}{seg_txt}",
-                lambda _checked=False, target=eid: self.select_episode(target),
-            )
-            self.active_streams_lay.addWidget(chip)
-        self.active_streams_lay.addStretch()
+        elif kind == "goto_past":
+            self.set_tab("past")
 
     def _sync_follow_buttons(self, ep: dict | None) -> None:
+        mode = theme.current_mode()
         if ep is None:
             self.follow_btn.setVisible(False)
-            self.unfollow_btn.setVisible(False)
             self.follow_btn.setEnabled(False)
-            self.unfollow_btn.setEnabled(False)
+            self.follow_btn.setProperty("followed", "false")
             self.follow_btn.setToolTip("请先选中一个节目")
-            self.unfollow_btn.setToolTip("请先选中一个节目")
+            self.follow_btn.style().unpolish(self.follow_btn)
+            self.follow_btn.style().polish(self.follow_btn)
             return
         self.follow_btn.setVisible(True)
-        self.unfollow_btn.setVisible(True)
         name = _primary_cast_name(ep)
         if not name:
             self.follow_btn.setEnabled(False)
-            self.unfollow_btn.setEnabled(False)
+            self.follow_btn.setText("关注")
+            self.follow_btn.setIcon(icons.icon("star", 14, color="text-disabled", mode=mode))
+            self.follow_btn.setProperty("followed", "false")
             self.follow_btn.setToolTip("当前节目无出演者信息")
-            self.unfollow_btn.setToolTip("当前节目无出演者信息")
+            self.follow_btn.style().unpolish(self.follow_btn)
+            self.follow_btn.style().polish(self.follow_btn)
             return
         follows_cf = {str(f).strip().casefold() for f in self.backend.get_follows() if str(f).strip()}
         is_followed = name.casefold() in follows_cf
-        self.follow_btn.setEnabled(not is_followed)
-        self.unfollow_btn.setEnabled(is_followed)
-        self.follow_btn.setToolTip(f"已关注：{name}" if is_followed else f"关注出演者：{name}")
-        self.unfollow_btn.setToolTip(f"取消关注：{name}" if is_followed else f"尚未关注：{name}")
+        self.follow_btn.setEnabled(True)
+        if is_followed:
+            self.follow_btn.setText("已关注")
+            self.follow_btn.setIcon(icons.icon("checkmark_circle", 14, color="brand", mode=mode))
+            self.follow_btn.setProperty("followed", "true")
+            self.follow_btn.setToolTip(f"已关注：{name}（点击取消关注）")
+        else:
+            self.follow_btn.setText("关注")
+            self.follow_btn.setIcon(icons.icon("star", 14, color="text-secondary", mode=mode))
+            self.follow_btn.setProperty("followed", "false")
+            self.follow_btn.setToolTip(f"关注出演者：{name}")
+        self.follow_btn.style().unpolish(self.follow_btn)
+        self.follow_btn.style().polish(self.follow_btn)
 
     def _set_hovered_row(self, row: int) -> None:
         prev = self.table.property("_hovered_row")
@@ -1485,18 +1995,47 @@ class Window(W.QMainWindow):
         kind, payload = self._rows[row]
         if kind == "episode":
             self.key = str(payload.get("eid") or "")
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
+            self._selected_library_item = None
+            self._selected_notice = None
+        elif kind == "task":
+            self._selected_task_item = payload
+            self._selected_task_job_id = str(payload.get("job_id") or "")
+            self.key = str(payload.get("eid") or "")
             self._selected_library_item = None
             self._selected_notice = None
         elif kind == "library":
             self._selected_library_item = payload
             self.key = str(payload.get("eid") or "")
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
             self._selected_notice = None
         else:
             self._selected_notice = payload
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
             self._selected_library_item = None
             self.key = ""
             self._mark_selected_notice_read(row, payload)
         self._render_inspector()
+
+    def _hide_extra_inspector_blocks(self) -> None:
+        self.task_detail_card.setVisible(False)
+        self.task_progress_bar.setVisible(False)
+        self.task_error_lbl.setVisible(False)
+        self.task_suggestion_lbl.setVisible(False)
+        self.task_tech_toggle.setVisible(False)
+        self.task_tech_box.setVisible(False)
+        self.continuity_panel_wrap.setVisible(False)
+        self.continuity_tech_frame.setVisible(False)
+        self.continuity_toggle.setText("展开原 TS 分片对照明细 ▸")
+        self.rebook_vod_btn.setVisible(False)
+        self.recycle_library_btn.setVisible(False)
+        self.task_retry_btn.setVisible(False)
+        self.task_cancel_btn.setVisible(False)
+        self.task_dismiss_btn.setVisible(False)
+        self.task_open_episode_btn.setVisible(False)
 
     def _show_inspector_empty(self, title: str, description: str) -> None:
         self.status_pill.setText("")
@@ -1509,6 +2048,7 @@ class Window(W.QMainWindow):
         self.desc_edit.clear()
         self.desc_edit.setVisible(False)
         self.desc_empty_lbl.setVisible(False)
+        self._hide_extra_inspector_blocks()
         self.booking_group.setVisible(False)
         self.artifact_box.setVisible(False)
         self.view_episode_btn.setVisible(False)
@@ -1525,13 +2065,162 @@ class Window(W.QMainWindow):
     def _render_inspector(self) -> None:
         self.notice_retry_btn.setVisible(False)
         self.notice_diag_btn.setVisible(False)
-        # Library tab: strictly dispatch to library view or empty state (never fall through to episode)
+        self._hide_extra_inspector_blocks()
+        # Dispatch strictly by active tab (never fall through across tabs)
         if not self._rows:
             self._show_inspector_empty(
                 "暂无可展示详情",
                 "左侧出现节目或记录后，将在此显示详情与操作。",
             )
             return
+
+        if self.tab == "booked":
+            if self._selected_task_item is None:
+                self._show_inspector_empty(
+                    "选择一个任务", "点击左侧任意任务查看实时进度、状态与操作"
+                )
+                return
+            self.inspector_stack.setCurrentWidget(self.inspector_content)
+            task = self._selected_task_item
+            bucket = str(task.get("bucket") or "")
+            self.status_pill.setText(str(task.get("status_label") or ""))
+            self.series_lbl.setText(str(task.get("series") or "单期节目"))
+            self.custom_folder_btn.setVisible(False)
+            self.title_lbl.setText(str(task.get("title") or ""))
+            self.cast_lbl.setText(
+                f"{task.get('camera_label', '')} · {task.get('mode_label', '')}"
+                + (f" · 出演：{task.get('cast_name')}" if task.get("cast_name") else "")
+            )
+            local_t, jst_t = _format_local_and_jst(task.get("start_ts"), always_show_year=True)
+            self.time_lbl.setText(f"开播 本地 {local_t} · {jst_t}" if jst_t else "")
+            self.multi_cam_lbl.setVisible(False)
+            self.desc_edit.setVisible(False)
+            self.desc_empty_lbl.setVisible(False)
+            self.booking_group.setVisible(False)
+            self.artifact_box.setVisible(False)
+            self.view_episode_btn.setVisible(False)
+            self.open_video_btn.setVisible(False)
+            self.open_folder_btn.setVisible(False)
+            self.book_btn.setVisible(False)
+            self.cancel_btn.setVisible(False)
+            self._sync_follow_buttons(None)
+
+            self.task_detail_card.setVisible(True)
+            metrics_lines: list[str] = []
+            if bucket == "active":
+                self.task_detail_title.setText("实时录制遥测")
+                pct = task.get("progress_pct")
+                self.task_progress_bar.setVisible(True)
+                if pct is not None:
+                    self.task_progress_bar.setRange(0, 100)
+                    self.task_progress_bar.setValue(int(round(float(pct))))
+                else:
+                    self.task_progress_bar.setRange(0, 0)
+                metrics_lines.append(f"已写体积：{task.get('size_label') or '0 B'}")
+                dur_s = float(task.get("duration_s") or 0.0)
+                exp_s = float(task.get("expected_duration_s") or 0.0)
+                if dur_s > 0:
+                    dur_txt = services.format_media_timestamp(dur_s)
+                    if task.get("mode") == "vod" and exp_s > 0:
+                        dur_txt += f" / {services.format_media_timestamp(exp_s)}"
+                    metrics_lines.append(f"已录时长：{dur_txt}")
+                sw = int(task.get("segments_written") or 0)
+                st = task.get("segments_total")
+                if st:
+                    seg_line = f"{sw} / {st} 段"
+                    if pct is not None:
+                        seg_line += f"（{pct:.1f}%）"
+                    metrics_lines.append(f"分片进度：{seg_line}")
+                elif sw > 0:
+                    metrics_lines.append(f"已写分片：{sw} 段")
+                spd = str(task.get("speed_label") or "")
+                metrics_lines.append(f"当前速率：{spd or '等待分片…'}")
+                eta_s = task.get("eta_s")
+                if eta_s is not None:
+                    metrics_lines.append(f"预计剩余：{services.format_media_timestamp(float(eta_s))}")
+                reconn = int(task.get("reconnects") or 0)
+                if reconn > 0:
+                    metrics_lines.append(f"自动重连：{reconn} 次")
+            elif bucket == "scheduled":
+                self.task_detail_title.setText("预约守候详情")
+                if task.get("state") == "HEALING_WAIT":
+                    metrics_lines.append(f"当前状态：等待回放上架补全（已重试 {int(task.get('retries') or 0)} 次）")
+                    metrics_lines.append(f"下次检查：{_format_short_countdown(task.get('retry_in_s'))}")
+                else:
+                    metrics_lines.append("当前状态：已预约，开播前 30 秒自动启动录制")
+                    if local_t and local_t != "—":
+                        metrics_lines.append(f"预计开播：{local_t}")
+                metrics_lines.append(
+                    f"自动回放补全：{'开启' if task.get('auto_replay') else '关闭'}"
+                )
+                if task.get("quality_override"):
+                    metrics_lines.append(f"单场画质覆盖：{task.get('quality_override')}")
+            elif bucket == "queued":
+                self.task_detail_title.setText("回放排队详情")
+                qpos = task.get("queue_position")
+                max_c = int(self.backend.get_setting("max_concurrent") or 2)
+                metrics_lines.append(f"队列顺位：第 #{qpos or 1} 位")
+                metrics_lines.append(f"等待原因：受最大同时录制路数（{max_c} 路）限制，空出名额后自动开始")
+                if task.get("important"):
+                    metrics_lines.append("优先级：已标星优先调度")
+            else:
+                self.task_detail_title.setText("异常诊断")
+                err_sum = str(task.get("error_summary") or "任务未能正常完成")
+                err_sug = str(task.get("error_suggestion") or "")
+                err_det = str(task.get("error_detail") or "")
+                self.task_error_lbl.setText(err_sum)
+                self.task_error_lbl.setVisible(True)
+                if err_sug:
+                    self.task_suggestion_lbl.setText(f"建议：{err_sug}")
+                    self.task_suggestion_lbl.setVisible(True)
+                if err_det:
+                    tech_key = f"task:{task.get('job_id') or ''}"
+                    expanded = bool(tech_key and self._expanded_task_tech_key == tech_key)
+                    self.task_tech_box.setPlainText(err_det)
+                    self.task_tech_toggle.setText(
+                        "收起技术详情 ▾" if expanded else "展开技术详情 ▸"
+                    )
+                    self.task_tech_toggle.setVisible(True)
+                    self.task_tech_box.setVisible(expanded)
+                metrics_lines.append(
+                    f"发生时间：{_format_notice_local_time(task.get('updated_at'), short=False) or '—'}"
+                )
+            self.task_metrics_lbl.setText("\n".join(metrics_lines))
+
+            # Task footer buttons
+            eid = str(task.get("eid") or "")
+            live_streams = (
+                watch_bridge.episode_live_watch_streams(self, eid)
+                if bucket == "active" and eid
+                else []
+            )
+            self.watch_btn.setVisible(bool(live_streams))
+            self.task_retry_btn.setVisible(bool(task.get("can_retry")))
+            self.task_dismiss_btn.setVisible(bool(task.get("can_dismiss")))
+            can_cancel = bool(task.get("can_cancel"))
+            self.task_cancel_btn.setVisible(can_cancel)
+            if can_cancel:
+                if bucket == "active":
+                    self.task_cancel_btn.setText("停止录制")
+                    self.task_cancel_btn.setObjectName("danger")
+                elif bucket == "queued":
+                    self.task_cancel_btn.setText("取消下载")
+                    self.task_cancel_btn.setObjectName("subtle_danger")
+                else:
+                    self.task_cancel_btn.setText("取消预约")
+                    self.task_cancel_btn.setObjectName("subtle_danger")
+                self.task_cancel_btn.style().unpolish(self.task_cancel_btn)
+                self.task_cancel_btn.style().polish(self.task_cancel_btn)
+            self.task_open_episode_btn.setVisible(bool(eid))
+            self.inspector_actions.setVisible(
+                bool(live_streams)
+                or bool(task.get("can_retry"))
+                or bool(task.get("can_dismiss"))
+                or can_cancel
+                or bool(eid)
+            )
+            return
+
         if self.tab == "library":
             if self._selected_library_item is None:
                 self._show_inspector_empty(
@@ -1547,11 +2236,18 @@ class Window(W.QMainWindow):
             self.cast_lbl.setText(
                 f"{item.get('camera_label', '')} · {item.get('quality_label', '')} · {item.get('size_label', '')}"
             )
-            self.time_lbl.setText(_format_notice_local_time(item.get("created_at")))
+            rec_time = _format_notice_local_time(item.get("created_at"), short=False)
+            ep_ts = item.get("episode_start_ts")
+            if ep_ts:
+                ep_local, _ = _format_local_and_jst(ep_ts, always_show_year=True)
+                self.time_lbl.setText(f"播出 {ep_local}  ·  录于 {rec_time}" if rec_time else f"播出 {ep_local}")
+            else:
+                self.time_lbl.setText(rec_time)
             self.multi_cam_lbl.setVisible(False)
-            note_text = str(item.get("note") or "").strip()
-            if note_text:
-                self.desc_edit.setPlainText(note_text)
+
+            summary_text = str(item.get("continuity_summary") or item.get("note") or "").strip()
+            if summary_text:
+                self.desc_edit.setPlainText(summary_text)
                 self.desc_edit.setVisible(True)
                 self.desc_empty_lbl.setVisible(False)
             else:
@@ -1559,6 +2255,18 @@ class Window(W.QMainWindow):
                 self.desc_edit.setVisible(False)
                 self.desc_empty_lbl.setText("成片已就绪，可直接点击下方按钮播放或打开所在文件夹。")
                 self.desc_empty_lbl.setVisible(True)
+
+            tech_text = str(item.get("continuity_technical") or "").strip()
+            if bool(item.get("has_continuity_technical")) and tech_text:
+                art_id = str(item.get("artifact_id") or "")
+                expanded = bool(art_id and self._expanded_continuity_art_id == art_id)
+                self.continuity_tech_edit.setPlainText(tech_text)
+                self.continuity_panel_wrap.setVisible(True)
+                self.continuity_tech_frame.setVisible(expanded)
+                self.continuity_toggle.setText(
+                    "收起原 TS 分片对照明细 ▾" if expanded else "展开原 TS 分片对照明细 ▸"
+                )
+
             self.booking_group.setVisible(False)
             self.artifact_box.setVisible(False)
             self.view_episode_btn.setVisible(False)
@@ -1567,9 +2275,24 @@ class Window(W.QMainWindow):
             self.open_video_btn.setVisible(bool(fp))
             self.open_folder_btn.setText("打开所在文件夹")
             self.open_folder_btn.setVisible(bool(fp))
+            item_eid = str(item.get("eid") or "")
+            item_cam = str(item.get("camera") or "main")
+            has_live_job = bool(item.get("is_active_job")) or self._has_active_job_for_target(
+                item_eid, item_cam
+            )
+            can_rebook = (
+                not self.offline
+                and str(item.get("grade") or "").upper() != "COMPLETE"
+                and bool(item.get("has_archive"))
+                and bool(item_eid)
+                and not has_live_job
+            )
+            self.rebook_vod_btn.setVisible(can_rebook)
+            can_recycle = not self.offline and bool(item.get("artifact_id")) and not bool(item.get("is_active_job"))
+            self.recycle_library_btn.setVisible(can_recycle)
             self.book_btn.setVisible(False)
             self.cancel_btn.setVisible(False)
-            self.inspector_actions.setVisible(bool(fp))
+            self.inspector_actions.setVisible(bool(fp) or can_rebook or can_recycle)
             self._sync_follow_buttons(None)
             return
 
@@ -1598,18 +2321,28 @@ class Window(W.QMainWindow):
                 self.multi_cam_lbl.setVisible(True)
             else:
                 self.multi_cam_lbl.setVisible(False)
-            full_text = body_text
-            if detail_text and detail_text not in body_text:
-                full_text = f"{body_text}\n\n技术参考：{detail_text}"
-            if len(full_text) > 42 or "\n" in full_text:
-                self.desc_edit.setPlainText(full_text)
+            if len(body_text) > 42 or "\n" in body_text:
+                self.desc_edit.setPlainText(body_text)
                 self.desc_edit.setVisible(True)
                 self.desc_empty_lbl.setVisible(False)
             else:
-                self.desc_edit.setPlainText(full_text)
+                self.desc_edit.setPlainText(body_text)
                 self.desc_edit.setVisible(False)
-                self.desc_empty_lbl.setText(full_text)
-                self.desc_empty_lbl.setVisible(bool(full_text))
+                self.desc_empty_lbl.setText(body_text)
+                self.desc_empty_lbl.setVisible(bool(body_text))
+            if detail_text and detail_text not in body_text:
+                nk = _notice_stable_key(n)
+                tech_key = f"notice:{nk}" if nk else ""
+                expanded = bool(tech_key and self._expanded_task_tech_key == tech_key)
+                self.task_detail_card.setVisible(True)
+                self.task_detail_title.setText("排障参考")
+                self.task_metrics_lbl.setText("")
+                self.task_tech_box.setPlainText(detail_text)
+                self.task_tech_toggle.setText(
+                    "收起技术详情 ▾" if expanded else "展开技术详情 ▸"
+                )
+                self.task_tech_toggle.setVisible(True)
+                self.task_tech_box.setVisible(expanded)
             self.booking_group.setVisible(False)
             self.artifact_box.setVisible(False)
             self.view_episode_btn.setVisible(bool(eid))
@@ -1652,12 +2385,19 @@ class Window(W.QMainWindow):
         self.custom_folder_btn.setVisible(bool(ep.get("program_id")))
         self.title_lbl.setText(str(ep.get("title") or ""))
         self.cast_lbl.setText(f"出演：{_episode_cast_name(ep) or '未知'}")
-        local_t, jst_t = _format_local_and_jst(ep.get("start_ts"))
+        local_t, jst_t = _format_local_and_jst(ep.get("start_ts"), always_show_year=True)
         self.time_lbl.setText(f"本地 {local_t}  ·  {jst_t}" if jst_t else local_t)
 
-        cameras = list(ep.get("cameras") or ["main"])
+        cameras = list(ep.get("cameras") or ())
+        known_single_cam = services.is_known_single_camera(ep)
         if len(cameras) > 1:
-            self.multi_cam_lbl.setText("该场次提供多机位，可在下方选择「双机位（主+副）」。")
+            def_cam = str(self.backend.get_setting("default_camera") or "both").strip().lower()
+            cam_label_map = {val: lbl for lbl, val in widgets.BOOKING_CAMERA_OPTIONS}
+            def_label = cam_label_map.get(def_cam, "双机位（主+副）")
+            self.multi_cam_lbl.setText(f"该场次提供多机位，默认已选择「{def_label}」，可在下方调整。")
+            self.multi_cam_lbl.setVisible(True)
+        elif known_single_cam:
+            self.multi_cam_lbl.setText("该场次仅提供主机位，已默认按主机位录制。")
             self.multi_cam_lbl.setVisible(True)
         else:
             self.multi_cam_lbl.setVisible(False)
@@ -1712,10 +2452,30 @@ class Window(W.QMainWindow):
             self.cancel_btn.style().unpolish(self.cancel_btn)
             self.cancel_btn.style().polish(self.cancel_btn)
             self.cancel_btn.setVisible(True)
+            self._inspector_bound_eid = self.key
+            self._inspector_bound_had_jobs = True
         else:
-            self.mode_box.blockSignals(True)
-            self.mode_box.setCurrentIndex(0)
-            self.mode_box.blockSignals(False)
+            needs_reset = (
+                self._inspector_bound_eid != self.key or self._inspector_bound_had_jobs
+            )
+            if needs_reset:
+                self.mode_box.blockSignals(True)
+                self.mode_box.setCurrentIndex(0)
+                self.mode_box.blockSignals(False)
+                default_cam = (
+                    "main"
+                    if known_single_cam
+                    else str(self.backend.get_setting("default_camera") or "both").strip().lower()
+                )
+                dc_idx = self.cam_combo.findData(default_cam)
+                self.cam_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
+                self.auto_replay_chk.setChecked(
+                    bool(self.backend.get_setting("auto_vod_heal"))
+                )
+                self.quality_override_combo.setCurrentIndex(0)
+                self.runtime_override_combo.setCurrentIndex(0)
+                self._inspector_bound_eid = self.key
+                self._inspector_bound_had_jobs = False
             self.cancel_btn.setVisible(False)
 
         controls_enabled = not fully_locked
@@ -1907,6 +2667,139 @@ class Window(W.QMainWindow):
         )
         self.render()
 
+    def _retry_selected_task(self, _checked: bool = False) -> None:
+        task = self._selected_task_item
+        if not task:
+            return
+        jid = str(task.get("job_id") or "")
+        if not jid:
+            return
+        try:
+            self.backend.retry_job(jid)
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            self.set_status(f"重试失败：{uerr.summary}", level="error")
+            return
+        self.set_status("已重新加入录制队列", level="success")
+        self.render()
+
+    def _dismiss_selected_task(self, _checked: bool = False) -> None:
+        task = self._selected_task_item
+        if not task:
+            return
+        jid = str(task.get("job_id") or "")
+        if not jid:
+            return
+        try:
+            ok = bool(self.backend.dismiss_job(jid))
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            self.set_status(f"移除异常失败：{uerr.summary}", level="error")
+            return
+        if ok:
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
+            self.set_status("已移除异常记录", level="info")
+        self.render()
+
+    def _cancel_selected_task(self, _checked: bool = False) -> None:
+        task = self._selected_task_item
+        if not task:
+            return
+        jid = str(task.get("job_id") or "")
+        if not jid:
+            return
+        if str(task.get("state") or "") == "RUNNING":
+            ok = dialogs.confirm_dialog(
+                self,
+                "停止录制",
+                "当前任务正在录制中，停止后将立即结束本次录制任务。确定要停止吗？",
+                confirm_text="停止录制",
+                cancel_text="继续录制",
+                danger=True,
+            )
+            if not ok:
+                return
+        try:
+            ok = bool(self.backend.cancel_job(jid))
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            self.set_status(f"取消失败：{uerr.summary}", level="error")
+            return
+        if ok:
+            self._selected_task_job_id = ""
+            self._selected_task_item = None
+            self.set_status("已取消该任务", level="info")
+        self.render()
+
+    def _open_selected_task_episode(self, _checked: bool = False) -> None:
+        task = self._selected_task_item
+        if not task:
+            return
+        eid = str(task.get("eid") or "").strip()
+        if eid:
+            self.select_episode(eid)
+
+    def _has_active_job_for_target(self, eid: str, camera: str) -> bool:
+        if not eid:
+            return False
+        cam_cf = str(camera or "main").strip().casefold() or "main"
+        for job in self.backend.jobs_for_episode(eid):
+            if (
+                str(job.get("camera") or "main").strip().casefold() == cam_cf
+                and str(job.get("state") or "") in ("BOOKED", "RUNNING", "HEALING_WAIT")
+            ):
+                return True
+        return False
+
+    def _rebook_selected_library_vod(self, _checked: bool = False) -> None:
+        item = self._selected_library_item
+        if not item:
+            return
+        eid = str(item.get("eid") or "").strip()
+        cam = str(item.get("camera") or "main").strip() or "main"
+        if not eid:
+            return
+        if bool(item.get("is_active_job")) or self._has_active_job_for_target(eid, cam):
+            self.set_status("该机位已有进行中或排队中的录制任务", level="info")
+            self.set_task_view("active")
+            return
+        try:
+            self.backend.book_episode(eid, cameras=(cam,), mode="vod")
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            self.set_status(f"发起补录失败：{uerr.summary}", level="error")
+            return
+        self.set_status("已加入回放补录队列", level="success")
+        self.set_task_view("queued")
+
+    def _recycle_selected_library_item(self, _checked: bool = False) -> None:
+        item = self._selected_library_item
+        if not item:
+            return
+        art_id = str(item.get("artifact_id") or "").strip()
+        title = str(item.get("title") or "")
+        if not art_id:
+            return
+        if not dialogs.confirm_dialog(
+            self,
+            "移入回收站",
+            f"确定将「{title}」移入系统回收站吗？",
+            confirm_text="移入回收站",
+            cancel_text="取消",
+            danger=True,
+        ):
+            return
+        try:
+            self.backend.recycle_artifact(art_id)
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            self.set_status(f"移入回收站失败：{uerr.summary}", level="error")
+            return
+        self._selected_library_item = None
+        self.set_status(f"已将「{title}」移入回收站", level="success")
+        self.render()
+
     def _selected_artifact_path(self) -> Path | None:
         if self._selected_library_item is not None:
             fp = str(self._selected_library_item.get("file_path") or "")
@@ -1975,32 +2868,6 @@ class Window(W.QMainWindow):
             uerr = services.humanize_error(exc)
             self.set_status(f"更新系列目录名失败：{uerr.summary}", level="error")
             return
-        self.render()
-
-    def _follow_current(self, _checked: bool = False) -> None:
-        ep = self.backend.get_episode(self.key) if self.key else None
-        if not ep:
-            self.set_status("请先选中一个节目", level="warning")
-            return
-        name = _primary_cast_name(ep)
-        if not name:
-            self.set_status("当前节目无出演者信息", level="warning")
-            return
-        self.backend.follow(name)
-        self.set_status(f"已关注：{name}", level="success")
-        self.render()
-
-    def _unfollow_current(self, _checked: bool = False) -> None:
-        ep = self.backend.get_episode(self.key) if self.key else None
-        if not ep:
-            self.set_status("请先选中一个节目", level="warning")
-            return
-        name = _primary_cast_name(ep)
-        if not name:
-            self.set_status("当前节目无出演者信息", level="warning")
-            return
-        self.backend.unfollow(name)
-        self.set_status(f"已取消关注：{name}", level="info")
         self.render()
 
     def _toggle_follow_current(self, _checked: bool = False) -> None:
@@ -2090,8 +2957,10 @@ class Window(W.QMainWindow):
                     uerr = services.humanize_error(ev.get("error", ""))
                     self.set_status(f"刷新节目表失败：{uerr.summary}", level="error")
             self.render()
-        elif self.backend.active_streams():
-            self._render_active_streams_bar(self.backend.active_streams())
+        elif self.backend.active_streams() or (
+            self.tab == "booked" and self._task_subtab == "scheduled"
+        ):
+            self.render()
 
     def _on_tray_activated(self, reason: W.QSystemTrayIcon.ActivationReason) -> None:
         if reason in (W.QSystemTrayIcon.Trigger, W.QSystemTrayIcon.DoubleClick):
@@ -2131,10 +3000,6 @@ class Window(W.QMainWindow):
             self.backend.shutdown()
         except Exception as exc:
             LOG.warning("backend.shutdown() failed: %s", exc)
-
-    def showEvent(self, event: G.QShowEvent) -> None:
-        super().showEvent(event)
-        theme.sync_window_titlebar(self)
 
     def _restore_window_state(self) -> None:
         if self.offline:
@@ -2176,6 +3041,7 @@ class Window(W.QMainWindow):
             cx = max(avail.left(), min(x, avail.right() - self.width() + 1))
             cy = max(avail.top(), min(y, avail.bottom() - self.height() + 1))
             self.move(cx, cy)
+        self.set_saved_normal_geometry(self.geometry())
         sizes = raw.get("splitter_sizes")
         if (
             isinstance(sizes, list)
@@ -2191,7 +3057,7 @@ class Window(W.QMainWindow):
             return
         try:
             is_max = bool(self.windowState() & C.Qt.WindowMaximized)
-            geom = self.normalGeometry() if is_max and self.normalGeometry().isValid() else self.geometry()
+            geom = self.saved_normal_geometry()
             sizes = [max(100, int(v)) for v in self.main_splitter.sizes()]
             state: dict[str, object] = {
                 "x": int(geom.x()),

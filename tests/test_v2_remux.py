@@ -14,10 +14,13 @@ from recorder.remux import (
     DeliveryResult,
     FfmpegTools,
     MediaMetrics,
+    build_continuity_payload,
     check_vod_quality_regression,
     deliver_recording,
+    describe_continuity,
     find_ffmpeg_tools,
     grade_recording,
+    merge_contiguous_gaps,
     probe_media,
 )
 
@@ -637,7 +640,8 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertAlmostEqual(v_usable.early_end_s, 10.0)
         self.assertIn("缺失 2 段", v_usable.summary)
         self.assertIn("重连 3 次", v_usable.summary)
-        self.assertIn("迟入 12.0s", v_usable.summary)
+        self.assertIn("开播后迟入 12.0 秒", v_usable.summary)
+        self.assertNotIn("未收到完整结束标记", v_usable.summary)
 
     def test_grade_recording_defends_bool_nan_and_negative_values(self):
         ok_delivery = DeliveryResult(ok=True, file_path=Path("a.mp4"), container="mp4")
@@ -788,6 +792,101 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         res_exact_70 = check_vod_quality_regression(base_live, vod_exact_70)
         self.assertTrue(res_exact_70.degraded)
         self.assertIn("BITRATE_DROP", res_exact_70.reasons)
+
+    def test_continuity_payload_merge_and_human_description(self):
+        hls = SimpleNamespace(
+            mode="vod",
+            stop_reason="VOD_COMPLETE",
+            ended_cleanly=True,
+            cancelled=False,
+            bytes_written=10_000_000,
+            duration_s=3600.0,
+            segments_written=451,
+            segments_missing=1,
+            playlist_start_seq=0,
+            playlist_total_segments=452,
+            reconnects=0,
+            gaps=[
+                SimpleNamespace(
+                    seq=182,
+                    duration_s=8.0,
+                    reason="FETCH_FAILED",
+                    playlist_index=183,
+                    media_offset_s=1450.0,
+                    segment_uri="seg_00182.ts",
+                    detail="HTTP_404",
+                )
+            ],
+        )
+        delivery = DeliveryResult(
+            ok=True,
+            file_path=Path("out.mp4"),
+            container="mp4",
+            metrics=MediaMetrics(has_video=True, has_audio=True, duration_s=3600.0, bytes_size=10_000_000),
+        )
+        payload = build_continuity_payload(hls, delivery)
+        self.assertEqual(payload["playlist_total_segments"], 452)
+        self.assertEqual(len(payload["gaps"]), 1)
+
+        desc = describe_continuity({"grade": "USABLE", "continuity_json": json.dumps(payload)})
+        self.assertIn("00:24:10", desc["user_summary"])
+        self.assertIn("中段", desc["user_summary"])
+        self.assertIn("8.0 秒", desc["user_summary"])
+        self.assertNotIn("未收到完整结束标记", desc["user_summary"])
+        self.assertTrue(desc["has_technical"])
+        self.assertEqual(len(desc["gap_rows"]), 1)
+        row = desc["gap_rows"][0]
+        self.assertIn("#182", row["seq_label"])
+        self.assertIn("183 / 452", row["seq_label"])
+        self.assertEqual(row["segment_uri"], "seg_00182.ts")
+        self.assertIn("404", row["reason_label"])
+        self.assertIn("seg_00182.ts", desc["technical_text"])
+
+        # Contiguous gaps merge into a single span
+        merged = merge_contiguous_gaps([
+            {"seq": 10, "duration_s": 4.0, "reason": "FETCH_FAILED", "playlist_index": 11, "media_offset_s": 40.0, "segment_uri": "seg_10.ts"},
+            {"seq": 11, "duration_s": 4.0, "reason": "FETCH_FAILED", "playlist_index": 12, "media_offset_s": 44.0, "segment_uri": "seg_11.ts"},
+            {"seq": 12, "duration_s": 4.0, "reason": "FETCH_FAILED", "playlist_index": 13, "media_offset_s": 48.0, "segment_uri": "seg_12.ts"},
+        ])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["start_seq"], 10)
+        self.assertEqual(merged[0]["end_seq"], 12)
+        self.assertEqual(merged[0]["count"], 3)
+        self.assertAlmostEqual(merged[0]["duration_s"], 12.0)
+
+        # Legacy pre-v2 artifact without continuity_json still renders cleanly
+        legacy_desc = describe_continuity(
+            {"grade": "USABLE", "segments_missing": 0, "note": "缺失 1 段（约 8.0s），未收到完整结束标记"}
+        )
+        self.assertNotIn("未收到完整结束标记", legacy_desc["user_summary"])
+        self.assertIn("流信号提前中断", legacy_desc["user_summary"])
+
+        # Corrupt / adversarial continuity_json payloads must never raise, leak tokens, or treat bool as int
+        for corrupt_payload in (
+            {"late_start_s": "bad", "gaps": []},
+            {"gaps_truncated": "bad", "gaps": []},
+            {"reconnects": {"x": 1}, "gaps": []},
+            {"reconnects": True, "early_end_s": True, "gaps": ["not-a-dict"]},
+            {
+                "segments_missing": 1,
+                "missing_duration_s": 4.0,
+                "gaps": [
+                    {
+                        "seq": 9,
+                        "duration_s": 4.0,
+                        "reason": "FETCH_FAILED",
+                        "segment_uri": "https://cdn.example?token=TOP_SECRET_TOK",
+                        "detail": "https://cdn.example/s.ts?token=TOP_SECRET_TOK",
+                    }
+                ],
+            },
+        ):
+            corrupt_desc = describe_continuity(
+                {"grade": "USABLE", "continuity_json": json.dumps(corrupt_payload)}
+            )
+            self.assertNotIn("TOP_SECRET_TOK", corrupt_desc["technical_text"])
+            self.assertNotIn("TOP_SECRET_TOK", corrupt_desc["user_summary"])
+            self.assertNotIn("重连 1 次", corrupt_desc["user_summary"])
 
 
 if __name__ == "__main__":

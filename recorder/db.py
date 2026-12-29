@@ -32,11 +32,12 @@ from .util import (
     write_json_atomic,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_FILENAME = "app.sqlite"
 VALID_CONTAINERS = frozenset({"mp4", "ts"})
 VALID_THEMES = frozenset({"system", "light", "dark"})
 VALID_CLOSE_ACTIONS = frozenset({"ask", "tray", "quit"})
+VALID_DEFAULT_CAMERAS = frozenset({"both", "main", "secondary"})
 VALID_JOB_STATES = frozenset({
     "BOOKED",
     "RUNNING",
@@ -87,6 +88,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "output_dir": "",
     "container": "mp4",
     "quality": "best",
+    "default_camera": "both",
     "segment_threads": 4,
     "vod_segment_threads": 16,
     "max_concurrent": 2,
@@ -192,6 +194,7 @@ CREATE TABLE IF NOT EXISTS artifacts(
     late_start_s REAL NOT NULL DEFAULT 0.0,
     reconnects INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT '',
+    continuity_json TEXT NOT NULL DEFAULT '',
     superseded_by TEXT,
     created_at TEXT NOT NULL
 );
@@ -316,6 +319,13 @@ def validate_setting(key: str, value: object) -> object:
         return cleaned
     if key == "quality":
         return _validate_quality(value)
+    if key == "default_camera":
+        if not isinstance(value, str):
+            raise ValueError("default_camera must be a string")
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_DEFAULT_CAMERAS:
+            raise ValueError(f"invalid default_camera: {value!r}")
+        return cleaned
     if key == "segment_threads":
         return _validate_strict_int(key, value, 1, 10)
     if key == "vod_segment_threads":
@@ -495,7 +505,25 @@ class AppDB:
                             )
                         db.execute("PRAGMA journal_mode=WAL")
                         db.executescript(_SCHEMA_SQL)
-                        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                        with self.connection(write=True) as wdb:
+                            if 0 < db_ver < SCHEMA_VERSION:
+                                self._migrate_schema(wdb, db_ver)
+                            else:
+                                # Ensure upgraded columns exist if DB had user_version==0 with legacy tables
+                                self._ensure_artifact_columns(wdb)
+                            wdb.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    @staticmethod
+    def _ensure_artifact_columns(db: sqlite3.Connection) -> None:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(artifacts)")}
+        if "continuity_json" not in cols:
+            db.execute(
+                "ALTER TABLE artifacts ADD COLUMN continuity_json TEXT NOT NULL DEFAULT ''"
+            )
+
+    def _migrate_schema(self, db: sqlite3.Connection, from_version: int) -> None:
+        if from_version < 2:
+            self._ensure_artifact_columns(db)
 
     def _open_configured_conn(self) -> sqlite3.Connection:
         last_exc: sqlite3.OperationalError | None = None
@@ -576,9 +604,12 @@ class AppDB:
                     (row[0], row[1])
                     for row in conn.execute("SELECT type, name FROM sqlite_master")
                 }
+                art_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(artifacts)")
+                }
             finally:
                 conn.close()
-            return _REQUIRED_SCHEMA.issubset(found)
+            return _REQUIRED_SCHEMA.issubset(found) and ("continuity_json" in art_cols)
         except sqlite3.Error:
             return False
 
@@ -1230,6 +1261,7 @@ class AppDB:
         late_start_s: float = 0.0,
         reconnects: int = 0,
         note: str = "",
+        continuity_json: str = "",
     ) -> str:
         cont = str(container or "").strip().lower()
         if cont not in VALID_CONTAINERS:
@@ -1242,6 +1274,9 @@ class AppDB:
         path_clean = _validate_text("file_path", str(file_path))
         codec_clean = _validate_text("codec", str(codec))
         note_clean = _validate_text("note", str(note))
+        continuity_clean = _validate_text("continuity_json", str(continuity_json or ""))
+        if len(continuity_clean) > 131_072:
+            raise ValueError("continuity_json exceeds maximum allowed size")
         dur_clean = _validate_optional_float("duration_s", duration_s)
         bytes_clean = _validate_int64("bytes_size", bytes_size, min_value=0)
         width_clean = _validate_optional_int64("width", width, min_value=0)
@@ -1262,14 +1297,14 @@ class AppDB:
                     artifact_id, job_id, eid, camera, mode, file_path, container, grade,
                     duration_s, bytes, width, height, fps, bitrate_bps, codec,
                     segments_total, segments_missing, missing_duration_s, late_start_s,
-                    reconnects, note, superseded_by, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    reconnects, note, continuity_json, superseded_by, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
                 (
                     artifact_id, job_id, eid_clean, cam_clean, mode_clean, path_clean, cont, grade,
                     dur_clean, bytes_clean, width_clean, height_clean, fps_clean, bitrate_clean,
                     codec_clean, seg_total_clean, seg_missing_clean, missing_dur_clean,
-                    late_start_clean, reconnects_clean, note_clean, now,
+                    late_start_clean, reconnects_clean, note_clean, continuity_clean, now,
                 ),
             )
         return artifact_id
