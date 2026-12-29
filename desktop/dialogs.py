@@ -244,20 +244,24 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     nav_lay.setSpacing(4)
 
     pages = W.QStackedWidget()
-    nav_group = W.QButtonGroup(dlg)
-    nav_group.setExclusive(True)
     nav_buttons: list[W.QPushButton] = []
+
+    def _select_page(idx: int) -> None:
+        pages.setCurrentIndex(idx)
+        for i, b in enumerate(nav_buttons):
+            b.setChecked(i == idx)
 
     def _add_page(label_text: str, page: W.QWidget) -> None:
         idx = pages.addWidget(page)
         btn = W.QPushButton(label_text)
         btn.setObjectName("nav_item")
         btn.setCheckable(True)
+        btn.setAutoExclusive(False)
+        btn.setFocusPolicy(C.Qt.StrongFocus)
         btn.setCursor(C.Qt.PointingHandCursor)
-        nav_group.addButton(btn, idx)
         nav_lay.addWidget(btn)
         nav_buttons.append(btn)
-        btn.clicked.connect(lambda _checked=False, i=idx: pages.setCurrentIndex(i))
+        btn.clicked.connect(lambda _checked=False, i=idx: _select_page(i))
 
     # Page 0: 常规
     page_general = W.QWidget()
@@ -302,6 +306,25 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     theme_combo.setMinimumWidth(160)
     theme_row.addWidget(theme_combo)
     g_lay.addLayout(theme_row)
+
+    close_row = W.QHBoxLayout()
+    close_row.addWidget(widgets.label("点击关闭按钮时", "muted"))
+    close_row.addStretch()
+    close_action_combo = W.QComboBox()
+    close_action_combo.setObjectName("close_action_combo")
+    for text, value in (
+        ("每次询问", "ask"),
+        ("最小化到系统托盘", "tray"),
+        ("直接彻底退出", "quit"),
+    ):
+        close_action_combo.addItem(text, value)
+    cur_close = str(settings.get("close_action") or "ask").strip().lower()
+    ca_idx = close_action_combo.findData(cur_close)
+    close_action_combo.setCurrentIndex(ca_idx if ca_idx >= 0 else 0)
+    close_action_combo.setMinimumWidth(160)
+    close_action_combo.setEnabled(not win.offline)
+    close_row.addWidget(close_action_combo)
+    g_lay.addLayout(close_row)
 
     g_lay.addWidget(widgets.Divider())
     g_lay.addWidget(widgets.label("网络代理", "subtitle"))
@@ -367,6 +390,11 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     out_dir_edit = W.QLineEdit(str(settings.get("output_dir") or current_out_dir))
     out_dir_edit.setObjectName("output_dir_edit")
     out_dir_edit.setPlaceholderText(current_out_dir)
+    out_dir_edit.setCursorPosition(0)
+    out_dir_edit.setToolTip(out_dir_edit.text().strip() or current_out_dir)
+    out_dir_edit.textChanged.connect(
+        lambda txt: out_dir_edit.setToolTip(txt.strip() or current_out_dir)
+    )
     dir_row.addWidget(out_dir_edit, 1)
 
     def _browse_output_dir(_checked: bool = False) -> None:
@@ -374,6 +402,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         chosen = W.QFileDialog.getExistingDirectory(dlg, "选择成片保存目录", start_dir)
         if chosen:
             out_dir_edit.setText(chosen)
+            out_dir_edit.setCursorPosition(0)
 
     def _open_output_dir(_checked: bool = False) -> None:
         p = Path(out_dir_edit.text().strip() or current_out_dir)
@@ -403,10 +432,9 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     for sec in services.RUNTIME_PRESETS_S:
         runtime_combo.addItem(_format_runtime_preset(sec), sec)
     runtime_combo.addItem("自定义秒数…", -1)
-    runtime_spin = W.QSpinBox()
-    runtime_spin.setObjectName("runtime_custom_spin")
-    runtime_spin.setRange(60, 86400)
-    runtime_spin.setSuffix(" 秒")
+    runtime_spin = widgets.spinbox(
+        60, 86400, int(settings.get("max_runtime_s") or 14400), suffix=" 秒", object_name="runtime_custom_spin"
+    )
     cur_runtime = int(settings.get("max_runtime_s") or 14400)
     rt_idx = runtime_combo.findData(cur_runtime)
     if rt_idx >= 0:
@@ -430,26 +458,10 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     runtime_wrap.addWidget(runtime_spin)
     form.addRow("单场最长录制时长", runtime_wrap)
 
-    max_concurrent_spin = W.QSpinBox()
-    max_concurrent_spin.setObjectName("max_concurrent_spin")
-    max_concurrent_spin.setRange(1, 8)
-    max_concurrent_spin.setValue(int(settings.get("max_concurrent") or 2))
-    max_concurrent_spin.setSuffix(" 路")
+    max_concurrent_spin = widgets.spinbox(
+        1, 8, int(settings.get("max_concurrent") or 2), suffix=" 路", object_name="max_concurrent_spin"
+    )
     form.addRow("最大同时录制路数", max_concurrent_spin)
-
-    segment_threads_spin = W.QSpinBox()
-    segment_threads_spin.setObjectName("segment_threads_spin")
-    segment_threads_spin.setRange(1, 10)
-    segment_threads_spin.setValue(int(settings.get("segment_threads") or 4))
-    segment_threads_spin.setSuffix(" 线程")
-    form.addRow("直播分片并发线程数（1–10）", segment_threads_spin)
-
-    vod_segment_threads_spin = W.QSpinBox()
-    vod_segment_threads_spin.setObjectName("vod_segment_threads_spin")
-    vod_segment_threads_spin.setRange(1, 32)
-    vod_segment_threads_spin.setValue(int(settings.get("vod_segment_threads") or 16))
-    vod_segment_threads_spin.setSuffix(" 线程")
-    form.addRow("回放(VOD)下载并发线程数（1–32）", vod_segment_threads_spin)
 
     r_lay.addLayout(form)
     r_lay.addStretch()
@@ -487,6 +499,24 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     keep_live_chk.setObjectName("keep_live_chk")
     keep_live_chk.setChecked(bool(settings.get("keep_live_after_vod_heal", False)))
     a_lay.addWidget(keep_live_chk)
+
+    a_lay.addWidget(widgets.Divider())
+    a_lay.addWidget(widgets.label("下载并发调节（高级）", "subtitle"))
+    adv_form = W.QFormLayout()
+    adv_form.setSpacing(10)
+    adv_form.setLabelAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
+
+    segment_threads_spin = widgets.spinbox(
+        1, 10, int(settings.get("segment_threads") or 4), suffix=" 线程", object_name="segment_threads_spin"
+    )
+    adv_form.addRow("直播下载并发数（1–10）", segment_threads_spin)
+
+    vod_segment_threads_spin = widgets.spinbox(
+        1, 32, int(settings.get("vod_segment_threads") or 16), suffix=" 线程", object_name="vod_segment_threads_spin"
+    )
+    adv_form.addRow("回放补录下载并发数（1–32）", vod_segment_threads_spin)
+    a_lay.addLayout(adv_form)
+
     a_lay.addWidget(
         widgets.label(
             "注：若检测到回放画质明显低于直播，系统始终自动保留两份并提醒",
@@ -544,8 +574,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     nav_lay.addStretch()
     if nav_buttons:
-        nav_buttons[0].setChecked(True)
-    pages.setCurrentIndex(0)
+        _select_page(0)
 
     split_row.addWidget(nav)
     split_row.addWidget(pages, 1)
@@ -559,8 +588,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         proxy_url_raw = proxy_url_edit.text().strip()
         if proxy_mode_val == "custom":
             if not proxy_url_raw:
-                nav_buttons[0].setChecked(True)
-                pages.setCurrentIndex(0)
+                _select_page(0)
                 widgets.set_field_invalid(proxy_url_edit, True)
                 settings_feedback.set_feedback(
                     "自定义代理模式下请填写代理地址（例如 http://127.0.0.1:7890）。", "error"
@@ -569,8 +597,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             try:
                 services.normalize_proxy_url(proxy_url_raw)
             except Exception as exc:
-                nav_buttons[0].setChecked(True)
-                pages.setCurrentIndex(0)
+                _select_page(0)
                 widgets.set_field_invalid(proxy_url_edit, True)
                 uerr = services.humanize_error(exc)
                 settings_feedback.set_feedback(
@@ -585,8 +612,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         out_dir_raw = out_dir_edit.text().strip()
         if out_dir_raw:
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in out_dir_raw):
-                nav_buttons[1].setChecked(True)
-                pages.setCurrentIndex(1)
+                _select_page(1)
                 widgets.set_field_invalid(out_dir_edit, True)
                 settings_feedback.set_feedback(
                     "成片保存目录包含非法控制字符，请重新选择。", "error"
@@ -597,8 +623,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             except (OSError, ValueError):
                 is_abs = False
             if not is_abs:
-                nav_buttons[1].setChecked(True)
-                pages.setCurrentIndex(1)
+                _select_page(1)
                 widgets.set_field_invalid(out_dir_edit, True)
                 settings_feedback.set_feedback(
                     "成片保存目录必须是绝对路径，请重新选择或填写完整路径。", "error"
@@ -615,6 +640,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         updates: dict[str, object] = {
             "stay_awake": bool(stay_awake_chk.isChecked()),
             "ui_theme": new_theme,
+            "close_action": str(close_action_combo.currentData() or "ask"),
             "output_dir": out_dir_raw,
             "quality": str(quality_combo.currentData() or "best"),
             "max_runtime_s": max_rt,
@@ -698,6 +724,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.proxy_mode_combo = proxy_mode_combo  # type: ignore[attr-defined]
     dlg.proxy_url_edit = proxy_url_edit  # type: ignore[attr-defined]
     dlg.theme_combo = theme_combo  # type: ignore[attr-defined]
+    dlg.close_action_combo = close_action_combo  # type: ignore[attr-defined]
     dlg.stay_awake_chk = stay_awake_chk  # type: ignore[attr-defined]
     dlg.startup_chk = startup_chk  # type: ignore[attr-defined]
     dlg.follows_list = follows_list  # type: ignore[attr-defined]
@@ -722,28 +749,74 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         dlg, "成片与存储", preset="standard"
     )
 
-    out_dir = win.backend.output_dir()
+    current_dir = [win.backend.output_dir()]
 
     summary_card = W.QFrame()
     summary_card.setObjectName("card")
-    sc_lay = W.QHBoxLayout(summary_card)
+    sc_lay = W.QVBoxLayout(summary_card)
     sc_lay.setContentsMargins(16, 12, 16, 12)
-    sc_lay.setSpacing(12)
-    sc_text_col = W.QVBoxLayout()
-    sc_text_col.setSpacing(3)
-    dir_lbl = widgets.label(f"成片保存目录：{out_dir}", "subtitle", wrap=True)
+    sc_lay.setSpacing(8)
+
+    dir_lbl = widgets.ElidedLabel("subtitle", elide_mode=C.Qt.ElideMiddle)
+    dir_lbl.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+
+    def _refresh_dir_label() -> None:
+        full_text = str(current_dir[0])
+        dir_lbl.set_elided_text(full_text, prefix="成片保存目录：", tooltip=full_text)
+
+    _refresh_dir_label()
+    sc_lay.addWidget(dir_lbl)
+
+    sc_bottom = W.QHBoxLayout()
+    sc_bottom.setContentsMargins(0, 0, 0, 0)
+    sc_bottom.setSpacing(10)
     summary_lbl = widgets.label("", "muted")
     summary_lbl.setObjectName("library_summary_lbl")
-    sc_text_col.addWidget(dir_lbl)
-    sc_text_col.addWidget(summary_lbl)
-    sc_lay.addLayout(sc_text_col, 1)
+    sc_bottom.addWidget(summary_lbl, 1)
+
+    def _change_output_dir(_checked: bool = False) -> None:
+        chosen = W.QFileDialog.getExistingDirectory(
+            dlg, "选择新的成片保存目录", str(current_dir[0])
+        )
+        if not chosen:
+            return
+        raw_chosen = str(chosen).strip()
+        if not raw_chosen or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_chosen):
+            _warn(dlg, "更改目录失败", "所选路径包含非法字符，请重新选择有效的文件夹。")
+            return
+        try:
+            cand_path = Path(raw_chosen).expanduser()
+            is_valid_dir = cand_path.is_absolute() and cand_path.resolve().is_dir()
+        except OSError:
+            is_valid_dir = False
+        if not is_valid_dir:
+            _warn(dlg, "更改目录失败", "所选路径不是有效的已存在文件夹，请重新选择。")
+            return
+        try:
+            win.backend.update_settings({"output_dir": str(cand_path.resolve())})
+        except Exception as exc:
+            uerr = services.humanize_error(exc)
+            _warn(dlg, "更改目录失败", f"{uerr.summary}。{uerr.suggestion}")
+            return
+        current_dir[0] = win.backend.output_dir()
+        _refresh_dir_label()
+        _populate()
+        win.render()
+        if hasattr(win, "set_status"):
+            win.set_status("已更新成片保存目录", level="success")
+
+    change_dir_btn = widgets.button("更改目录…", _change_output_dir)
+    change_dir_btn.setObjectName("library_change_dir_btn")
+    sc_bottom.addWidget(change_dir_btn)
+
     open_root_btn = widgets.button(
         "打开成片目录",
         lambda _checked=False: _open_local_path(
-            win, out_dir, "成片目录", dialog_parent=dlg, ensure_dir=True
+            win, current_dir[0], "成片目录", dialog_parent=dlg, ensure_dir=True
         ),
     )
-    sc_lay.addWidget(open_root_btn)
+    sc_bottom.addWidget(open_root_btn)
+    sc_lay.addLayout(sc_bottom)
     body_lay.addWidget(summary_card)
 
     items_list = W.QListWidget()
@@ -760,7 +833,7 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         total_bytes = sum(int(i.get("bytes") or 0) for i in items)
         free_text = "未知"
         try:
-            probe = out_dir if out_dir.exists() else out_dir.parent
+            probe = current_dir[0] if current_dir[0].exists() else current_dir[0].parent
             if probe.exists():
                 free_text = services.format_bytes(shutil.disk_usage(probe).free)
         except OSError:
@@ -866,6 +939,8 @@ def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.folder_btn = folder_btn  # type: ignore[attr-defined]
     dlg.recycle_btn = recycle_btn  # type: ignore[attr-defined]
     dlg.open_root_btn = open_root_btn  # type: ignore[attr-defined]
+    dlg.change_dir_btn = change_dir_btn  # type: ignore[attr-defined]
+    dlg.dir_lbl = dir_lbl  # type: ignore[attr-defined]
     return dlg
 
 
@@ -919,7 +994,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     scroll.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
     content = W.QWidget()
     content_lay = W.QVBoxLayout(content)
-    content_lay.setContentsMargins(0, 0, 4, 0)
+    content_lay.setContentsMargins(0, 0, 4, 16)
     content_lay.setSpacing(12)
 
     banner = W.QFrame()
@@ -1039,17 +1114,29 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     scroll.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
     content = W.QWidget()
     c_lay = W.QVBoxLayout(content)
-    c_lay.setContentsMargins(0, 0, 4, 0)
+    c_lay.setContentsMargins(0, 0, 4, 8)
     c_lay.setSpacing(10)
 
-    c_lay.addWidget(
+    guide_card = W.QFrame()
+    guide_card.setObjectName("info_banner")
+    guide_card.setProperty("accent", "brand")
+    g_lay = W.QVBoxLayout(guide_card)
+    g_lay.setContentsMargins(14, 10, 14, 10)
+    g_lay.setSpacing(4)
+    g_lay.addWidget(widgets.label("三步完成账号接入", "subtitle"))
+    g_lay.addWidget(
         widgets.label(
-            "请先在官网完成登录，然后将导出的凭据 JSON 或文本粘贴到下方自动解析，也可手动填入。",
+            "1. 点击下方「打开官网登录页」在浏览器完成 NATSLIVE 登录。\n"
+            "2. 导入已保存的账号凭据文件，或将凭据内容粘贴到下方点击「自动识别」。\n"
+            "3. 点击右下角「保存凭据」，即可同步节目表并开启自动录制。",
             "muted",
             wrap=True,
         )
     )
-    login_row = W.QHBoxLayout()
+    c_lay.addWidget(guide_card)
+
+    action_row = W.QHBoxLayout()
+    action_row.setSpacing(8)
     login_btn = widgets.button(
         "打开官网登录页",
         lambda _checked=False: G.QDesktopServices.openUrl(
@@ -1057,27 +1144,28 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         ),
     )
     login_btn.setIcon(icons.icon("open_external", 14, color="text-secondary"))
-    login_row.addWidget(login_btn)
-    login_row.addStretch()
-    c_lay.addLayout(login_row)
+    action_row.addWidget(login_btn)
 
-    c_lay.addWidget(widgets.label("一键粘贴 JSON / 凭据文本", "muted"))
     paste_edit = W.QPlainTextEdit()
     paste_edit.setObjectName("auth_paste_edit")
-    paste_edit.setPlaceholderText("粘贴包含 refresh_token / api_key 的内容…")
-    paste_edit.setMaximumHeight(84)
-    c_lay.addWidget(paste_edit)
+    paste_edit.setPlaceholderText("将账号凭据内容粘贴到这里，再点击下方「自动识别」…")
+    paste_edit.setMaximumHeight(82)
 
     refresh_edit = W.QLineEdit()
     refresh_edit.setObjectName("auth_refresh_edit")
     refresh_edit.setEchoMode(W.QLineEdit.Password)
-    widgets.add_password_toggle(refresh_edit)
+    refresh_row, refresh_toggle_btn = widgets.password_field_row(
+        refresh_edit, accessible_label="显示或隐藏刷新凭据"
+    )
 
     api_key_edit = W.QLineEdit()
     api_key_edit.setObjectName("auth_api_key_edit")
     api_key_edit.setEchoMode(W.QLineEdit.Password)
-    widgets.add_password_toggle(api_key_edit)
+    api_key_row, api_key_toggle_btn = widgets.password_field_row(
+        api_key_edit, accessible_label="显示或隐藏接口密钥"
+    )
 
+    # Pinned outside scroll area (directly above footer) so errors are never clipped.
     msg_lbl = widgets.FieldFeedbackLabel()
     msg_lbl.setObjectName("auth_msg_lbl")
 
@@ -1088,13 +1176,42 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     refresh_edit.textChanged.connect(lambda _t: _clear_invalid())
     api_key_edit.textChanged.connect(lambda _t: _clear_invalid())
 
+    manual_toggle = W.QPushButton("手动填写凭据（高级）▸")
+    manual_toggle.setObjectName("advanced_toggle")
+    manual_toggle.setCursor(C.Qt.PointingHandCursor)
+
+    manual_panel = W.QFrame()
+    manual_panel.setObjectName("advanced_panel")
+    mp_lay = W.QVBoxLayout(manual_panel)
+    mp_lay.setContentsMargins(12, 10, 12, 10)
+    mp_lay.setSpacing(8)
+    mp_lay.addWidget(widgets.label("刷新凭据（Refresh Token）", "muted"))
+    mp_lay.addWidget(refresh_row)
+    mp_lay.addWidget(widgets.label("接口密钥（API Key）", "muted"))
+    mp_lay.addWidget(api_key_row)
+    manual_panel.setVisible(False)
+
+    def _set_manual_visible(show: bool) -> None:
+        manual_panel.setVisible(show)
+        manual_toggle.setText(
+            "收起手动填写（高级）▾" if show else "手动填写凭据（高级）▸"
+        )
+        if show:
+            C.QTimer.singleShot(
+                0, lambda: scroll.ensureWidgetVisible(manual_panel, 0, 16)
+            )
+
+    manual_toggle.clicked.connect(
+        lambda _checked=False: _set_manual_visible(not manual_panel.isVisible())
+    )
+
     def _apply_parsed_auth(raw: str) -> bool:
         _clear_invalid()
         try:
             parsed = services.parse_auth_input(raw)
         except Exception as exc:
             uerr = services.humanize_error(exc)
-            msg_lbl.set_feedback(f"解析失败：{uerr.summary}", "error", tooltip=uerr.detail)
+            msg_lbl.set_feedback(f"识别失败：{uerr.summary}", "error", tooltip=uerr.detail)
             return False
         if isinstance(parsed, tuple) and len(parsed) >= 2:
             rt, ak = parsed[0], parsed[1]
@@ -1102,20 +1219,25 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             rt = str(parsed.get("refresh_token") or "")
             ak = str(parsed.get("api_key") or "")
         else:
-            msg_lbl.set_feedback("未能识别凭据格式，请手动填写下方字段。", "warning")
+            _set_manual_visible(True)
+            msg_lbl.set_feedback("未能自动识别凭据格式，请在下方手动填写。", "warning")
             return False
         if rt:
             refresh_edit.setText(str(rt))
         if ak:
             api_key_edit.setText(str(ak))
         paste_edit.clear()
-        msg_lbl.set_feedback("已解析并填入下方密文字段，粘贴区已自动清空。", "success")
+        if not rt or not ak:
+            _set_manual_visible(True)
+            msg_lbl.set_feedback("仅识别到部分凭据，请补全下方空缺项。", "warning")
+            return False
+        msg_lbl.set_feedback("已识别并填入凭据，粘贴区已自动清空；点击「保存凭据」即可。", "success")
         return True
 
     def _parse_paste(_checked: bool = False) -> None:
         raw = paste_edit.toPlainText().strip()
         if not raw:
-            msg_lbl.set_feedback("请先粘贴凭据内容。", "warning")
+            msg_lbl.set_feedback("请先粘贴凭据内容，或点击「导入凭据文件…」。", "warning")
             paste_edit.setFocus()
             return
         try:
@@ -1126,9 +1248,9 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     def _choose_json_file(_checked: bool = False) -> None:
         chosen, _ = W.QFileDialog.getOpenFileName(
             dlg,
-            "选择本地凭据 JSON 文件",
+            "选择本地账号凭据文件",
             "",
-            "JSON 文件 (*.json);;所有文件 (*)",
+            "凭据文件 (*.json);;所有文件 (*)",
         )
         if not chosen:
             return
@@ -1139,11 +1261,11 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
                 msg_lbl.set_feedback("所选路径不是有效文件。", "error")
                 return
             if file_path.stat().st_size > 1024 * 1024:
-                msg_lbl.set_feedback("凭据文件过大（超过 1 MB），请确认选择了正确的 JSON 文件。", "error")
+                msg_lbl.set_feedback("所选文件过大（超过 1 MB），请确认选择了正确的凭据文件。", "error")
                 return
             content_text = file_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            msg_lbl.set_feedback("读取文件失败：文件不是有效的 UTF-8 编码。", "error")
+            msg_lbl.set_feedback("读取文件失败：文件格式无法识别，请确认选择了正确的凭据文件。", "error")
             return
         except Exception as exc:
             uerr = services.humanize_error(exc)
@@ -1151,38 +1273,39 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             return
         _apply_parsed_auth(content_text.strip())
 
-    choose_file_btn = widgets.button("选择 JSON 文件…", _choose_json_file)
+    choose_file_btn = widgets.button("导入凭据文件…", _choose_json_file)
     choose_file_btn.setObjectName("auth_choose_file_btn")
+    action_row.addWidget(choose_file_btn)
+    action_row.addStretch()
+    c_lay.addLayout(action_row)
+
+    c_lay.addWidget(widgets.label("或粘贴凭据内容自动识别", "muted"))
+    c_lay.addWidget(paste_edit)
 
     parse_row = W.QHBoxLayout()
-    parse_row.addWidget(choose_file_btn)
-    parse_row.addWidget(widgets.button("自动解析", _parse_paste))
+    parse_row.addWidget(widgets.button("自动识别", _parse_paste))
     parse_row.addWidget(widgets.button("清空", lambda _checked=False: paste_edit.clear(), "subtle"))
     parse_row.addStretch()
     c_lay.addLayout(parse_row)
 
-    c_lay.addWidget(widgets.Divider())
-
-    # Unified left-aligned stacked field grid (aligns directly with paste_edit above, P2-14)
-    c_lay.addWidget(widgets.label("Refresh Token", "muted"))
-    c_lay.addWidget(refresh_edit)
-    c_lay.addWidget(widgets.label("API Key", "muted"))
-    c_lay.addWidget(api_key_edit)
-
-    verify_chk = widgets.SwitchCheckBox("保存前在线验证凭据有效性")
+    verify_chk = widgets.SwitchCheckBox("保存前在线检查账号是否有效")
     verify_chk.setChecked(True)
     c_lay.addWidget(verify_chk)
-    c_lay.addWidget(msg_lbl)
+
+    c_lay.addWidget(manual_toggle)
+    c_lay.addWidget(manual_panel)
     c_lay.addStretch()
 
     scroll.setWidget(content)
     body_lay.addWidget(scroll, 1)
+    body_lay.addWidget(msg_lbl)
 
     def _save(_checked: bool = False) -> None:
         _clear_invalid()
         rt = refresh_edit.text().strip()
         ak = api_key_edit.text().strip()
         if not rt or not ak:
+            _set_manual_visible(True)
             if not rt:
                 widgets.set_field_invalid(refresh_edit, True)
             if not ak:
@@ -1191,7 +1314,10 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
                 refresh_edit.setFocus()
             else:
                 api_key_edit.setFocus()
-            msg_lbl.set_feedback("请同时填写 Refresh Token 和 API Key。", "error")
+            msg_lbl.set_feedback(
+                "尚未填入完整凭据：请先导入/自动识别凭据文件，或在上方手动补全两项。",
+                "error",
+            )
             return
         try:
             win.backend.save_auth(rt, ak, verify=verify_chk.isChecked())
@@ -1228,9 +1354,14 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.choose_file_btn = choose_file_btn  # type: ignore[attr-defined]
     dlg.refresh_edit = refresh_edit  # type: ignore[attr-defined]
     dlg.api_key_edit = api_key_edit  # type: ignore[attr-defined]
+    dlg.manual_toggle = manual_toggle  # type: ignore[attr-defined]
+    dlg.manual_panel = manual_panel  # type: ignore[attr-defined]
+    dlg.refresh_toggle_btn = refresh_toggle_btn  # type: ignore[attr-defined]
+    dlg.api_key_toggle_btn = api_key_toggle_btn  # type: ignore[attr-defined]
     dlg.verify_chk = verify_chk  # type: ignore[attr-defined]
     dlg.msg_lbl = msg_lbl  # type: ignore[attr-defined]
     dlg.save_btn = save_btn  # type: ignore[attr-defined]
+    dlg.scroll_area = scroll  # type: ignore[attr-defined]
     return dlg
 
 
@@ -1254,10 +1385,10 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         dlg, "按场次号添加", preset="compact"
     )
 
-    body_lay.addWidget(widgets.label("场次号 / 链接 / GID", "muted"))
+    body_lay.addWidget(widgets.label("节目链接或场次号", "muted"))
     ref_edit = W.QLineEdit()
     ref_edit.setObjectName("add_ep_ref_edit")
-    ref_edit.setPlaceholderText("输入场次号、natslive.jp/episodes/<id> 链接或 GID")
+    ref_edit.setPlaceholderText("粘贴 natslive.jp 节目链接或输入场次号")
     body_lay.addWidget(ref_edit)
 
     form = W.QFormLayout()
@@ -1303,7 +1434,7 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         raw = ref_edit.text().strip()
         if not raw:
             widgets.set_field_invalid(ref_edit, True)
-            msg_lbl.set_feedback("请输入场次号、链接或 GID。", "warning")
+            msg_lbl.set_feedback("请输入节目链接或场次号。", "warning")
             return
         cam_val = str(cam_combo.currentData() or "main")
         cameras = ("main", "secondary") if cam_val == "both" else (cam_val,)

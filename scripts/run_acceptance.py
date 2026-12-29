@@ -1586,6 +1586,7 @@ def _run_desktop_pillar(results: list[ScenarioResult]) -> None:
     probe_code = r"""
 import json, sys, tempfile
 from pathlib import Path
+from PySide6 import QtCore as C
 from PySide6 import QtWidgets as W
 from desktop import dialogs, services, theme, window as win_mod
 
@@ -1613,11 +1614,25 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
     theme.apply_theme(app, "dark")
     win = win_mod.Window(backend, offline=False)
     try:
+        win.show()
+        app.processEvents()
+        expected_tabs = ("schedule", "past", "booked", "library", "notices")
         tab_states = {}
-        for tab in ("schedule", "past", "tasks", "library", "notices"):
+        for tab in expected_tabs:
             win.set_tab(tab)
             app.processEvents()
             tab_states[tab] = {"key": win.key, "tab": win.tab}
+
+        monitor_bar_height = int(win.monitor_bar.height())
+        all_tabs_focusable = (
+            len(win.tab_buttons) == 5
+            and set(win.tab_buttons.keys()) == set(expected_tabs)
+            and all(
+                (btn.focusPolicy() == C.Qt.StrongFocus) and (not btn.autoExclusive())
+                for btn in win.tab_buttons.values()
+            )
+        )
+        qss_cached = theme.build_qss("dark") is theme.build_qss("dark")
 
         loc_ok = backend.resolve_notice_location({"job_id": "a" * 32})
         loc_fallback = backend.resolve_notice_location({"job_id": "b" * 32})
@@ -1627,6 +1642,8 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         dlg.show()
         app.processEvents()
         dlg_height = dlg.height()
+        settings_headers = len(dlg.findChildren(W.QFrame, "dialog_header"))
+        settings_labels = " ".join(lbl.text() for lbl in dlg.findChildren(W.QLabel))
         idx_custom = dlg.proxy_mode_combo.findData("custom")
         dlg.proxy_mode_combo.setCurrentIndex(idx_custom)
         dlg.proxy_url_edit.setText("socks5://alice:UI_SECRET_77@127.0.0.1:1080")
@@ -1642,6 +1659,15 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         dlg.close()
         app.processEvents()
 
+        add_dlg = dialogs.build_add_episode_dialog(win, win)
+        add_headers = len(add_dlg.findChildren(W.QFrame, "dialog_header"))
+        add_text = " ".join(
+            [lbl.text() for lbl in add_dlg.findChildren(W.QLabel)]
+            + [add_dlg.ref_edit.placeholderText()]
+        )
+        add_dlg.close()
+        app.processEvents()
+
         contrast_results = {}
         for mode_name in ("dark", "light"):
             tok = theme.TOKENS[mode_name]
@@ -1655,6 +1681,12 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
 
         print(json.dumps({
             "tabs": tab_states,
+            "monitor_bar_height": monitor_bar_height,
+            "all_tabs_focusable": all_tabs_focusable,
+            "qss_cached": qss_cached,
+            "dialog_headers_count": settings_headers + add_headers,
+            "vod_jargon_in_settings": "VOD" in settings_labels,
+            "gid_jargon_in_add": "GID" in add_text,
             "notice_jump_staging": bool(loc_ok and loc_ok.get("kind") == "staging" and loc_ok.get("file") == cancelled_ts),
             "notice_jump_fallback": bool(loc_fallback and loc_fallback.get("kind") == "output" and loc_fallback.get("file") is None),
             "notice_jump_non_download_none": loc_none is None,
@@ -1677,7 +1709,18 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         )
         _require(rc == 0, f"Desktop offscreen probe exited rc={rc}: {err[:600]}")
         payload = json.loads(out.strip().splitlines()[-1])
-        _require(all(v["key"] == "" for v in payload["tabs"].values()), f"Stale tab key: {payload['tabs']}")
+        expected_tabs = {"schedule", "past", "booked", "library", "notices"}
+        _require(set(payload["tabs"].keys()) == expected_tabs, f"Unexpected tabs payload: {payload['tabs']}")
+        _require(
+            all(v["key"] == "" and v["tab"] == tab for tab, v in payload["tabs"].items()),
+            f"Tab switch mismatch or stale key: {payload['tabs']}",
+        )
+        _require(payload["monitor_bar_height"] <= 36, f"MonitorBar too tall: {payload['monitor_bar_height']}px")
+        _require(payload["all_tabs_focusable"] is True, "Not all 5 nav tabs are Tab-focusable")
+        _require(payload["qss_cached"] is True, "theme.build_qss cache did not hit")
+        _require(payload["dialog_headers_count"] == 0, f"Redundant dialog_header found: {payload['dialog_headers_count']}")
+        _require(payload["vod_jargon_in_settings"] is False, "VOD jargon leaked into Settings dialog")
+        _require(payload["gid_jargon_in_add"] is False, "GID jargon leaked into Add Episode dialog")
         _require(payload["notice_jump_staging"] is True, f"Notice jump staging failed: {payload}")
         _require(payload["notice_jump_fallback"] is True, f"Notice jump fallback failed: {payload}")
         _require(payload["notice_jump_non_download_none"] is True, f"Non-download notice should be None: {payload}")
@@ -1688,7 +1731,8 @@ with tempfile.TemporaryDirectory(prefix="natslive_acc_qt_") as td:
         _require(payload["contrast"]["dark"]["aa_pass"] is True, f"Dark WCAG AA failed: {payload['contrast']}")
         _require(payload["contrast"]["light"]["aa_pass"] is True, f"Light WCAG AA failed: {payload['contrast']}")
         return (
-            f"Offscreen PySide6 GUI tabs, notice jump, proxy rejection, height ({payload['settings_height']}px), "
+            f"Offscreen PySide6 GUI tabs, UX invariants (MonitorBar {payload['monitor_bar_height']}px, "
+            f"0 dialog_header, 5 focusable tabs), notice jump, proxy rejection, height ({payload['settings_height']}px), "
             "and dark/light WCAG AA contrast verified",
             payload,
             [],

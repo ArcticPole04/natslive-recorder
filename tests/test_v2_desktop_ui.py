@@ -63,6 +63,10 @@ class _DummyOrchestrator:
         return list(self._active_views)
 
     def output_dir(self) -> Path:
+        if self._db is not None:
+            raw = str(self._db.get_setting("output_dir") or "").strip()
+            if raw:
+                return Path(raw).resolve()
         return self._out_dir
 
     def book_episode(
@@ -739,7 +743,8 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertIn("4 路", win.monitor_bar.card_pending._sub_lbl.text())
         self.assertEqual(win.monitor_bar.card_error._value_lbl.text(), "1")
         self.assertFalse(win.alert_banner.isHidden())
-        self.assertIn("502", win.alert_banner.summary_text())
+        self.assertIn("服务暂时繁忙", win.alert_banner.summary_text())
+        self.assertNotIn("HTTP 502", win.alert_banner.summary_text())
         self.assertEqual(win.diag_btn.property("alert"), "true")
 
         # Clicking 「录制队列」 opens booked tab with exact same 3 rows.
@@ -944,7 +949,7 @@ class TestV2DesktopUI(unittest.TestCase):
         right = sp.widget(1)
         self.assertGreaterEqual(left.minimumWidth(), 480)
         self.assertGreaterEqual(right.minimumWidth(), 340)
-        self.assertLessEqual(right.maximumWidth(), 560)
+        self.assertLessEqual(right.maximumWidth(), 680)
 
     def test_23_time_column_width_and_size_hint(self) -> None:
         win, _backend = self._make_preview_window()
@@ -998,12 +1003,11 @@ class TestV2DesktopUI(unittest.TestCase):
             dlg.show()
             self.app.processEvents()
 
-            header = dlg.findChild(W.QFrame, "dialog_header")
-            self.assertIsNotNone(header)
-            close_btn = header.findChild(W.QPushButton, "icon_btn")
-            self.assertIsNotNone(close_btn)
-            self.assertFalse(close_btn.isDefault())
-            self.assertFalse(close_btn.autoDefault())
+            # UX-05: No redundant inner dialog_header / second close button.
+            self.assertIsNone(dlg.findChild(W.QFrame, "dialog_header"))
+            if builder is dialogs.build_auth_setup_dialog:
+                dlg.manual_toggle.click()
+                self.app.processEvents()
 
             rejected_calls: list[bool] = []
             dlg.rejected.connect(lambda _c=rejected_calls: _c.append(True))
@@ -1012,7 +1016,7 @@ class TestV2DesktopUI(unittest.TestCase):
                 edit = getattr(dlg, attr)
                 edit.setFocus()
                 self.app.processEvents()
-                # Empty / invalid submit should NOT trigger reject/close via header X
+                # Empty / invalid submit should NOT trigger reject/close
                 if attr == "out_dir_edit":
                     edit.setText("./relative_invalid")
                 elif attr in ("refresh_edit", "api_key_edit", "ref_edit"):
@@ -1061,7 +1065,7 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertEqual(dlg.paste_edit.toPlainText(), "")
         self.assertEqual(dlg.refresh_edit.text(), "rt-secret-1")
         self.assertEqual(dlg.api_key_edit.text(), "ak-secret-1")
-        self.assertIn("下方密文字段", dlg.msg_lbl.text())
+        self.assertIn("已识别并填入凭据", dlg.msg_lbl.text())
 
         # Manual paste + auto-parse clears paste area too
         dlg.refresh_edit.clear()
@@ -1070,14 +1074,14 @@ class TestV2DesktopUI(unittest.TestCase):
             json.dumps({"refresh_token": "rt-secret-2", "api_key": "ak-secret-2"})
         )
         parse_btn = next(
-            b for b in dlg.findChildren(W.QPushButton) if b.text() == "自动解析"
+            b for b in dlg.findChildren(W.QPushButton) if b.text() == "自动识别"
         )
         parse_btn.click()
         self.app.processEvents()
         self.assertEqual(dlg.paste_edit.toPlainText(), "")
         self.assertEqual(dlg.refresh_edit.text(), "rt-secret-2")
         self.assertEqual(dlg.api_key_edit.text(), "ak-secret-2")
-        self.assertIn("下方密文字段", dlg.msg_lbl.text())
+        self.assertIn("已识别并填入凭据", dlg.msg_lbl.text())
 
         # Failed auto-parse must ALSO clear paste_edit so plaintext secrets never linger.
         dlg.paste_edit.setPlainText('{"refresh_token": "ONLY_RT_SECRET_123456"}')
@@ -1339,7 +1343,8 @@ class TestV2DesktopUI(unittest.TestCase):
         win.render()
         self.app.processEvents()
         self.assertFalse(win.alert_banner.isHidden())
-        self.assertIn("503", win.alert_banner.summary_text())
+        self.assertIn("服务暂时繁忙", win.alert_banner.summary_text())
+        self.assertNotIn("HTTP 503", win.alert_banner.summary_text())
 
         # Dismissing displayed 503 hides banner for 503; clearing sync_error resets state
         win.alert_banner._on_dismiss()
@@ -1498,7 +1503,10 @@ class TestV2DesktopUI(unittest.TestCase):
         # SpinBox focus rule compensates padding so 2px ring never clips digits
         qss = theme.build_qss("light")
         self.assertIn("QSpinBox:focus", qss)
-        self.assertIn("padding-left: 11px", qss)
+        self.assertIn("padding: 3px 27px 3px 0px;", qss)
+        self.assertIn("QSpinBox QLineEdit", qss)
+        sp_probe = self._track(widgets.spinbox(1, 8, 2))
+        self.assertEqual(sp_probe.lineEdit().textMargins().left(), 11)
 
         # 3-state theme icons (sun / moon / dark_theme) are all valid non-null SVGs
         win, backend = self._make_preview_window()
@@ -1552,8 +1560,9 @@ class TestV2DesktopUI(unittest.TestCase):
         dlg = dialogs.build_settings_dialog(win, win)
         try:
             label_texts = [lbl.text() for lbl in dlg.findChildren(W.QLabel)]
-            self.assertIn("直播分片并发线程数（1–10）", label_texts)
-            self.assertIn("回放(VOD)下载并发线程数（1–32）", label_texts)
+            self.assertIn("直播下载并发数（1–10）", label_texts)
+            self.assertIn("回放补录下载并发数（1–32）", label_texts)
+            self.assertNotIn("VOD", " ".join(label_texts))
             self.assertEqual(dlg.vod_segment_threads_spin.value(), 16)
             self.assertEqual(dlg.vod_segment_threads_spin.maximum(), 32)
             dlg.vod_segment_threads_spin.setValue(24)
@@ -1712,6 +1721,404 @@ class TestV2DesktopUI(unittest.TestCase):
 
         self.assertEqual(backend.get_all_settings()["proxy_mode"], "none")
         self.assertEqual(backend._current_proxy_config()[0], "none")
+
+    def test_36_wave1_ux05_ux01_single_titlebar_and_auth_dialog_ergonomics(self) -> None:
+        win, _backend, _orch = self._make_online_window()
+        for builder in (
+            dialogs.build_auth_setup_dialog,
+            dialogs.build_settings_dialog,
+            dialogs.build_diagnostics_dialog,
+            dialogs.build_library_dialog,
+            dialogs.build_add_episode_dialog,
+        ):
+            dlg = self._track(builder(win, win))
+            self.assertIsNone(dlg.findChild(W.QFrame, "dialog_header"))
+
+        auth_dlg = self._track(dialogs.build_auth_setup_dialog(win, win))
+        auth_dlg.show()
+        self.app.processEvents()
+        # Manual raw token fields start collapsed; msg_lbl is pinned outside QScrollArea.
+        self.assertTrue(auth_dlg.manual_panel.isHidden())
+        self.assertFalse(auth_dlg.scroll_area.isAncestorOf(auth_dlg.msg_lbl))
+        # Password toggle buttons are >= 24x24 and keyboard focusable.
+        for btn in (auth_dlg.refresh_toggle_btn, auth_dlg.api_key_toggle_btn):
+            self.assertGreaterEqual(btn.width(), 24)
+            self.assertGreaterEqual(btn.height(), 24)
+            self.assertEqual(btn.focusPolicy(), C.Qt.StrongFocus)
+        # Clicking save with empty fields auto-expands manual_panel and shows visible feedback.
+        auth_dlg.save_btn.click()
+        self.app.processEvents()
+        self.assertFalse(auth_dlg.manual_panel.isHidden())
+        self.assertEqual(auth_dlg.msg_lbl.severity(), "error")
+        self.assertTrue(auth_dlg.msg_lbl.isVisible())
+        # Msg label sits strictly inside the dialog viewport (not clipped off bottom).
+        msg_bottom = auth_dlg.msg_lbl.mapTo(auth_dlg, C.QPoint(0, auth_dlg.msg_lbl.height())).y()
+        self.assertLessEqual(msg_bottom, auth_dlg.height())
+        # Password visibility toggle switches echoMode cleanly.
+        self.assertEqual(auth_dlg.refresh_edit.echoMode(), W.QLineEdit.Password)
+        auth_dlg.refresh_toggle_btn.click()
+        self.app.processEvents()
+        self.assertEqual(auth_dlg.refresh_edit.echoMode(), W.QLineEdit.Normal)
+
+    def test_37_wave1_ux02_ux06_empty_states_and_search_clears_stale_inspector(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        win.show()
+        self.app.processEvents()
+        base_snap = backend.snapshot()
+        # 1) Cold-start syncing state never shows false "暂无匹配节目".
+        syncing_snap = dict(
+            base_snap,
+            syncing=True,
+            last_sync_at=None,
+            sync_error="",
+            episodes=[],
+            jobs=[],
+            artifacts=[],
+            notices=[],
+            active_streams=[],
+            follows=[],
+        )
+        with mock.patch.object(backend, "snapshot", return_value=syncing_snap):
+            win.render()
+            self.app.processEvents()
+        self.assertIn("正在获取最新节目表", win.empty_state.text())
+        self.assertNotIn("调整搜索条件", win.empty_state.text())
+        self.assertNotIn("点击左侧任意条目", win.inspector_empty.text())
+
+        # 2) Cold-start unconfigured auth (auth_exists=False) offers "接入账号" primary action,
+        #    while configured auth (auth_exists=True) with empty schedule offers "立即刷新"
+        #    without redundantly invoking backend.auth_status() during render().
+        idle_unauthed_snap = dict(syncing_snap, syncing=False, auth_exists=False)
+        with (
+            mock.patch.object(backend, "snapshot", return_value=idle_unauthed_snap),
+            mock.patch.object(backend, "auth_status", side_effect=AssertionError("redundant auth_status call")),
+        ):
+            win.render()
+            self.app.processEvents()
+        self.assertIn("尚未接入账号", win.empty_state.text())
+        self.assertTrue(win.empty_state._btn.isVisible())
+        self.assertEqual(win.empty_state._btn.text(), "接入账号")
+
+        idle_authed_snap = dict(syncing_snap, syncing=False, auth_exists=True)
+        with (
+            mock.patch.object(backend, "snapshot", return_value=idle_authed_snap),
+            mock.patch.object(backend, "auth_status", side_effect=AssertionError("redundant auth_status call")),
+        ):
+            win.render()
+            self.app.processEvents()
+        self.assertIn("暂未获取到节目表", win.empty_state.text())
+        self.assertTrue(win.empty_state._btn.isVisible())
+        self.assertEqual(win.empty_state._btn.text(), "立即刷新")
+
+        # 3) UX-06: Preview window search with no match clears stale key & inspector, offers "清空筛选".
+        win_prev, _backend_prev = self._make_preview_window()
+        self.assertGreater(win_prev.table.rowCount(), 0)
+        win_prev.table.selectRow(0)
+        self.app.processEvents()
+        self.assertTrue(bool(win_prev.key))
+        self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_content)
+
+        win_prev.search_edit.setText("不存在的艺人XYZ999")
+        self.app.processEvents()
+        self.assertEqual(win_prev.key, "")
+        self.assertIs(win_prev.left_stack.currentWidget(), win_prev.empty_state)
+        self.assertIs(win_prev.inspector_stack.currentWidget(), win_prev.inspector_empty)
+        self.assertFalse(win_prev.follow_btn.isEnabled())
+        self.assertFalse(win_prev.unfollow_btn.isEnabled())
+        self.assertNotIn("点击左侧任意条目", win_prev.inspector_empty.text())
+        self.assertEqual(win_prev.empty_state._btn.text(), "清空筛选")
+        # Clicking "清空筛选" restores rows cleanly.
+        win_prev.empty_state._btn.click()
+        self.app.processEvents()
+        self.assertEqual(win_prev.search_edit.text(), "")
+        self.assertIs(win_prev.left_stack.currentWidget(), win_prev.table)
+
+        # 4) Combined empty follows + active search: clicking "查看全部节目" clears BOTH filters in one click.
+        _backend_prev.update_settings({"follows": []})
+        win_prev.search_edit.setText("不存在的艺人XYZ999")
+        win_prev.only_follows_chk.setChecked(True)
+        self.app.processEvents()
+        self.assertIn("尚未关注任何出演者", win_prev.empty_state.text())
+        self.assertEqual(win_prev.empty_state._btn.text(), "查看全部节目")
+        win_prev.empty_state._btn.click()
+        self.app.processEvents()
+        self.assertFalse(win_prev.only_follows_chk.isChecked())
+        self.assertEqual(win_prev.search_edit.text(), "")
+        self.assertIs(win_prev.left_stack.currentWidget(), win_prev.table)
+        self.assertGreater(win_prev.table.rowCount(), 0)
+
+    def test_38_wave2_ux08_ux04_ux09_ux10_ux13_layout_and_table_polish(self) -> None:
+        win, backend = self._make_preview_window()
+        win.show()
+        self.app.processEvents()
+
+        # UX-08: Single-line status strip only (<= 36px, no 4 big cards), capped search box
+        self.assertLessEqual(win.monitor_bar.height(), 36)
+        self.assertEqual(win.monitor_bar.objectName(), "status_strip")
+        self.assertLessEqual(win.search_edit.maximumWidth(), 520)
+
+        # UX-04: Status column widened to >= 152px and StatusBadgeDelegate provides sizeHint
+        self.assertGreaterEqual(win.table.columnWidth(2), 152)
+        del_col2 = win.table.itemDelegateForColumn(2)
+        self.assertIsInstance(del_col2, widgets.StatusBadgeDelegate)
+        idx0 = win.table.model().index(0, 2)
+        opt = W.QStyleOptionViewItem()
+        self.assertGreaterEqual(del_col2.sizeHint(opt, idx0).width(), 152)
+
+        # UX-09: Full-row hover tracking enabled on table viewport
+        self.assertTrue(win.table.hasMouseTracking())
+        self.assertTrue(win.table.viewport().hasMouseTracking())
+        win._set_hovered_row(0)
+        self.assertEqual(win.table.property("_hovered_row"), 0)
+        win._set_hovered_row(-1)
+        self.assertEqual(win.table.property("_hovered_row"), -1)
+
+        # UX-10 + UX-13: Sticky inspector header outside scroll, with follow/unfollow inside header
+        self.assertFalse(win.inspector_scroll.isAncestorOf(win.inspector_header))
+        self.assertTrue(win.inspector_header.isAncestorOf(win.title_lbl))
+        self.assertTrue(win.inspector_header.isAncestorOf(win.follow_btn))
+        self.assertTrue(win.inspector_header.isAncestorOf(win.unfollow_btn))
+
+        # UX-04: Notice timestamp column renders without pill truncation
+        win.set_tab("notices")
+        self.app.processEvents()
+        self.assertGreaterEqual(win.table.columnWidth(2), 152)
+
+    def test_39_wave2_ux03_ux10_ux11_ux12_close_policy_geometry_and_dialogs(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        win.show()
+        self.app.processEvents()
+
+        # UX-10: Persist & restore window_state clamped safely
+        win.resize(1020, 680)
+        win._save_window_state()
+        saved_ws = backend.get_setting("window_state")
+        self.assertIsInstance(saved_ws, dict)
+        self.assertEqual(saved_ws["width"], 1020)
+        self.assertEqual(saved_ws["height"], 680)
+
+        # UX-03: close_action='ask' opens close_confirm_dialog; tray choice + remember persists 'tray'
+        fake_tray = mock.MagicMock()
+        fake_tray.isVisible.return_value = True
+        win.tray = fake_tray
+
+        orig_exec = W.QDialog.exec
+
+        def _choose_tray_remember(dlg_self):
+            dlg_self.remember_chk.setChecked(True)
+            C.QTimer.singleShot(0, dlg_self.tray_btn.click)
+            return orig_exec(dlg_self)
+
+        with mock.patch.object(W.QDialog, "exec", _choose_tray_remember):
+            win.close()
+            self.app.processEvents()
+        self.assertEqual(backend.get_setting("close_action"), "tray")
+        self.assertTrue(win.isHidden())
+        fake_tray.showMessage.assert_called_once()
+
+        # UX-03: close_action='quit' exits cleanly without prompt
+        backend.update_settings({"close_action": "quit"})
+        win.show()
+        self.app.processEvents()
+        with mock.patch.object(W.QApplication, "quit") as quit_mock:
+            win.close()
+            self.app.processEvents()
+            quit_mock.assert_called_once()
+
+        # UX-10 + UX-11: Relaunched window restores saved size & multi-monitor secondary coordinates
+        fake_primary = mock.MagicMock()
+        fake_primary.availableGeometry.return_value = C.QRect(0, 0, 1920, 1080)
+        fake_secondary = mock.MagicMock()
+        fake_secondary.availableGeometry.return_value = C.QRect(-1920, 0, 1920, 1080)
+        seed_backend = services.DesktopBackend(
+            self.data_dir,
+            offline=False,
+            repo_root=REPO_ROOT,
+            source=_DummySource(),  # type: ignore[arg-type]
+            orchestrator=_DummyOrchestrator(self.out_dir),  # type: ignore[arg-type]
+        )
+        try:
+            seed_backend.update_settings(
+                {"window_state": {"x": -1800, "y": 100, "width": 1020, "height": 680, "maximized": False}}
+            )
+        finally:
+            seed_backend.shutdown()
+        with (
+            mock.patch.object(G.QGuiApplication, "screenAt", return_value=fake_secondary),
+            mock.patch.object(G.QGuiApplication, "screens", return_value=[fake_primary, fake_secondary]),
+            mock.patch.object(G.QGuiApplication, "primaryScreen", return_value=fake_primary),
+            mock.patch.object(win_mod.Window, "screen", return_value=fake_primary),
+        ):
+            win2, backend2, _orch2 = self._make_online_window()
+        self.assertEqual(win2.width(), 1020)
+        self.assertEqual(win2.height(), 680)
+        self.assertEqual(win2.x(), -1800)
+        self.assertEqual(win2.y(), 100)
+        s_dlg = self._track(dialogs.build_settings_dialog(win2, win2))
+        self.assertEqual(s_dlg.close_action_combo.currentData(), "quit")
+        self.assertTrue(s_dlg.pages.widget(2).isAncestorOf(s_dlg.segment_threads_spin))
+        self.assertTrue(s_dlg.pages.widget(2).isAncestorOf(s_dlg.vod_segment_threads_spin))
+        self.assertFalse(s_dlg.pages.widget(1).isAncestorOf(s_dlg.segment_threads_spin))
+
+        # UX-11: Add Episode dialog & INVALID_REF suggestion hide raw GID jargon
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win2, win2))
+        add_labels = " ".join(lbl.text() for lbl in add_dlg.findChildren(W.QLabel))
+        self.assertNotIn("GID", add_labels)
+        self.assertNotIn("GID", add_dlg.ref_edit.placeholderText())
+        u_invalid = services.humanize_error(ValueError("invalid episode reference"))
+        self.assertNotIn("GID", u_invalid.summary)
+        self.assertNotIn("GID", u_invalid.suggestion)
+
+        # UX-11: Library dialog rejects regular file / nonexistent dir, accepts valid dir, and uses tooltip
+        lib_dlg = self._track(dialogs.build_library_dialog(win2, win2))
+        orig_out = Path(str(backend2.get_setting("output_dir"))).resolve()
+        not_a_dir = self.tmp_path / "plain_file.txt"
+        not_a_dir.write_text("x", encoding="utf-8")
+        missing_dir = self.tmp_path / "does_not_exist_dir"
+        for bad_target in (not_a_dir, missing_dir):
+            with (
+                mock.patch.object(W.QFileDialog, "getExistingDirectory", return_value=str(bad_target)),
+                mock.patch.object(dialogs, "_warn") as warn_mock,
+            ):
+                lib_dlg.change_dir_btn.click()
+                self.app.processEvents()
+                warn_mock.assert_called_once()
+            self.assertEqual(Path(str(backend2.get_setting("output_dir"))).resolve(), orig_out)
+
+        new_out = (
+            self.tmp_path
+            / "new_library_out"
+            / "very_long_series_archive_directory_segment_alpha"
+            / "nested_season_2026_recordings_subpath_beta"
+        )
+        new_out.mkdir(parents=True)
+        lib_dlg.show()
+        self.app.processEvents()
+        with mock.patch.object(
+            W.QFileDialog, "getExistingDirectory", return_value=str(new_out)
+        ):
+            lib_dlg.change_dir_btn.click()
+            self.app.processEvents()
+        self.assertEqual(Path(str(backend2.get_setting("output_dir"))).resolve(), new_out.resolve())
+        self.assertEqual(Path(lib_dlg.dir_lbl.toolTip()).resolve(), new_out.resolve())
+        self.assertFalse(lib_dlg.dir_lbl.wordWrap())
+        self.assertTrue(lib_dlg.dir_lbl.text().startswith("成片保存目录："))
+        self.assertLessEqual(
+            lib_dlg.dir_lbl.fontMetrics().horizontalAdvance(lib_dlg.dir_lbl.text()),
+            lib_dlg.dir_lbl.contentsRect().width(),
+        )
+        lib_dlg.resize(640, 500)
+        self.app.processEvents()
+        self.assertLessEqual(
+            lib_dlg.dir_lbl.fontMetrics().horizontalAdvance(lib_dlg.dir_lbl.text()),
+            lib_dlg.dir_lbl.contentsRect().width(),
+        )
+
+        # UX-12: sync_window_titlebar is safe on offscreen without raising
+        self.assertFalse(theme.sync_window_titlebar(win2, "dark"))
+
+    def test_40_wave3_ux07_ux13_ux14_perf_alignment_keyboard_and_icons(self) -> None:
+        from desktop import icons as icons_mod
+
+        # UX-07: QSS & palette caching + vendored chevron_up SVGs
+        theme.clear_cache()
+        qss_dark_1 = theme.build_qss("dark")
+        qss_dark_2 = theme.build_qss("dark")
+        self.assertIs(qss_dark_1, qss_dark_2)
+        self.assertIn("chevron_up_dark.svg", qss_dark_1)
+        qss_light = theme.build_qss("light")
+        self.assertIn("chevron_up_light.svg", qss_light)
+
+        # UX-13: filter_chip spacing: 0px and QSpinBox nested QLineEdit reset
+        self.assertRegex(qss_light, r"QCheckBox#filter_chip\s*\{[^}]*spacing:\s*0px;")
+        self.assertRegex(qss_light, r"QSpinBox\s+QLineEdit\s*\{[^}]*border:\s*none;[^}]*padding:\s*0px;")
+
+        # UX-07: Deferred init does not run refresh_schedule_async synchronously during __init__,
+        # runs once after event loop tick, and aborts cleanly if closed before tick.
+        with mock.patch.object(
+            services.DesktopBackend, "refresh_schedule_async", return_value=True
+        ) as sync_mock:
+            win_fast, _b_fast, _o_fast = self._make_online_window()
+            self.assertEqual(sync_mock.call_count, 0)
+            self.assertIn("正在获取最新节目表", win_fast.empty_state._title_lbl.text())
+            win_fast.shutdown_backend()
+            self.app.processEvents()
+            self.assertEqual(sync_mock.call_count, 0)
+
+        with mock.patch.object(
+            services.DesktopBackend, "refresh_schedule_async", return_value=True
+        ) as sync_mock:
+            win, _backend, _orch = self._make_online_window()
+            self.assertEqual(sync_mock.call_count, 0)
+            win.show()
+            self.app.processEvents()
+            self.assertEqual(sync_mock.call_count, 1)
+
+        # UX-14: All 5 nav tabs are non-exclusive & StrongFocus (Tab-reachable), with Ctrl+1..5 shortcuts
+        ordered_tabs = ("schedule", "past", "booked", "library", "notices")
+        for idx, tab_key in enumerate(ordered_tabs, start=1):
+            btn = win.tab_buttons[tab_key]
+            self.assertFalse(btn.autoExclusive())
+            self.assertEqual(btn.focusPolicy(), C.Qt.StrongFocus)
+            self.assertIn(f"Ctrl+{idx}", btn.toolTip())
+
+        # Clicking the already-active tab keeps it checked
+        win.tab_buttons["schedule"].click()
+        self.app.processEvents()
+        self.assertTrue(win.tab_buttons["schedule"].isChecked())
+
+        # Shortcuts Ctrl+1..5 switch tabs and keep exactly 1 checked
+        self.assertEqual(len(win._tab_shortcuts), 5)
+        for sc, expected_tab in zip(win._tab_shortcuts, ordered_tabs, strict=True):
+            sc.activated.emit()
+            self.app.processEvents()
+            self.assertEqual(win.tab, expected_tab)
+            checked = [k for k, b in win.tab_buttons.items() if b.isChecked()]
+            self.assertEqual(checked, [expected_tab])
+
+        # UX-13 + UX-14: Settings nav tabs non-exclusive/StrongFocus & out_dir_edit cursor at start with tooltip
+        s_dlg = self._track(dialogs.build_settings_dialog(win, win))
+        s_dlg.show()
+        self.app.processEvents()
+        nav_btns = [b for b in s_dlg.findChildren(W.QPushButton) if b.objectName() == "nav_item"]
+        self.assertEqual(len(nav_btns), 4)
+        for b in nav_btns:
+            self.assertFalse(b.autoExclusive())
+            self.assertEqual(b.focusPolicy(), C.Qt.StrongFocus)
+        self.assertEqual(s_dlg.out_dir_edit.cursorPosition(), 0)
+        self.assertEqual(s_dlg.out_dir_edit.toolTip(), s_dlg.out_dir_edit.text().strip())
+        self.assertEqual(s_dlg.max_concurrent_spin.lineEdit().textMargins().left(), 11)
+        s_dlg.pages.setCurrentIndex(1)
+        self.app.processEvents()
+
+        def _first_ink_x(widget: W.QWidget) -> int:
+            img = widget.grab().toImage().convertToFormat(G.QImage.Format_RGB32)
+            xs = [
+                x
+                for y in range(6, img.height() - 6)
+                for x in range(3, img.width() - 30)
+                if (img.pixelColor(x, y).red() + img.pixelColor(x, y).green() + img.pixelColor(x, y).blue()) < 500
+            ]
+            return min(xs) if xs else -1
+
+        combo_x = _first_ink_x(s_dlg.quality_combo)
+        spin_x = _first_ink_x(s_dlg.max_concurrent_spin)
+        self.assertGreater(combo_x, 0)
+        self.assertLessEqual(abs(combo_x - spin_x), 2)
+
+        # UX-14: Dynamic DPR pixmap scaling (1.5x -> 24x24px) & distinct Normal vs Disabled icon pixmaps
+        icons_mod.clear_cache()
+        pm_150 = icons_mod.pixmap("wrench", 16, color="text-primary", mode="light", scale=1.5)
+        self.assertEqual(pm_150.width(), 24)
+        self.assertEqual(pm_150.height(), 24)
+        self.assertAlmostEqual(pm_150.devicePixelRatio(), 1.5, places=2)
+
+        ic = icons_mod.icon("wrench", 16, color="text-primary", mode="light", scale=1.5)
+        img_normal = ic.pixmap(16, 16, G.QIcon.Mode.Normal).toImage()
+        img_disabled = ic.pixmap(16, 16, G.QIcon.Mode.Disabled).toImage()
+        self.assertFalse(img_normal.isNull())
+        self.assertFalse(img_disabled.isNull())
+        self.assertNotEqual(img_normal.constBits().tobytes(), img_disabled.constBits().tobytes())
 
 
 if __name__ == "__main__":

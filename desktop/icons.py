@@ -14,7 +14,7 @@ ICONS_DIR = Path(__file__).resolve().parent / "assets" / "icons"
 
 _RAW_CACHE: dict[str, str] = {}
 _PIXMAP_CACHE: dict[tuple[str, str, int, int], G.QPixmap] = {}
-_ICON_CACHE: dict[tuple[str, str, int], G.QIcon] = {}
+_ICON_CACHE: dict[tuple[str, str, str, int, int], G.QIcon] = {}
 _RENDERER_CACHE: dict[tuple[str, str], S.QSvgRenderer] = {}
 
 
@@ -22,6 +22,20 @@ def clear_cache() -> None:
     _PIXMAP_CACHE.clear()
     _ICON_CACHE.clear()
     _RENDERER_CACHE.clear()
+
+
+def _effective_dpr(scale: float | None = None) -> float:
+    if scale is not None:
+        return max(1.0, min(4.0, float(scale)))
+    app = G.QGuiApplication.instance()
+    dpr = 1.0
+    if app is not None:
+        scr = app.primaryScreen()
+        if scr is not None:
+            dpr = float(scr.devicePixelRatio())
+        else:
+            dpr = float(app.devicePixelRatio())
+    return max(1.0, min(4.0, dpr))
 
 
 def _raw_svg(name: str) -> str:
@@ -67,16 +81,19 @@ def pixmap(
     *,
     color: str | None = None,
     mode: str | None = None,
-    scale: int = 2,
+    scale: float | None = None,
 ) -> G.QPixmap:
     hex_color = _resolve_color(color, mode)
-    key = (name, hex_color, size, scale)
+    dpr = _effective_dpr(scale)
+    dpr_key = int(round(dpr * 100))
+    key = (name, hex_color, size, dpr_key)
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None:
         return cached
-    pm = G.QPixmap(size * scale, size * scale)
+    px = max(1, int(round(size * dpr)))
+    pm = G.QPixmap(px, px)
     pm.fill(C.Qt.transparent)
-    pm.setDevicePixelRatio(float(scale))
+    pm.setDevicePixelRatio(dpr)
     renderer = _renderer(name, hex_color)
     if renderer is not None:
         painter = G.QPainter(pm)
@@ -93,14 +110,28 @@ def icon(
     *,
     color: str | None = None,
     mode: str | None = None,
+    scale: float | None = None,
 ) -> G.QIcon:
-    hex_color = _resolve_color(color, mode)
-    key = (name, hex_color, size)
+    resolved_mode = theme.resolve_mode(mode or theme.current_mode())
+    hex_color = _resolve_color(color, resolved_mode)
+    disabled_hex = theme.token(resolved_mode, "text-disabled")
+    dpr = _effective_dpr(scale)
+    dpr_key = int(round(dpr * 100))
+    key = (name, hex_color, disabled_hex, size, dpr_key)
     cached = _ICON_CACHE.get(key)
     if cached is not None:
         return cached
     ic = G.QIcon()
-    ic.addPixmap(pixmap(name, size, color=hex_color, mode=mode, scale=2))
+    ic.addPixmap(
+        pixmap(name, size, color=hex_color, mode=resolved_mode, scale=dpr),
+        G.QIcon.Mode.Normal,
+        G.QIcon.State.Off,
+    )
+    ic.addPixmap(
+        pixmap(name, size, color=disabled_hex, mode=resolved_mode, scale=dpr),
+        G.QIcon.Mode.Disabled,
+        G.QIcon.State.Off,
+    )
     _ICON_CACHE[key] = ic
     return ic
 

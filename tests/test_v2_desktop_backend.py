@@ -583,7 +583,7 @@ class DesktopBackendTests(unittest.TestCase):
                 notices = snap["notices"]
                 self.assertEqual(len(notices), 1)
                 self.assertEqual(notices[0]["title"], "刷新节目表失败")
-                self.assertIn("HTTP 400", notices[0]["body"])
+                self.assertIn("请求暂未被服务接受", notices[0]["body"])
                 self.assertIn("HTTP_400", notices[0]["body"])
 
                 # Second identical error should not duplicate unread notice.
@@ -607,7 +607,9 @@ class DesktopBackendTests(unittest.TestCase):
 
         u_http = humanize_error("HTTP 502 upstream gateway error")
         self.assertEqual(u_http.code, "HTTP_502")
-        self.assertIn("502", u_http.summary)
+        self.assertIn("服务暂时繁忙", u_http.summary)
+        self.assertNotIn("HTTP 502", u_http.summary)
+        self.assertIn("502", u_http.detail)
 
         u_ref = humanize_error(ValueError("invalid episode reference"))
         self.assertEqual(u_ref.code, "INVALID_REF")

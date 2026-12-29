@@ -11,6 +11,8 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
+from . import windows
+
 THEME_PREFERENCES = ("system", "light", "dark")
 
 FONT_SANS = (
@@ -189,6 +191,14 @@ def off_system_change(cb: Callable[[str], None]) -> None:
 
 
 _CHEVRON_CACHE: dict[tuple[str, str], str] = {}
+_QSS_CACHE: dict[str, str] = {}
+_PALETTE_CACHE: dict[str, G.QPalette] = {}
+
+
+def clear_cache() -> None:
+    _CHEVRON_CACHE.clear()
+    _QSS_CACHE.clear()
+    _PALETTE_CACHE.clear()
 
 
 def _chevron_url(direction: str, mode: str) -> str:
@@ -197,12 +207,12 @@ def _chevron_url(direction: str, mode: str) -> str:
     if cached and Path(cached).is_file():
         return cached
     icons_dir = Path(__file__).resolve().parent / "assets" / "icons"
+    vendored = icons_dir / f"chevron_{direction}_{mode}.svg"
+    if vendored.is_file():
+        url = vendored.as_posix()
+        _CHEVRON_CACHE[cache_key] = url
+        return url
     if direction == "down":
-        path = icons_dir / f"chevron_down_{mode}.svg"
-        if path.is_file():
-            url = path.as_posix()
-            _CHEVRON_CACHE[cache_key] = url
-            return url
         return ""
     src = icons_dir / f"chevron_{direction}.svg"
     if not src.is_file():
@@ -233,6 +243,9 @@ def _chevron_url(direction: str, mode: str) -> str:
 
 def build_qss(mode: str) -> str:
     resolved = resolve_mode(mode)
+    cached = _QSS_CACHE.get(resolved)
+    if cached is not None:
+        return cached
     t = TOKENS[resolved]
     r_ctrl = RADIUS["control"]
     r_card = RADIUS["card"]
@@ -255,7 +268,7 @@ def build_qss(mode: str) -> str:
         else 'QSpinBox::down-arrow { width: 8px; height: 8px; }'
     )
 
-    return f"""
+    qss = f"""
 QWidget {{
     font-family: {FONT_SANS};
     font-size: 13px;
@@ -374,13 +387,31 @@ QFrame#advanced_panel {{
     border: 1px solid {t["stroke-subtle"]};
     border-radius: {r_ctrl}px;
 }}
+QFrame#inspector_header {{
+    background: {t["bg-layer"]};
+    border-bottom: 1px solid {t["stroke-subtle"]};
+}}
 QFrame#inspector_actions {{
     background: {t["bg-layer"]};
     border-top: 1px solid {t["stroke-subtle"]};
 }}
-QFrame#dialog_header {{
+QFrame#status_strip {{
     background: {t["bg-layer"]};
-    border-bottom: 1px solid {t["stroke-subtle"]};
+    border: 1px solid {t["stroke-subtle"]};
+    border-radius: {r_ctrl}px;
+}}
+QFrame#status_chip {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {r_ctrl}px;
+}}
+QFrame#status_chip:hover {{
+    background: {t["bg-control-hover"]};
+    border-color: {t["stroke-default"]};
+}}
+QFrame#status_chip[danger="true"] {{
+    background: {t["st-danger-tint"]};
+    border-color: {t["st-danger"]};
 }}
 QFrame#dialog_footer {{
     background: {t["bg-layer-alt"]};
@@ -642,7 +673,7 @@ QPushButton#nav_item:checked {{
     font-weight: 600;
 }}
 
-QPushButton#icon_btn {{
+QPushButton#icon_btn, QToolButton#icon_btn {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: {r_ctrl}px;
@@ -650,10 +681,13 @@ QPushButton#icon_btn {{
     min-height: 20px;
     min-width: 20px;
 }}
-QPushButton#icon_btn:hover {{
+QPushButton#icon_btn:hover, QToolButton#icon_btn:hover {{
     background: {t["bg-control-hover"]};
 }}
-QPushButton#icon_btn:disabled {{
+QPushButton#icon_btn:focus, QToolButton#icon_btn:focus {{
+    border: 1px solid {t["brand"]};
+}}
+QPushButton#icon_btn:disabled, QToolButton#icon_btn:disabled {{
     background: transparent;
     color: {t["text-disabled"]};
 }}
@@ -693,12 +727,17 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
     border-color: {t["stroke-subtle"]};
 }}
 QSpinBox {{
-    padding-left: 12px;
-    padding-right: 28px;
+    padding: 4px 28px 4px 0px;
 }}
 QSpinBox:focus {{
-    padding-left: 11px;
-    padding-right: 27px;
+    padding: 3px 27px 3px 0px;
+}}
+QSpinBox QLineEdit {{
+    border: none;
+    background: transparent;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
 }}
 QSpinBox::up-button {{
     subcontrol-origin: border;
@@ -753,6 +792,7 @@ QCheckBox:disabled {{
     color: {t["text-disabled"]};
 }}
 QCheckBox#filter_chip {{
+    spacing: 0px;
     border: 1px solid {t["stroke-default"]};
     background: {t["bg-control"]};
     color: {t["text-secondary"]};
@@ -922,10 +962,16 @@ QToolTip {{
     font-size: 12px;
 }}
 """
+    _QSS_CACHE[resolved] = qss
+    return qss
 
 
 def _build_palette(mode: str) -> G.QPalette:
-    t = TOKENS[resolve_mode(mode)]
+    resolved = resolve_mode(mode)
+    cached = _PALETTE_CACHE.get(resolved)
+    if cached is not None:
+        return G.QPalette(cached)
+    t = TOKENS[resolved]
     pal = G.QPalette()
     pal.setColor(G.QPalette.Window, G.QColor(t["bg-canvas"]))
     pal.setColor(G.QPalette.WindowText, G.QColor(t["text-primary"]))
@@ -942,7 +988,25 @@ def _build_palette(mode: str) -> G.QPalette:
     pal.setColor(G.QPalette.Disabled, G.QPalette.Text, G.QColor(t["text-disabled"]))
     pal.setColor(G.QPalette.Disabled, G.QPalette.ButtonText, G.QColor(t["text-disabled"]))
     pal.setColor(G.QPalette.Disabled, G.QPalette.WindowText, G.QColor(t["text-disabled"]))
-    return pal
+    _PALETTE_CACHE[resolved] = pal
+    return G.QPalette(pal)
+
+
+def sync_window_titlebar(widget: W.QWidget | None, mode: str | None = None) -> bool:
+    """Sync Win11 native title bar dark/light chrome for a top-level widget."""
+    if widget is None or os.name != "nt":
+        return False
+    try:
+        app = G.QGuiApplication.instance()
+        if app is not None and app.platformName().lower() == "offscreen":
+            return False
+        if not widget.isWindow():
+            return False
+        hwnd = int(widget.winId())
+    except Exception:
+        return False
+    resolved = resolve_mode(mode or _ACTIVE_MODE)
+    return windows.apply_window_dark_titlebar(hwnd, resolved == "dark")
 
 
 def apply_theme(app: W.QApplication | None, mode: str) -> str:
@@ -958,6 +1022,10 @@ def apply_theme(app: W.QApplication | None, mode: str) -> str:
         set_stylesheet = getattr(app, "setStyleSheet", None)
         if callable(set_stylesheet):
             set_stylesheet(build_qss(resolved))
+        top_levels = getattr(app, "topLevelWidgets", None)
+        if callable(top_levels):
+            for w in top_levels():
+                sync_window_titlebar(w, resolved)
     return resolved
 
 

@@ -36,6 +36,7 @@ SCHEMA_VERSION = 1
 DB_FILENAME = "app.sqlite"
 VALID_CONTAINERS = frozenset({"mp4", "ts"})
 VALID_THEMES = frozenset({"system", "light", "dark"})
+VALID_CLOSE_ACTIONS = frozenset({"ask", "tray", "quit"})
 VALID_JOB_STATES = frozenset({
     "BOOKED",
     "RUNNING",
@@ -93,6 +94,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "auto_vod_heal": True,
     "keep_live_after_vod_heal": False,
     "ui_theme": "system",
+    "close_action": "ask",
+    "window_state": {},
     "stay_awake": False,
     "follows": [],
     "starred_eids": [],
@@ -332,6 +335,34 @@ def validate_setting(key: str, value: object) -> object:
         if cleaned not in VALID_THEMES:
             raise ValueError(f"invalid ui_theme: {value!r}")
         return cleaned
+    if key == "close_action":
+        if not isinstance(value, str):
+            raise ValueError("close_action must be a string")
+        cleaned = value.strip().lower()
+        if cleaned not in VALID_CLOSE_ACTIONS:
+            raise ValueError(f"invalid close_action: {value!r}")
+        return cleaned
+    if key == "window_state":
+        if not isinstance(value, dict):
+            raise ValueError("window_state must be a dict")
+        allowed_keys = {"x", "y", "width", "height", "maximized", "splitter_sizes"}
+        out_ws: dict[str, object] = {}
+        for wk, wv in value.items():
+            if wk not in allowed_keys:
+                raise ValueError(f"unknown window_state field: {wk!r}")
+            if wk == "maximized":
+                if type(wv) is not bool:
+                    raise ValueError("window_state.maximized must be a bool")
+                out_ws[wk] = wv
+            elif wk == "splitter_sizes":
+                if not isinstance(wv, list) or len(wv) != 2:
+                    raise ValueError("window_state.splitter_sizes must be a 2-int list")
+                out_ws[wk] = [_validate_strict_int("splitter_size", item, 100, 10000) for item in wv]
+            elif wk in ("width", "height"):
+                out_ws[wk] = _validate_strict_int(f"window_state.{wk}", wv, 300, 10000)
+            else:
+                out_ws[wk] = _validate_strict_int(f"window_state.{wk}", wv, -10000, 20000)
+        return out_ws
     if key == "proxy_mode":
         if not isinstance(value, str):
             raise ValueError("proxy_mode must be a string")
@@ -648,12 +679,16 @@ class AppDB:
             return default
         if key in DEFAULT_SETTINGS:
             val = DEFAULT_SETTINGS[key]
-            return list(val) if isinstance(val, list) else val
+            if isinstance(val, list):
+                return list(val)
+            if isinstance(val, dict):
+                return dict(val)
+            return val
         return None
 
     def get_all_settings(self) -> dict[str, object]:
         result: dict[str, object] = {
-            k: (list(v) if isinstance(v, list) else v)
+            k: (list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
             for k, v in DEFAULT_SETTINGS.items()
         }
         with self.connection() as db:

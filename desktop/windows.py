@@ -108,3 +108,24 @@ class Power:
 
     def close(self) -> None:
         self.apply(False, None)
+
+
+def apply_window_dark_titlebar(hwnd: int, dark: bool) -> bool:
+    """Sync Windows 10/11 native title bar dark mode via DwmSetWindowAttribute."""
+    if sys.platform != "win32" or not isinstance(hwnd, int) or hwnd <= 0:
+        return False
+    try:
+        dwmapi = ct.windll.dwmapi
+        val = ct.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903)
+            hr = dwmapi.DwmSetWindowAttribute(
+                ct.c_void_p(hwnd),
+                ct.c_uint(attr),
+                ct.byref(val),
+                ct.sizeof(val),
+            )
+            if hr == 0:
+                return True
+    except Exception:
+        return False
+    return False

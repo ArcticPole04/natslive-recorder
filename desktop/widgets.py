@@ -124,6 +124,7 @@ def paint_status_pill(
     height: int = 22,
     align_left: bool = True,
     mode: str | None = None,
+    selected: bool = False,
 ) -> None:
     if not text:
         return
@@ -162,7 +163,12 @@ def paint_status_pill(
     y = rect.top() + (rect.height() - pill_h) // 2
     pill_rect = C.QRectF(x, y, pill_w, pill_h)
 
-    painter.setPen(C.Qt.NoPen)
+    if selected:
+        border_col = G.QColor(fg)
+        border_col.setAlpha(115)
+        painter.setPen(G.QPen(border_col, 1.0))
+    else:
+        painter.setPen(C.Qt.NoPen)
     painter.setBrush(bg)
     painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
 
@@ -170,6 +176,7 @@ def paint_status_pill(
     cy = y + pill_h / 2.0
     if spec.dot:
         dot_color = G.QColor(theme.token(m, spec.dot_token or spec.fg_token))
+        painter.setPen(C.Qt.NoPen)
         painter.setBrush(dot_color)
         painter.drawEllipse(C.QRectF(cx, cy - dot_size / 2.0, dot_size, dot_size))
         cx += dot_size + gap + 1
@@ -187,12 +194,17 @@ def paint_status_pill(
 def _paint_row_bg(
     painter: G.QPainter,
     option: W.QStyleOptionViewItem,
+    index: C.QModelIndex | None = None,
     *,
     draw_left_bar: bool = False,
 ) -> None:
     m = theme.current_mode()
     selected = bool(option.state & W.QStyle.State_Selected)
     hovered = bool(option.state & W.QStyle.State_MouseOver)
+    if not hovered and index is not None and option.widget is not None:
+        hovered_row = option.widget.property("_hovered_row")
+        if isinstance(hovered_row, int) and hovered_row == index.row():
+            hovered = True
     if selected:
         bg = G.QColor(theme.token(m, "bg-selected"))
     elif hovered:
@@ -243,11 +255,12 @@ class TimeOrReadDelegate(W.QStyledItemDelegate):
         option: W.QStyleOptionViewItem,
         index: C.QModelIndex,
     ) -> None:
-        _paint_row_bg(painter, option, draw_left_bar=True)
+        _paint_row_bg(painter, option, index, draw_left_bar=True)
         text = str(index.data(C.Qt.DisplayRole) or "")
         if text in ("未读", "已读"):
             inner = option.rect.adjusted(10, 0, -6, 0)
-            paint_status_pill(painter, inner, text, height=22, align_left=True)
+            selected = bool(option.state & W.QStyle.State_Selected)
+            paint_status_pill(painter, inner, text, height=22, align_left=True, selected=selected)
             return
         m = theme.current_mode()
         painter.save()
@@ -277,7 +290,7 @@ class EpisodeDelegate(W.QStyledItemDelegate):
         option: W.QStyleOptionViewItem,
         index: C.QModelIndex,
     ) -> None:
-        _paint_row_bg(painter, option, draw_left_bar=False)
+        _paint_row_bg(painter, option, index, draw_left_bar=False)
         raw = str(index.data(C.Qt.DisplayRole) or "")
         important = bool(index.data(C.Qt.UserRole + 1))
         show_star = index.data(C.Qt.UserRole + 3) is not False
@@ -337,10 +350,28 @@ class EpisodeDelegate(W.QStyledItemDelegate):
 
 
 class StatusBadgeDelegate(W.QStyledItemDelegate):
-    """Column 2: semantic status pill badge (or action link on Notices tab).
+    """Column 2: semantic status pill badge, right-aligned timestamp, or action link."""
 
-    Strictly read-only over item.text() to preserve test contracts.
-    """
+    def sizeHint(
+        self,
+        option: W.QStyleOptionViewItem,
+        index: C.QModelIndex,
+    ) -> C.QSize:
+        text = str(index.data(C.Qt.DisplayRole) or "")
+        if index.data(C.Qt.UserRole + 4) == "timestamp":
+            mono = G.QFont("Cascadia Mono")
+            mono.setStyleHint(G.QFont.Monospace)
+            mono.setPixelSize(12)
+            w = max(124, G.QFontMetrics(mono).horizontalAdvance(text) + 24)
+            return C.QSize(w, 52)
+        f = G.QFont(option.font)
+        f.setPixelSize(12)
+        f.setWeight(G.QFont.DemiBold)
+        fm = G.QFontMetrics(f)
+        spec = semantic_for_status(text)
+        prefix_w = 18 if spec.icon else (12 if spec.dot else 0)
+        w = max(152, fm.horizontalAdvance(text) + prefix_w + 40)
+        return C.QSize(w, 52)
 
     def paint(
         self,
@@ -348,9 +379,20 @@ class StatusBadgeDelegate(W.QStyledItemDelegate):
         option: W.QStyleOptionViewItem,
         index: C.QModelIndex,
     ) -> None:
-        _paint_row_bg(painter, option, draw_left_bar=False)
+        _paint_row_bg(painter, option, index, draw_left_bar=False)
         text = str(index.data(C.Qt.DisplayRole) or "")
-        inner = option.rect.adjusted(6, 0, -8, 0)
+        inner = option.rect.adjusted(6, 0, -10, 0)
+        if index.data(C.Qt.UserRole + 4) == "timestamp":
+            m = theme.current_mode()
+            painter.save()
+            mono = G.QFont("Cascadia Mono")
+            mono.setStyleHint(G.QFont.Monospace)
+            mono.setPixelSize(12)
+            painter.setFont(mono)
+            painter.setPen(G.QColor(theme.token(m, "text-secondary")))
+            painter.drawText(inner, C.Qt.AlignRight | C.Qt.AlignVCenter, text)
+            painter.restore()
+            return
         if text == "查看详情":
             m = theme.current_mode()
             painter.save()
@@ -375,7 +417,8 @@ class StatusBadgeDelegate(W.QStyledItemDelegate):
             )
             painter.restore()
             return
-        paint_status_pill(painter, inner, text, height=22, align_left=True)
+        selected = bool(option.state & W.QStyle.State_Selected)
+        paint_status_pill(painter, inner, text, height=22, align_left=True, selected=selected)
 
 
 class StatusPill(W.QWidget):
@@ -489,7 +532,7 @@ class SwitchCheckBox(W.QCheckBox):
 
 
 class MetricCard(W.QFrame):
-    """Clickable KPI card for the top monitor bar with subtle chevron affordance."""
+    """Compact single-line clickable status chip inside the top status strip."""
 
     clicked = C.Signal()
 
@@ -503,8 +546,9 @@ class MetricCard(W.QFrame):
         parent: W.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setObjectName("metric_card")
+        self.setObjectName("status_chip")
         self.setCursor(C.Qt.PointingHandCursor)
+        self.setFixedHeight(26)
         if tooltip:
             self.setToolTip(tooltip)
         self._icon_name = icon_name
@@ -512,41 +556,25 @@ class MetricCard(W.QFrame):
         self._danger = False
 
         lay = W.QHBoxLayout(self)
-        lay.setContentsMargins(14, 9, 12, 9)
-        lay.setSpacing(8)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(5)
 
-        text_col = W.QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
-
-        top_row = W.QHBoxLayout()
-        top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(6)
         self._icon_lbl = W.QLabel()
-        self._icon_lbl.setFixedSize(16, 16)
-        top_row.addWidget(self._icon_lbl)
-        self._title_lbl = W.QLabel(title)
-        self._title_lbl.setObjectName("metric_label")
-        top_row.addWidget(self._title_lbl)
-        top_row.addStretch()
-        self._chevron_lbl = W.QLabel()
-        self._chevron_lbl.setFixedSize(12, 12)
-        top_row.addWidget(self._chevron_lbl)
-        text_col.addLayout(top_row)
+        self._icon_lbl.setFixedSize(14, 14)
+        lay.addWidget(self._icon_lbl)
 
-        val_row = W.QHBoxLayout()
-        val_row.setContentsMargins(0, 0, 0, 0)
-        val_row.setSpacing(6)
+        self._title_lbl = W.QLabel(title)
+        self._title_lbl.setObjectName("muted")
+        lay.addWidget(self._title_lbl)
+
         self._value_lbl = W.QLabel("0")
-        self._value_lbl.setObjectName("metric_value")
-        val_row.addWidget(self._value_lbl)
+        self._value_lbl.setObjectName("subtitle")
+        lay.addWidget(self._value_lbl)
+
         self._sub_lbl = W.QLabel("")
-        self._sub_lbl.setObjectName("metric_sub")
+        self._sub_lbl.setObjectName("tertiary")
         self._sub_lbl.setVisible(False)
-        val_row.addWidget(self._sub_lbl, 0, C.Qt.AlignBottom)
-        val_row.addStretch()
-        text_col.addLayout(val_row)
-        lay.addLayout(text_col, 1)
+        lay.addWidget(self._sub_lbl)
 
         self.refresh_icons()
 
@@ -558,12 +586,12 @@ class MetricCard(W.QFrame):
         sub_text: str = "",
     ) -> None:
         self._value_lbl.setText(value)
-        self._sub_lbl.setText(sub_text)
+        self._sub_lbl.setText(f"({sub_text})" if sub_text else "")
         self._sub_lbl.setVisible(bool(sub_text))
         if self._danger != danger:
             self._danger = danger
             self.setProperty("danger", "true" if danger else "false")
-            self._value_lbl.setProperty("danger", "true" if danger else "false")
+            self._value_lbl.setObjectName("alert" if danger else "subtitle")
             for w in (self, self._value_lbl):
                 w.style().unpolish(w)
                 w.style().polish(w)
@@ -572,14 +600,7 @@ class MetricCard(W.QFrame):
     def refresh_icons(self) -> None:
         name = "warning" if self._danger else self._icon_name
         color = "st-danger" if self._danger else self._accent_token
-        self._icon_lbl.setPixmap(icons.pixmap(name, 16, color=color))
-        self._chevron_lbl.setPixmap(
-            icons.pixmap(
-                "chevron_right",
-                12,
-                color="st-danger" if self._danger else "text-tertiary",
-            )
-        )
+        self._icon_lbl.setPixmap(icons.pixmap(name, 14, color=color))
 
     def mouseReleaseEvent(self, event: G.QMouseEvent) -> None:
         if event.button() == C.Qt.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -588,42 +609,40 @@ class MetricCard(W.QFrame):
 
 
 class MonitorBar(W.QFrame):
-    """Collapsible monitoring KPI strip (64px expanded / 28px collapsed)."""
+    """Single-line compact status strip (replaces the 4 large KPI cards, UX-08)."""
 
     card_clicked = C.Signal(str)
 
     def __init__(self, parent: W.QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("monitor_bar")
-        self._collapsed = False
+        self.setObjectName("status_strip")
+        self.setFixedHeight(34)
 
-        outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(6)
 
-        # Expanded row
-        self._expanded_wrap = W.QWidget()
-        exp_lay = W.QHBoxLayout(self._expanded_wrap)
-        exp_lay.setContentsMargins(0, 4, 0, 4)
-        exp_lay.setSpacing(10)
+        self._dot_lbl = W.QLabel("●")
+        self._dot_lbl.setObjectName("teal")
+        lay.addWidget(self._dot_lbl)
 
         self.card_active = MetricCard(
             "录制中",
             "record",
             accent_token="st-live-dot",
-            tooltip="点击查看正在录制的任务（按录制流路数计）",
+            tooltip="点击查看正在录制的任务",
         )
         self.card_pending = MetricCard(
             "录制队列",
             "clock",
             accent_token="st-warning",
-            tooltip="点击查看录制队列（按场次计，与列表行数严格一致）",
+            tooltip="点击查看录制队列（按场次计）",
         )
         self.card_error = MetricCard(
             "异常",
             "warning",
             accent_token="text-secondary",
-            tooltip="点击前往通知页查看异常详情与处理建议",
+            tooltip="点击前往通知页查看异常详情",
         )
         self.card_disk = MetricCard(
             "磁盘剩余",
@@ -632,54 +651,28 @@ class MonitorBar(W.QFrame):
             tooltip="点击查看成片与存储占用",
         )
 
-        for key, card in (
+        chips = (
             ("active", self.card_active),
             ("pending", self.card_pending),
             ("error", self.card_error),
             ("disk", self.card_disk),
-        ):
-            card.clicked.connect(lambda k=key: self.card_clicked.emit(k))
-            exp_lay.addWidget(card, 1)
+        )
+        for idx, (key, chip) in enumerate(chips):
+            chip.clicked.connect(lambda k=key: self.card_clicked.emit(k))
+            lay.addWidget(chip)
+            if idx < len(chips) - 1:
+                sep = W.QLabel("·")
+                sep.setObjectName("tertiary")
+                lay.addWidget(sep)
 
-        self._collapse_btn = W.QPushButton()
-        self._collapse_btn.setObjectName("icon_btn")
-        self._collapse_btn.setFixedSize(26, 26)
-        self._collapse_btn.setToolTip("收起概览")
-        self._collapse_btn.setAccessibleName("收起概览")
-        self._collapse_btn.setCursor(C.Qt.PointingHandCursor)
-        self._collapse_btn.clicked.connect(lambda: self.set_collapsed(True))
-        exp_lay.addWidget(self._collapse_btn, 0, C.Qt.AlignTop)
-        outer.addWidget(self._expanded_wrap)
+        lay.addStretch(1)
 
-        # Collapsed single-line bar (28px)
-        self._collapsed_wrap = W.QWidget()
-        self._collapsed_wrap.setFixedHeight(28)
-        col_lay = W.QHBoxLayout(self._collapsed_wrap)
-        col_lay.setContentsMargins(4, 0, 0, 0)
-        col_lay.setSpacing(8)
-        self._dot_lbl = W.QLabel("●")
-        self._dot_lbl.setObjectName("teal")
-        col_lay.addWidget(self._dot_lbl)
+        # Hidden summary label retained for accessibility & programmatic inspection.
         self._summary_lbl = W.QLabel("0 路录制中 · 0 场队列")
-        self._summary_lbl.setObjectName("muted")
-        col_lay.addWidget(self._summary_lbl, 1)
-        self._expand_btn = W.QPushButton()
-        self._expand_btn.setObjectName("icon_btn")
-        self._expand_btn.setFixedSize(24, 24)
-        self._expand_btn.setToolTip("展开概览")
-        self._expand_btn.setAccessibleName("展开概览")
-        self._expand_btn.setCursor(C.Qt.PointingHandCursor)
-        self._expand_btn.clicked.connect(lambda: self.set_collapsed(False))
-        col_lay.addWidget(self._expand_btn)
-        self._collapsed_wrap.setVisible(False)
-        outer.addWidget(self._collapsed_wrap)
+        self._summary_lbl.setVisible(False)
+        lay.addWidget(self._summary_lbl)
 
         self.refresh_icons()
-
-    def set_collapsed(self, collapsed: bool) -> None:
-        self._collapsed = collapsed
-        self._expanded_wrap.setVisible(not collapsed)
-        self._collapsed_wrap.setVisible(collapsed)
 
     def update_metrics(
         self,
@@ -690,13 +683,11 @@ class MonitorBar(W.QFrame):
         errors: int,
         disk_text: str,
     ) -> None:
-        active_sub = "路流" if active > 0 else ""
+        active_sub = "路" if active > 0 else ""
         pending_sub = ""
         if pending_jobs is not None and pending_jobs > pending:
-            pending_sub = f"场 · {pending_jobs} 路"
-        elif pending > 0:
-            pending_sub = "场"
-        err_sub = "点击排查" if errors > 0 else ""
+            pending_sub = f"{pending_jobs} 路"
+        err_sub = "查看" if errors > 0 else ""
 
         self.card_active.set_value(str(active), danger=False, sub_text=active_sub)
         self.card_pending.set_value(str(pending), danger=False, sub_text=pending_sub)
@@ -719,10 +710,8 @@ class MonitorBar(W.QFrame):
         self._dot_lbl.style().polish(self._dot_lbl)
 
     def refresh_icons(self) -> None:
-        for card in (self.card_active, self.card_pending, self.card_error, self.card_disk):
-            card.refresh_icons()
-        self._collapse_btn.setIcon(icons.icon("chevron_up", 14, color="text-tertiary"))
-        self._expand_btn.setIcon(icons.icon("chevron_down", 14, color="text-tertiary"))
+        for chip in (self.card_active, self.card_pending, self.card_error, self.card_disk):
+            chip.refresh_icons()
 
 
 class InlineBanner(W.QFrame):
@@ -956,14 +945,18 @@ class EmptyStateWidget(W.QWidget):
         description: str = "",
         action_text: str = "",
         action_enabled: bool = True,
+        action_role: str = "",
     ) -> None:
         self._icon_name = icon_name
         self._title_lbl.setText(title)
         self._desc_lbl.setText(description)
         self._desc_lbl.setVisible(bool(description))
+        self._btn.setObjectName(action_role)
         self._btn.setText(action_text)
         self._btn.setVisible(bool(action_text))
         self._btn.setEnabled(action_enabled)
+        self._btn.style().unpolish(self._btn)
+        self._btn.style().polish(self._btn)
         self.refresh_icons()
 
     def refresh_icons(self) -> None:
@@ -1084,37 +1077,16 @@ def build_dialog_chrome(
             dlg.setMinimumHeight(min(min_height, max_h))
     dlg.setMaximumHeight(max_h)
     apply_dialog_shadow(dlg)
+    theme.sync_window_titlebar(dlg)
 
     outer = W.QVBoxLayout(dlg)
     outer.setContentsMargins(0, 0, 0, 0)
     outer.setSpacing(0)
 
-    header = W.QFrame()
-    header.setObjectName("dialog_header")
-    header.setFixedHeight(56)
-    h_lay = W.QHBoxLayout(header)
-    h_lay.setContentsMargins(24, 0, 16, 0)
-    h_lay.setSpacing(8)
-    title_lbl = W.QLabel(title_text)
-    title_lbl.setObjectName("headline")
-    title_lbl.setTextFormat(C.Qt.PlainText)
-    h_lay.addWidget(title_lbl, 1)
-    close_btn = W.QPushButton()
-    close_btn.setObjectName("icon_btn")
-    close_btn.setFixedSize(30, 30)
-    close_btn.setIcon(icons.icon("dismiss", 16, color="text-secondary"))
-    close_btn.setToolTip("关闭（Esc）")
-    close_btn.setAccessibleName("关闭")
-    close_btn.setCursor(C.Qt.PointingHandCursor)
-    close_btn.setAutoDefault(False)
-    close_btn.setDefault(False)
-    close_btn.clicked.connect(dlg.reject)
-    h_lay.addWidget(close_btn)
-    outer.addWidget(header)
-
+    # Reuse the native OS title bar and close button (no redundant inner header).
     body_wrap = W.QWidget()
     body_lay = W.QVBoxLayout(body_wrap)
-    body_lay.setContentsMargins(24, 18, 24, 18)
+    body_lay.setContentsMargins(24, 18, 24, 16)
     body_lay.setSpacing(12)
     outer.addWidget(body_wrap, 1)
 
@@ -1222,6 +1194,94 @@ def build_input_dialog(
     return dlg
 
 
+def build_close_confirm_dialog(parent: W.QWidget | None) -> W.QDialog:
+    """Build close-window action prompt (Minimize to tray vs Quit + Remember)."""
+    dlg = W.QDialog(parent if isinstance(parent, W.QWidget) else None)
+    dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    dlg.setObjectName("close_confirm_dialog")
+    body_lay, footer_lay = build_dialog_chrome(dlg, "关闭主窗口", min_width=440, min_height=0)
+
+    row = W.QHBoxLayout()
+    row.setSpacing(12)
+    icon_lbl = W.QLabel()
+    icon_lbl.setFixedSize(24, 24)
+    icon_lbl.setPixmap(icons.pixmap("question_circle", 22, color="st-info"))
+    row.addWidget(icon_lbl, 0, C.Qt.AlignTop)
+
+    col = W.QVBoxLayout()
+    col.setSpacing(6)
+    col.addWidget(
+        label(
+            "点击关闭按钮时，希望软件最小化到右下角系统托盘继续后台待录，还是彻底退出？",
+            "",
+            wrap=True,
+        )
+    )
+    remember_chk = W.QCheckBox("记住我的选择（后续可在「设置 → 常规」修改）")
+    remember_chk.setObjectName("close_remember_chk")
+    col.addWidget(remember_chk)
+    row.addLayout(col, 1)
+    body_lay.addLayout(row)
+
+    dlg.chosen_action = "cancel"  # type: ignore[attr-defined]
+    dlg.remember_choice = False  # type: ignore[attr-defined]
+
+    def _choose(act: str) -> None:
+        dlg.chosen_action = act  # type: ignore[attr-defined]
+        dlg.remember_choice = bool(remember_chk.isChecked())  # type: ignore[attr-defined]
+        dlg.accept()
+
+    footer_lay.addStretch()
+    cancel_btn = button("取消", dlg.reject)
+    quit_btn = button("彻底退出", lambda _c=False: _choose("quit"), "subtle_danger")
+    tray_btn = button("最小化到托盘", lambda _c=False: _choose("tray"), "primary")
+    tray_btn.setDefault(True)
+    footer_lay.addWidget(cancel_btn)
+    footer_lay.addWidget(quit_btn)
+    footer_lay.addWidget(tray_btn)
+
+    dlg.remember_chk = remember_chk  # type: ignore[attr-defined]
+    dlg.tray_btn = tray_btn  # type: ignore[attr-defined]
+    dlg.quit_btn = quit_btn  # type: ignore[attr-defined]
+    dlg.cancel_btn = cancel_btn  # type: ignore[attr-defined]
+    return dlg
+
+
+def password_field_row(
+    edit: W.QLineEdit,
+    *,
+    accessible_label: str = "显示或隐藏输入",
+) -> tuple[W.QWidget, W.QToolButton]:
+    """Wrap a masked QLineEdit with a keyboard-focusable >= 28x28 visibility toggle."""
+    wrap = W.QWidget()
+    lay = W.QHBoxLayout(wrap)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(6)
+    lay.addWidget(edit, 1)
+
+    toggle_btn = W.QToolButton()
+    toggle_btn.setObjectName("icon_btn")
+    toggle_btn.setFixedSize(30, 30)
+    toggle_btn.setIcon(icons.icon("eye", 16, color="text-tertiary"))
+    toggle_btn.setIconSize(C.QSize(16, 16))
+    toggle_btn.setToolTip("显示 / 隐藏输入")
+    toggle_btn.setAccessibleName(accessible_label)
+    toggle_btn.setFocusPolicy(C.Qt.StrongFocus)
+    toggle_btn.setCursor(C.Qt.PointingHandCursor)
+
+    def _toggle(_checked: bool = False) -> None:
+        if edit.echoMode() == W.QLineEdit.Password:
+            edit.setEchoMode(W.QLineEdit.Normal)
+            toggle_btn.setIcon(icons.icon("eye_off", 16, color="text-secondary"))
+        else:
+            edit.setEchoMode(W.QLineEdit.Password)
+            toggle_btn.setIcon(icons.icon("eye", 16, color="text-tertiary"))
+
+    toggle_btn.clicked.connect(_toggle)
+    lay.addWidget(toggle_btn)
+    return wrap, toggle_btn
+
+
 def add_password_toggle(edit: W.QLineEdit) -> None:
     """Add trailing eye/eye_off toggle button to a masked QLineEdit."""
     action = edit.addAction(
@@ -1241,6 +1301,93 @@ def add_password_toggle(edit: W.QLineEdit) -> None:
     action.triggered.connect(toggle)
 
 
+class ElidedLabel(W.QLabel):
+    """Single-line label that elides dynamically against polished font metrics and actual width."""
+
+    def __init__(
+        self,
+        role: str = "subtitle",
+        *,
+        elide_mode: C.Qt.TextElideMode = C.Qt.ElideMiddle,
+        parent: W.QWidget | None = None,
+    ) -> None:
+        super().__init__("", parent)
+        self.setObjectName(role)
+        self.setTextFormat(C.Qt.PlainText)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Preferred)
+        self._elide_mode = elide_mode
+        self._prefix = ""
+        self._body = ""
+
+    def set_elided_text(
+        self,
+        body: str,
+        *,
+        prefix: str = "",
+        tooltip: str | None = None,
+    ) -> None:
+        self._prefix = str(prefix)
+        self._body = str(body)
+        self.setToolTip(self._body if tooltip is None else str(tooltip))
+        self._update_elided()
+
+    def minimumSizeHint(self) -> C.QSize:
+        hint = super().minimumSizeHint()
+        return C.QSize(0, hint.height())
+
+    def sizeHint(self) -> C.QSize:
+        hint = super().sizeHint()
+        return C.QSize(min(hint.width(), 240), hint.height())
+
+    def _update_elided(self) -> None:
+        self.ensurePolished()
+        avail = int(self.contentsRect().width())
+        if avail <= 0:
+            avail = int(self.width()) - self.contentsMargins().left() - self.contentsMargins().right()
+        full = f"{self._prefix}{self._body}"
+        if avail <= 0:
+            if self.text() != full:
+                super().setText(full)
+            return
+        fm = self.fontMetrics()
+        budget = max(20, avail - 4)
+        if fm.horizontalAdvance(full) <= budget:
+            rendered = full
+        elif self._prefix:
+            prefix_w = fm.horizontalAdvance(self._prefix)
+            body_budget = budget - prefix_w
+            if body_budget >= 48:
+                elided_body = fm.elidedText(self._body, self._elide_mode, body_budget)
+                rendered = f"{self._prefix}{elided_body}"
+                if fm.horizontalAdvance(rendered) > budget:
+                    rendered = fm.elidedText(full, self._elide_mode, budget)
+            else:
+                rendered = fm.elidedText(full, self._elide_mode, budget)
+        else:
+            rendered = fm.elidedText(full, self._elide_mode, budget)
+        if self.text() != rendered:
+            super().setText(rendered)
+
+    def showEvent(self, event: G.QShowEvent) -> None:
+        super().showEvent(event)
+        self._update_elided()
+
+    def resizeEvent(self, event: G.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def changeEvent(self, event: C.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (
+            C.QEvent.Type.StyleChange,
+            C.QEvent.Type.FontChange,
+            C.QEvent.Type.Polish,
+        ):
+            self._update_elided()
+
+
 def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
     w = W.QLabel(text)
     w.setObjectName(role)
@@ -1249,6 +1396,28 @@ def label(text: str = "", role: str = "muted", wrap: bool = False) -> W.QLabel:
     if wrap:
         w.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
     return w
+
+
+def spinbox(
+    minimum: int,
+    maximum: int,
+    value: int,
+    *,
+    suffix: str = "",
+    object_name: str = "",
+) -> W.QSpinBox:
+    """Create a QSpinBox whose text inset aligns pixel-for-pixel with QComboBox."""
+    sp = W.QSpinBox()
+    if object_name:
+        sp.setObjectName(object_name)
+    sp.setRange(minimum, maximum)
+    sp.setValue(max(minimum, min(maximum, int(value))))
+    if suffix:
+        sp.setSuffix(suffix)
+    le = sp.lineEdit()
+    if le is not None:
+        le.setTextMargins(11, 0, 0, 0)
+    return sp
 
 
 def button(text: str, fn, role: str = "") -> W.QPushButton:

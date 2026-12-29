@@ -208,7 +208,7 @@ def humanize_error(exc_or_msg: object) -> UserError:
     if "invalid episode url port" in low or "invalid episode reference" in low:
         return UserError(
             summary="场次号或链接格式无效",
-            suggestion="请输入纯数字场次号、natslive.jp/episodes/ 链接或完整 GID。",
+            suggestion="请输入纯数字场次号或 natslive.jp/episodes/ 链接。",
             code="INVALID_REF",
             detail=detail,
         )
@@ -250,27 +250,27 @@ def humanize_error(exc_or_msg: object) -> UserError:
         code_num = int(http_m.group(1))
         if code_num in (401, 403):
             return UserError(
-                summary=f"账号认证未通过（HTTP {code_num}）",
+                summary="账号登录状态已过期或未通过校验",
                 suggestion="请打开「账号接入」重新导入有效凭据。",
                 code=f"HTTP_{code_num}",
                 detail=detail,
             )
         if code_num == 429:
             return UserError(
-                summary="请求过于频繁，已被服务端限流（HTTP 429）",
+                summary="操作过于频繁，服务端暂时限流",
                 suggestion="请等待 1 分钟后再试。",
                 code="HTTP_429",
                 detail=detail,
             )
         if code_num >= 500:
             return UserError(
-                summary=f"服务暂时繁忙或不可达（HTTP {code_num}）",
+                summary="服务暂时繁忙或不可达",
                 suggestion="请稍后点击重试，或检查网络与代理设置。",
                 code=f"HTTP_{code_num}",
                 detail=detail,
             )
         return UserError(
-            summary=f"请求未被服务接受（HTTP {code_num}）",
+            summary="请求暂未被服务接受",
             suggestion="请稍后重试；如持续失败，请打开「环境自检」导出排障报告。",
             code=f"HTTP_{code_num}",
             detail=detail,
