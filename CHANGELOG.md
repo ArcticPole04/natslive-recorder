@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-> 说明：以下记录反映当前 `main` 分支的 **V2 单核重构**演进（源码包版本待下次发版递增，当前 `pyproject.toml` 仍标记 `0.1.0`）。
+## [0.2.0] - 2026-12-30
+
+> **V2 单核统一架构正式发布**：彻底移除外部下载器依赖，升级原生 `urllib3` HLS 引擎、单库便携状态、任务中心 4 分段工作台、分片时间轴对照与 Win10/11 原生无边框 Fluent 3 桌面端。
 
 ### Architecture & Core (V2)
 - Replaced external V1 downloaders (`Streamlink` / `N_m3u8DL-RE`) with a native `urllib3` HLS recording engine (`recorder/hls.py`) supporting high-concurrency live/VOD fetching, SHA-256 tail-verified VOD resume across signed URL rotations, and single-pass FFmpeg MP4/TS remux delivery (`recorder/remux.py`).

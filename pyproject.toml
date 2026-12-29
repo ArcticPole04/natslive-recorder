@@ -1,6 +1,6 @@
 [project]
 name = "natslive-recorder"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unofficial Windows local live & VOD recorder for NATSLIVE with native HLS engine, SQLite state store, single-pass FFmpeg remux, and PySide6 desktop UI."
 readme = "README.md"
 license = { file = "LICENSE" }
