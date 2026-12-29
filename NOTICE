@@ -36,6 +36,11 @@ Bundled third-party assets
   full Apache License 2.0 text in `desktop/assets/APACHE-2.0.txt`)
   Home: https://github.com/video-dev/hls.js
 
+- @fluentui/svg-icons 1.1.348 (`desktop/assets/icons/*.svg`)
+  Copyright (c) Microsoft Corporation
+  License: MIT (full license text in `desktop/assets/icons/LICENSE`)
+  Home: https://github.com/microsoft/fluentui-system-icons
+
 Test fixtures
 =============
 The synthetic playlists and short synthetic MPEG-TS segments under

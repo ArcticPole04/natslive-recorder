@@ -1,77 +1,215 @@
 # NATSLIVE Recorder
 
-**非官方、个人留存用途的 Windows 本地直播与回放录制工具。** 本项目与 NATSLIVE 官方无关，不代用户开通账号，也不提供绕过平台限制的能力。录制结果仅供个人留存，不得再分发；使用前请确认你自己有权使用相应账号与内容，并遵守平台条款与当地法律。
+[![CI](https://github.com/ArcticPole04/natslive-recorder/actions/workflows/ci.yml/badge.svg)](https://github.com/ArcticPole04/natslive-recorder/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0F6B63)](LICENSE)
 
-## 核心特性（V2）
+面向 Windows 用户的 **NATSLIVE 本地直播预约、回放补录与成片管理桌面工具**（V2 单核架构，含配套命令行工具）。
 
-- **原生无边框 Fluent 3 桌面端**：基于纯原生 `PySide6-Essentials` 与自研浅/深色 Design Tokens 构建，主窗口与全部弹窗统一采用 Windows 10/11 原生 DWM 无边框/圆角/阴影呈现，支持高 DPI（含 150% 缩放）零漂移几何记忆、多屏恢复、全键盘导航（`Ctrl+1~5` / `Ctrl+F` / `F5`）及可配置的关闭窗口策略（每次询问 / 最小化到托盘待录 / 彻底退出）。
-- **任务中心与成片库工作台**：顶栏五视图（`节目表` / `过往回放` / `任务中心` / `成片库` / `通知`）搭配单行紧凑状态条（`MonitorBar`）与 1:1 跳转。「任务中心」按单路任务粒度分为 `进行中`、`预约守候`、`排队下载`、`异常` 四分段，实时展示下载速率、分片进度与续传 ETA，并支持重试、停止与移除异常；「成片库」支持评级筛选、一键重新补录与安全移入回收站。
-- **留档优先的双机位与跨年排期体验**：默认录制机位为「双机位（主+副）」，对已知单机位场次静默收敛为主机位不产生多余提醒，对开播前机位未知的场次双路守候并在实测无副机位时显式记录提醒；非本年度节目自动展示 4 位年份（`YYYY-MM-DD HH:MM`）；关注/取消关注整合为单一有态切换按钮。
-- **零外部下载器依赖与断点续传**：内置原生 `urllib3` HLS 引擎（支持直播与回放多并发抓取、VOD 尾部 SHA-256 校验安全续传、网络代理模式配置），运行时仅需 **Python 3.11+** 与系统 **FFmpeg / FFprobe**，直接单遍无损交付 MP4 / TS 到 `<输出目录>/<系列名>/`。
-- **三档完整性、分片时间轴对照与自动自愈**：统一裁决 `COMPLETE` / `USABLE` / `FAILED`；若成片存在分片缺失，成片库以白话时间轴标明缺失位置与时长，并提供可折叠、已脱敏的「原 TS 分片对照明细」；直播未达 `COMPLETE` 且存在回放时自动触发 **Live→VOD 自愈**，并执行**画质与覆盖时长回退守卫**，绝不静默用更差或截断的回放覆盖直播版。
-- **本地只读「边录边看」与单库便携状态**：录制中通过本地回环 `127.0.0.1` 随机令牌 HTTP 服务提供外部浏览器双机位只读预览；所有状态统一存于 `.natslive-data/app.sqlite`，账号凭据存于 `.natslive-data/auth.json` 并自动收紧 Windows DACL 权限；CLI 与桌面端共用同一核心。
+> **合规与使用声明**：本项目为**非官方、个人留存用途**的开源工具，与 NATSLIVE 官方无任何关联；不代用户开通账号、不收集密码、不代跑自动登录，也不提供任何绕过平台权限或限制的能力。录制结果仅供个人留存，请勿再分发；使用前请确认你对所用账号与内容拥有合法访问权限，并遵守平台条款与当地法律法规。
 
-深入文档：
-- 模块分层与架构不变量：[ARCHITECTURE.md](ARCHITECTURE.md)
-- 完整性分档、自愈与恢复契约：[docs/RELIABILITY.md](docs/RELIABILITY.md)
-- 端到端实证验收规范（Playwright MCP + 实机 Win32 DWM）：[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)
-- 参与开发与提交流程：[CONTRIBUTING.md](CONTRIBUTING.md)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png">
+  <img alt="NATSLIVE Recorder 桌面端离线预览界面" src="docs/assets/preview-light.png">
+</picture>
 
-## 环境要求
+<details>
+<summary>查看浅色 / 深色双主题对比截图（均采集自离线演示数据）</summary>
 
-| 项目 | 要求 |
+| 浅色主题 | 深色主题 |
 |---|---|
-| 系统 | Windows 10/11（x64） |
-| Python | 3.11 及以上（已验证 3.12） |
-| Python 依赖 | 见 [requirements.txt](requirements.txt)：`PySide6-Essentials`、`psutil`、`urllib3` |
-| 媒体工具 | PATH 中可用 `ffmpeg` 与 `ffprobe` |
+| ![浅色主题预览](docs/assets/preview-light.png) | ![深色主题预览](docs/assets/preview-dark.png) |
 
-### 安装依赖
+</details>
+
+---
+
+## 为什么用它
+
+- **开播自动蹲点，断流自动回放补全**：预约后可最小化到系统托盘后台待录（可在「设置 → 常规」开启防休眠）；若直播因网络波动出现缺口或失败，软件会在回放上架后自动补录完整版本，并守住画质与完整时长，绝不用残缺或更低画质的回放静默覆盖直播原版。
+- **默认双机位留档，不漏副机位也不误打扰**：桌面端默认勾选「双机位（主+副）」——对明确仅有主机位的场次自动静默按单机位录制；对开播前机位未知的场次双路守候，若开播后实测无副机位会明确记录提醒。
+- **一眼看清录制进度与成片状态**：顶栏五大视图（`节目表` / `过往回放` / `任务中心` / `成片库` / `通知`）搭配顶部紧凑状态条一键直达。「任务中心」拆分 `进行中`、`预约守候`、`排队下载`、`异常` 四栏，实时显示网速、分段进度与预计剩余时间；「成片库」按系列自动归类，出现分片缺失时会用中文时间轴标明缺失位置与时长，并支持展开已脱敏的原分片对照明细。
+- **边录边看，互不抢文件**：录制过程中可一键在系统浏览器里只读预览主/副双机位实时画面，不影响本地录制写入与封装。
+- **轻量简洁的 Windows 原生体验**：无需额外安装第三方下载器，内置断点续传与无损 MP4/TS 封装；支持浅/深色跟随系统、Windows 10/11 原生无边框与阴影（Windows 11 自动启用原生圆角与边框着色）、非当年节目自动显示年份（`YYYY-MM-DD HH:MM`）及单按钮关注切换。
+
+---
+
+## 快速上手（5 分钟跑通）
+
+> **发布形态说明**：本项目当前为**源码运行**，暂未提供免装 Python 的独立 `.exe` 安装包（源码版本号目前为 `0.1.0`，正处于 V2 架构演进期）。
+
+### 第 1 步：获取代码
+
+- **方式 A（最简单，无需 Git）**：点击本页右上角绿色 **`Code`** → **`Download ZIP`**，下载后解压到不含特殊权限限制的本地目录（例如 `D:\Tools\natslive-recorder`）。
+- **方式 B（使用 Git）**：
+  ```powershell
+  git clone https://github.com/ArcticPole04/natslive-recorder.git
+  cd natslive-recorder
+  ```
+
+### 第 2 步：安装 Python 与 FFmpeg
+
+| 组件 | 要求与安装建议 |
+|---|---|
+| **系统** | Windows 10 / 11（64 位） |
+| **Python** | **3.11 或以上**（已验证 3.12）。安装官方安装包时请务必勾选 **`Add python.exe to PATH`**。 |
+| **FFmpeg / FFprobe** | 推荐在 PowerShell 执行：`winget install Gyan.FFmpeg`（装完重开终端生效）；也可手动下载 FFmpeg 压缩包，启动软件后在「设置 → 高级」直接浏览选择 `ffmpeg.exe`，无需改系统 PATH。 |
+
+在项目根目录打开 PowerShell，安装 Python 运行依赖（仅 `PySide6-Essentials`、`psutil`、`urllib3`）：
 
 ```powershell
 python -m pip install -r requirements.txt
-python -B -c "import PySide6, psutil, urllib3; print(PySide6.__version__, psutil.__version__, urllib3.__version__)"
-ffmpeg -version | Select-Object -First 1
-ffprobe -version | Select-Object -First 1
 ```
 
-许可与第三方声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+> 可选：如需在虚拟环境（`venv`）内隔离依赖，可先创建并激活 `.venv` 再执行上述命令；使用 `venv` 时请在该终端运行 `pythonw -B .\NATSLIVE.pyw` 启动（而非直接双击依赖全局 PATH 的 `NATSLIVE.cmd`）。
 
-## 快速开始
-
-### 1. 离线预览模式（不联网、不读写生产数据）
+### 第 3 步：先打开离线预览确认界面正常
 
 ```powershell
+# 离线预览沙盒（不联网、不读写正式数据；用 python 可在终端看到排错输出）
 python -B .\NATSLIVE.pyw --preview
 ```
 
-> 桌面端同时支持 `--tray`（静默启动到系统托盘）与 `--data-dir <目录>`（覆盖默认便携数据目录）。
+确认界面正常后，日常使用可直接**双击 `NATSLIVE.cmd` 或 `NATSLIVE.pyw`** 无黑框启动（重复启动会自动唤醒已有窗口）。
 
-### 2. 首次配置：账号接入与环境自检
+桌面端常用启动参数（`NATSLIVE.pyw` 与 `NATSLIVE.cmd` 均支持透传）：
+- `--preview`：离线演示沙盒（与 `--tray` 互斥）
+- `--tray`：静默启动到系统托盘（与 `--preview` 互斥）
+- `--data-dir <目录>`：覆盖默认便携数据目录（默认为项目根目录下的 `.natslive-data/`）
 
-本工具**不收集密码、不代跑自动登录**。用户在系统浏览器完成官方登录后，将续期凭据导入 `.natslive-data/auth.json`：
+### 第 4 步：接入账号
 
-- **桌面端**：点击右上角「账号接入」，按三步向导导入本地凭据 JSON 文件或粘贴内容自动识别（也可展开「手动填写（高级）」填入 `Refresh Token` 与 `API Key`），校验并保存；点击扳手图标可运行「环境自检」并一键复制脱敏排障报告。
-- **命令行**（`--json` / `--data-dir` / `--output-dir` 为全局参数，须放在子命令之前）：
-  - 查看凭据状态：`python -m recorder.cli auth status`
-  - 导入凭据 JSON：`python -m recorder.cli auth import --file <local.json>`（亦支持 `--stdin` 从标准输入读取 JSON，可加 `--no-verify` 离线保存或 `--force` 覆盖；不接受明文 token 参数）
-  - 环境自检：`python -m recorder.cli doctor`（检查 FFmpeg/FFprobe、凭据与 ACL、输出目录；只读 JSON 示例：`python -m recorder.cli --json doctor --read-only --bundle`）
-  - 录入并录制：`python -m recorder.cli record <episode_ref> [--mode auto|live|vod] [--camera main|secondary|both]`
-  - 查看任务与成片状态：`python -m recorder.cli status`
-  - V1 非破坏性迁移：`python -m recorder.cli migrate-v1 [--v1-root <dir>]`
+软件**不会询问你的账号密码**，仅读取你本人从浏览器导出的本地登录续期凭据：
 
-### 3. 日常使用与目录组织
+1. 点击桌面端右上角的「**待接入账号**」（接入成功后会变为「账号已接入」）。
+2. 在弹窗中导入本地凭据 JSON 文件，或将内容粘贴到文本框点击「自动识别」（也可展开「**手动填写凭据（高级）**」分别填写）。
+3. 点击「保存凭据」完成校验，随后点击顶部扳手图标运行「环境自检」确认就绪。
 
-- 双击 `NATSLIVE.cmd` 或 `NATSLIVE.pyw` 启动桌面端；重复启动会自动唤醒已有单实例窗口。
-- 在「节目表」/「过往回放」中搜索、筛选已关注出演者并预约直播或回放补录；在「任务中心」查看实时进度与处理异常；在「成片库」播放、打开目录、查看缺失分片对照明细或重新补录。
-- 录制成品按三层系列识别自动存放于：`<输出目录>/<系列名>/<文件名>.mp4`（或 `.ts`）。
-- 完整度状态统一为 `COMPLETE`（完整）、`USABLE`（可用·含瑕疵）、`FAILED`（失败）。
+<details>
+<summary>展开查看：如何从浏览器自行导出本地登录凭据（含脱敏结构示例）</summary>
 
-## 离线测试与实证验收
+1. 在你常用的 Chrome / Edge 浏览器中打开 NATSLIVE 官网并完成本人登录。
+2. 按 `F12` 打开浏览器开发者工具，切换到 **Application（应用程序）** 面板。
+3. 在左侧栏依次展开 **Storage → IndexedDB → `firebaseLocalStorageDb` → `firebaseLocalStorage`**。
+4. 点击右侧列表中的登录记录，复制其中的 `value` 对象 JSON（软件会自动提取 `stsTokenManager.refreshToken` 与 `apiKey`），粘贴到软件的「自动识别」框，或另存为本地 `.json` 文件后点击「导入凭据文件…」。
 
-### 离线单元测试
+支持的最小脱敏结构示例（**请替换为真实值，程序会拒绝未替换的示例占位符**）：
 
-全部单测使用本地回环与 `tests/fixtures/` 合成夹具，无需真实账号或外网：
+```json
+{
+  "apiKey": "<YOUR_API_KEY>",
+  "stsTokenManager": {
+    "refreshToken": "<YOUR_REFRESH_TOKEN>"
+  }
+}
+```
+
+> 安全提醒：导出的 `.json` 文件等同于你的登录会话凭据，导入完成后即可删除临时文件，切勿发送给他人或上传到网盘/Issue。
+
+</details>
+
+### 第 5 步：日常录制与成片目录
+
+- **默认输出目录**：项目根目录下的 **`recordings/<系列名>/<日期>_<标题>.mp4`**（或 `.ts`，双机位场次自动附加 `_主机位` / `_副机位` 后缀），可在「设置 → 录制」或「成片与存储」中随时更改。
+- **常用键盘快捷键**：`Ctrl+1` ~ `Ctrl+5` 快速切换顶部 5 个视图、`Ctrl+F` 聚焦搜索框、`F5` 刷新节目表。
+- **完整度标签**：`完整`（`COMPLETE`）、`可用·含瑕疵`（`USABLE`，可在右侧展开缺失分片时间轴与对照明细）、`失败`（`FAILED`）。
+- **旧版 V1 升级**：桌面端首次启动会自动执行非破坏性 V1 数据迁移，无需手动操作。
+
+---
+
+## 隐私与安全边界
+
+| 保护项 | 实际机制 |
+|---|---|
+| **零密码收集 & 零遥测** | 不保存账号密码、不代跑自动登录、无任何第三方统计或回传上报。 |
+| **本地凭据权限收紧** | `.natslive-data/auth.json` 在 Windows 上自动收紧为仅当前用户 / SYSTEM / Administrators 可访问的 DACL，加载宽权限文件时自动自愈。 |
+| **边录边看隔离** | 本地观看服务仅监听 `127.0.0.1`，强制随机路径令牌 + `Host` 校验防 DNS 重绑定 + 短时只读拷贝，不锁录制文件。 |
+| **代理与脱敏防泄漏** | 网络代理支持「跟随系统 / 直连 / 自定义 `http(s)://`」（明确拒绝不受支持的 `socks5://`）；日志、异常提示、剪贴板明细与排障包自动脱敏令牌、签名参数与代理密码。 |
+
+> 切勿公开上传 `.natslive-data/`、`auth.json`、`private_inputs/`、带完整签名参数的 URL、代理凭据或未脱敏日志。
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary>1. 自定义代理填了 <code>socks5://...</code> 为什么报错？</summary>
+
+当前内置网络层仅支持 `http://` 与 `https://` 代理，填 `socks5://` 会被主动拦截以防静默直连或凭据泄露。若本地代理客户端（如 Clash / v2rayN）同时提供 HTTP 端口，请改填 `http://127.0.0.1:<HTTP端口>`，或选择「跟随系统代理」。
+
+</details>
+
+<details>
+<summary>2. 录好的视频默认保存在哪里？怎么改保存路径？</summary>
+
+默认保存在项目根目录下的 `recordings/<系列名>/`。在桌面端点击右上角齿轮进入「设置 → 录制」，或在「成片与存储」弹窗点击「更改目录…」即可修改为任意已存在的绝对路径。
+
+</details>
+
+<details>
+<summary>3. 双击 <code>NATSLIVE.cmd</code> 提示找不到 Python 怎么办？</summary>
+
+请确认安装 Python 3.11+ 时已勾选 **Add python.exe to PATH**，并在新打开的 PowerShell 中运行 `where.exe pythonw` 验证；如果依赖装在自定义 `venv` 里，请激活该环境后运行 `pythonw -B .\NATSLIVE.pyw`。
+
+</details>
+
+<details>
+<summary>4. 账号凭据过期或失效了怎么更新？</summary>
+
+日常使用中软件会在有效期内自动静默续期 ID Token；若遇到密码修改、远端吊销等导致 `refresh_token` 失效的情况，重新在浏览器登录并按第 4 步重新导入一次凭据即可覆盖更新。
+
+</details>
+
+<details>
+<summary>5. 刷新节目表时出现 GraphQL 400（Operation is not allowed）怎么办？</summary>
+
+服务端启用了精确查询白名单，官方客户端大版本更新后可能变更查询语句。日志中会记录脱敏的 `operationName` 与 `query_hash`，详见 [docs/RELIABILITY.md](docs/RELIABILITY.md) 的白名单排查章节并提交 Issue。
+
+</details>
+
+<details>
+<summary>6. 遇到 Bug 如何安全地提交 Issue？</summary>
+
+在桌面端点击右上角扳手打开「环境自检」→「复制排障报告」（或在命令行运行 `python -m recorder.cli doctor --read-only --bundle`），该报告已自动脱敏本机用户名、路径、令牌与代理密码，可直接粘贴到 Issue 中说明复现步骤。
+
+</details>
+
+---
+
+## 开发者与命令行进阶
+
+### 命令行工具（CLI）
+
+桌面端与 CLI 共用同一录制核心。**全局参数**（`--data-dir`、`--output-dir`、`--json`）须放在子命令之前：
+
+```powershell
+# 查看凭据状态与 ACL
+python -m recorder.cli auth status
+
+# 导入本地凭据 JSON（支持 --file 或 --stdin；可选 --no-verify / --force；不接受明文 token 参数）
+python -m recorder.cli auth import --file <local.json>
+
+# 运行 4 项环境自检（凭据与 ACL、FFmpeg/FFprobe、输出目录、本地数据库读写探测）
+python -m recorder.cli doctor
+python -m recorder.cli --json doctor --read-only --bundle
+
+# 录入并录制单场（注意：CLI --camera 默认为 main，录制双机位请显式传 --camera both；更多覆盖参数见 --help）
+python -m recorder.cli record <episode_ref> --mode auto --camera both
+python -m recorder.cli record --help
+
+# 查看任务、成片与未读通知 / 手工执行 V1 非破坏性迁移
+python -m recorder.cli status
+python -m recorder.cli migrate-v1 [--v1-root <dir>]
+```
+
+<details>
+<summary>查看技术架构亮点与验证命令（离线单测 / 实证验收）</summary>
+
+- **技术亮点**：纯 `PySide6-Essentials` + 自研浅/深色 Design Tokens 与 `desktop/chrome.py` 原生 Win32 DWM 封装；原生 `urllib3` HLS 引擎 + VOD 尾部 SHA-256 校验续传 + 单遍 FFmpeg 无损转封装；单库 `.natslive-data/app.sqlite`（schema v2，含 `artifacts.continuity_json`）；严格 L0–L5 单向分层（由 `tests/test_architecture_boundaries.py` AST 静态守护）。
+
+#### 离线单元测试（无需账号或外网）
 
 ```powershell
 $env:PYTHONUTF8 = '1'
@@ -80,21 +218,29 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 python -B -O -m unittest discover -s tests -v
 ```
 
-### 可重复实证验收
-
-支持一键运行真实交付产物验收（输出脱敏证据包至 `%TEMP%`，不污染仓库）：
+#### 可重复实证验收（证据包输出至 `%TEMP%`，零仓库污染）
 
 ```powershell
-# 快速验收（安全 / 媒体续传转封装 / CLI / 桌面端离屏 + 实机 Win32 DWM）
+# 若同一终端刚跑过离屏单测，先清除 QT_QPA_PLATFORM，否则实机 Win32 DWM 场景会跳过
+Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+
+# 快速验收（安全 / FFmpeg 续传转封装 / CLI / 桌面端离屏 + 实机 Win32 DWM；非 150% DPI 屏上 150% 门禁会自动 SKIP）
 python -B -O scripts/run_acceptance.py --mode quick
 
-# 全量验收（包含 Playwright MCP 无头 Edge 边录边看 DOM/无障碍树闭环）
+# 全量验收（额外通过 npx 拉起 @playwright/mcp + 无头 Microsoft Edge 跑完边录边看 DOM/无障碍树闭环，需 Node.js + Edge + 联网）
 python -B -O scripts/run_acceptance.py --mode full
 ```
 
-详见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+</details>
 
-## 安全与合规提示
+---
 
-- 切勿公开上传 `.natslive-data/`、`auth.json`、`private_inputs/`、带完整签名参数的 URL、代理凭据或未脱敏日志。
-- 本项目按 [LICENSE](LICENSE)（MIT）提供；软件按“现状”提供，非官方接口可能随时变更，账号与个人留存合规边界由使用者自行负责。
+## 文档索引、许可与第三方声明
+
+- 架构分层索引：[ARCHITECTURE.md](ARCHITECTURE.md)
+- 完整性分档、自愈与白名单契约：[docs/RELIABILITY.md](docs/RELIABILITY.md)
+- 端到端实证验收规范：[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)
+- 参与贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
+
+本项目源码按 [MIT License](LICENSE) 开源；运行依赖（如 PySide6、FFmpeg）及随仓分发的第三方前端/图标资产（`hls.js` Apache-2.0、`@fluentui/svg-icons` MIT）的完整许可说明见 [NOTICE](NOTICE)。

@@ -6,35 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Security
-- Hardened Windows DACL permissions on dedicated `private_inputs/` directories, `auth_state.json`, atomic temp files (restricted before writing secret bytes), and `.refresh.lock` via pure Win32 `SetNamedSecurityInfoW`, with automatic self-heal on `TokenManager.from_file()` and read-only ACL checks in `doctor` (R8).
-- Excluded `LOST` from safe reclaim candidates, enforced full `verified/<run_id>.ts` size/SHA-256/inode-independence verification in `inspect_storage()` and pre-execution re-checks in `reclaim_runs()`, and added `SHQueryRecycleBinW` volume pre-checks with honest Recycle Bin policy wording (R1, `storage.shell.undo`).
-- Strictly disabled and guarded real account, doctor, storage, and output entries in `--preview` offline mode (R2).
+> 说明：以下记录反映当前 `main` 分支的 **V2 单核重构**演进（源码包版本待下次发版递增，当前 `pyproject.toml` 仍标记 `0.1.0`）。
 
-### Fixed
-- Added restart-time ledger reconciliation (`Planner.reconcile_recovered()`) before dispatch so interrupted runs whose archive already committed `VERIFIED`/`ALREADY_COMPLETE` restore `done` + `t.files` with zero duplicate VOD dispatch, while corrupt/missing/unreadable/origin-mismatched cases fail closed to `review` (R10).
-- Added locked re-check inside `_FileLock` during offline `setup_auth_state()` to prevent concurrent unverified overwrites (R4).
-- Unified `mkdir`, ACL, lock, and `StorageError` handling in `setup_auth_state()` and desktop auth wizard with clear redacted Chinese error messages and retryable UI (R7).
-- Added per-directory fine-grained reclaim reporting (`partial_ids`, `details`, accurate `reclaimed_bytes`) and honest three-state desktop dialogs (R3).
-- Wired real-time allowlisted `HTTP_403` backend alerts through `Supervisor.emit_alert` with sticky 403 retention and accurate 1-based attempt numbering across retries without leaking raw URLs/tokens (R9).
-- Preserved authoritative ledger `PARTIAL` status in `desktop/engine.py` instead of rewriting to `UNKNOWN` so `RESTARTED` runs honor `replay="yes"` auto-backup (R11).
-- Added cursor-based pagination, malformed `pageInfo` / duplicate cursor / out-of-order / `max_pages` truncation detection (`COVERAGE_INCOMPLETE`, exit code `2`), and consistent `COVERAGE_GAP` naming in `scripts/live_window_probe.py` (R5).
+### Architecture & Core (V2)
+- Replaced external V1 downloaders (`Streamlink` / `N_m3u8DL-RE`) with a native `urllib3` HLS recording engine (`recorder/hls.py`) supporting high-concurrency live/VOD fetching, SHA-256 tail-verified VOD resume across signed URL rotations, and single-pass FFmpeg MP4/TS remux delivery (`recorder/remux.py`).
+- Consolidated all runtime state into a single portable SQLite database (`.natslive-data/app.sqlite`, schema v2 with atomic v1→v2 migration adding `artifacts.continuity_json`) and DACL-hardened `.natslive-data/auth.json`.
+- Enforced strict L0–L5 unidirectional layer boundaries (`recorder/*` never imports `desktop/*`; `desktop/services.py` is the sole `recorder.*` bridge) via AST static checks in `tests/test_architecture_boundaries.py`.
+- Added thin V2 CLI (`recorder/cli.py` + `recorder/commands.py`) covering `record`, `status`, `doctor` (`--read-only`, `--bundle`), `auth status|import`, and non-destructive `migrate-v1`.
+- Adopted official Android client allowlisted GraphQL queries (`TopPage`, `ScheduledEpisodes`, `FavoriteEpisodeList`, `Category`, `EpisodeDetail`, `ArchiveDetail`) with structured `query_hash` diagnostics for HTTP 400 allowlist rejections.
 
-### Improved
-- Aligned `docs/RELIABILITY.md` and `README.md` with current `auth-setup`, `doctor` / `doctor --deep` boundaries, reclaimable states, and dynamic offline test counts (R6, R12).
-- Configured UTF-8 console output automatically in `recorder.cli` to prevent garbled Chinese text in Windows PowerShell.
-- Added fail-fast pre-validation to manual `verify` so missing product/playlist files or invalid `--work` roots never create directories or index entries; added `diagnostic_only` and human-readable `note` explanations.
-- Added safe, redacted Chinese diagnostic details for `CredentialError` (e.g., missing `--from-file` path vs invalid JSON) without echoing paths or tokens.
-- Added a clear `stderr` hint when `list` succeeds with zero on-air episodes while keeping `stdout` valid JSON (`[]`).
-- Formatted sub-MB sizes in `storage` as KB/B instead of `0.0 MB` and sorted reclaimable candidates by size descending.
+### Desktop UI & Experience
+- Built a pure `PySide6-Essentials` Fluent 3 desktop UI with light/dark Design Tokens, native Win32 DWM frameless chrome (`desktop/chrome.py` + `desktop/windows.py`) across the main window and all 8 dialogs, zero dialog corner artifacts, and 150% DPI zero-drift geometry persistence across maximize/restore/relaunch.
+- Reorganized top navigation into 5 views (`节目表` / `过往回放` / `任务中心` / `成片库` / `通知`) with a single-line compact `MonitorBar` aligned 1:1 with landing sub-tabs, removing the redundant `active_streams_bar` and fixing object repr leakage.
+- Upgraded「任务中心」to a 4-bucket job-level workbench (`进行中` / `预约守候` / `排队下载` / `异常`) with 5s sliding-window speed telemetry, resumed-segment-aware ETA, retry/dismiss/cancel controls, and Library grade filters.
+- Recorded and rendered human-readable segment-gap timeline summaries and collapsible, sanitized M3U8/TS manifest correspondence drawers in「成片库」, decoupling VOD `ended_cleanly` from missing segments.
+- Made dual-camera (`both`) the desktop archival default with strict 3-state camera resolution (silent convergence on authoritatively known single-camera episodes; explicit runtime notice when unknown-camera episodes lack a secondary stream), merged Follow/Unfollow into a single stateful toggle, added cross-year `YYYY-MM-DD HH:MM` date display, and added configurable close-window behavior (`ask` / `tray` / `quit`) and HTTP(S) proxy settings.
+- Added a read-only loopback (`127.0.0.1`) live-watch HTTP server (`desktop/live_watch.py`) with random path tokens, DNS-rebinding `Host` checks, and `hls.js` dual-stream preview.
+
+### Verification & CI
+- Added a repeatable 5-pillar empirical acceptance runner (`scripts/run_acceptance.py` + `docs/ACCEPTANCE.md`) covering Playwright MCP headless Edge DOM/ARIA checks, HTTP security/traversal hunts, real FFmpeg resume/remux, CLI read-only & proxy redaction checks, offscreen PySide6 GUI checks, and live Win32 DWM 1.5x DPR + `PrintWindow` verification.
+- Hardened `NATSLIVE.cmd` argument pass-through, updated `NOTICE` bundled third-party asset attributions (`@fluentui/svg-icons v1.1.348`), and fixed Windows 8.3 short-path (`RUNNER~1`) test failures on GitHub Actions CI.
 
 ## [0.1.0] - 2026-12-21
 
 ### Added
-- Initial public source preview of NATSLIVE Recorder (Windows PySide6 desktop app `desktop/` + core CLI package `recorder/`).
+- Initial public V1 source preview of NATSLIVE Recorder (Windows PySide6 desktop app `desktop/` + core CLI package `recorder/`).
 - Live recording via Streamlink 8.6.3 and VOD recording via N_m3u8DL-RE 0.6.0.
 - SQLite authoritative ledger (`media/.natslive/recorder.sqlite`) and `verify.json` multi-factor integrity verification.
-- Self-service local account setup (`python -m recorder.cli auth-setup` / `auth-status` + desktop wizard) and environment diagnostics (`doctor` / `doctor --deep`).
-- Storage inspection and safe recycle-bin reclamation (`storage` / `reclaim`).
-- Operational and diagnostic scripts under `scripts/`, reliability documentation under `docs/RELIABILITY.md`, and standard Python metadata (`pyproject.toml`, `.gitattributes`).
-- Unified deterministic offline test suite under `tests/` (229 tests using local loopback and synthetic fixtures).
+- Self-service local account setup (`auth-setup` / `auth-status` + desktop wizard), environment diagnostics (`doctor` / `doctor --deep`), and storage inspection / safe recycle-bin reclamation.
+- Unified deterministic offline test suite under `tests/` using local loopback and synthetic fixtures.

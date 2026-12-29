@@ -459,7 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="查看任务、成片与未读通知")
 
-    p_doc = sub.add_parser("doctor", help="运行 3 项环境自检")
+    p_doc = sub.add_parser("doctor", help="运行 4 项环境自检")
     p_doc.add_argument("--read-only", action="store_true", help="跳过输出目录写入探测")
     p_doc.add_argument("--bundle", action="store_true", help="输出脱敏排障包")
 

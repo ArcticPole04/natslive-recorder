@@ -6,8 +6,4 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-if /i "%~1"=="--preview" (
-  start "" pythonw.exe -B "%~dp0NATSLIVE.pyw" --preview
-) else (
-  start "" pythonw.exe -B "%~dp0NATSLIVE.pyw"
-)
+start "" pythonw.exe -B "%~dp0NATSLIVE.pyw" %*

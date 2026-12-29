@@ -58,10 +58,13 @@ python -B -O -m unittest discover -s tests -v
 涉及录制引擎、封装/自愈、CLI、本地实时观看或桌面端窗口/交互改动时，请额外运行实证验收脚本（详见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)）：
 
 ```powershell
-# 快速实证验收（含安全、FFmpeg 续传/转封装、CLI、离屏 GUI 及实机 Win32 DWM 校验）
+# 若同一终端刚跑过离屏单测，先清除 QT_QPA_PLATFORM，避免跳过实机 Win32 DWM 场景
+Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+
+# 快速实证验收（含安全、FFmpeg 续传/转封装、CLI、离屏 GUI 及实机 Win32 DWM；非 150% DPI 屏上 150% 门禁会自动 SKIP）
 python -B -O scripts/run_acceptance.py --mode quick
 
-# 全量实证验收（额外执行 Playwright MCP 无头 Edge 边录边看 DOM/无障碍树闭环）
+# 全量实证验收（额外执行 Playwright MCP 无头 Edge 边录边看闭环，需 Node.js npx + Edge + 联网）
 python -B -O scripts/run_acceptance.py --mode full
 ```
 
