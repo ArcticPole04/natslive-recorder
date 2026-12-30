@@ -20,10 +20,26 @@ from scripts import run_acceptance as acc  # noqa: E402
 
 class TestWatchHtmlAccessibilityAndResilience(unittest.TestCase):
     def setUp(self) -> None:
-        self.html = (REPO_ROOT / "desktop" / "assets" / "watch.html").read_text(encoding="utf-8")
+        assets = REPO_ROOT / "desktop" / "assets"
+        self.html = (assets / "watch.html").read_text(encoding="utf-8")
+        self.css = (assets / "watch.css").read_text(encoding="utf-8")
+        self.js = (assets / "watch.js").read_text(encoding="utf-8")
 
     def test_inline_favicon_prevents_403_console_error(self) -> None:
         self.assertIn('<link rel="icon" href="data:,">', self.html)
+
+    def test_externalized_assets_and_strict_csp(self) -> None:
+        from desktop import live_watch
+
+        self.assertIn('<link rel="stylesheet" href="assets/watch.css">', self.html)
+        self.assertIn('<script src="assets/watch.js" defer></script>', self.html)
+        self.assertNotIn("<style>", self.html)
+        self.assertNotIn('style="', self.html)
+        self.assertNotIn("<script>", self.html)
+        self.assertNotIn("unsafe-inline", live_watch._CSP_HEADER)
+        self.assertIn("object-src 'none'", live_watch._CSP_HEADER)
+        self.assertIn("base-uri 'none'", live_watch._CSP_HEADER)
+        self.assertIn("form-action 'none'", live_watch._CSP_HEADER)
 
     def test_all_sliders_have_aria_labels(self) -> None:
         self.assertIn('id="volA"', self.html)
@@ -36,16 +52,81 @@ class TestWatchHtmlAccessibilityAndResilience(unittest.TestCase):
     def test_status_and_disconnect_alert_landmarks_present(self) -> None:
         self.assertIn('id="emptyBanner" role="status" aria-live="polite"', self.html)
         self.assertIn('id="disconnectBanner" role="alert" aria-live="assertive"', self.html)
-        self.assertIn("handlePollFailure", self.html)
-        self.assertIn("els.slotA.inert = overlayActive", self.html)
-        self.assertIn("els.slotB.inert = slotBHidden", self.html)
+        self.assertIn("handlePollFailure", self.js)
+        self.assertIn("els.slotA.inert = overlayActive", self.js)
+        self.assertIn("els.slotB.inert = slotBHidden", self.js)
 
     def test_disconnected_guards_abort_and_preferred_fallback(self) -> None:
-        self.assertIn("if (state.disconnected) return;", self.html)
-        self.assertIn("els.selA.disabled = state.disconnected", self.html)
-        self.assertIn("AbortController", self.html)
-        self.assertIn("if (mySeq !== state.pollSeq) return;", self.html)
-        self.assertIn("function pickPreferredStreams()", self.html)
+        self.assertIn("if (state.disconnected) return;", self.js)
+        self.assertIn("els.selA.disabled = state.disconnected", self.js)
+        self.assertIn("AbortController", self.js)
+        self.assertIn("if (mySeq !== state.pollSeq) return;", self.js)
+        self.assertIn("function pickPreferredStreams()", self.js)
+
+    def test_visibility_pagehide_theme_sync_and_button_space_guard(self) -> None:
+        self.assertIn('addEventListener("visibilitychange"', self.js)
+        self.assertIn('addEventListener("pagehide"', self.js)
+        self.assertIn('addEventListener("pageshow"', self.js)
+        self.assertIn("state.pollSeq += 1;", self.js)
+        self.assertIn("if (ev.ctrlKey || ev.metaKey || ev.altKey) return;", self.js)
+        self.assertIn('["BUTTON", "A"].includes(target.tagName)', self.js)
+        self.assertIn("target.isContentEditable", self.js)
+        self.assertIn("document.documentElement.dataset.theme = themeParam", self.js)
+        self.assertIn('html[data-theme="light"]', self.css)
+        self.assertIn('html[data-theme="dark"]', self.css)
+        self.assertIn(":focus-visible", self.css)
+
+    def test_live_contract_probe_help_readonly_and_verdicts(self) -> None:
+        import hashlib
+        from scripts import check_live_contract as probe
+
+        # CLI --help works cleanly without network
+        cp = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check_live_contract.py"), "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="natslive_probe_unit_") as td:
+            data_dir = Path(td)
+            # Missing auth -> exit 1
+            self.assertEqual(probe.main(["--data-dir", str(data_dir), "--json"]), 1)
+
+            # Present auth -> strictly read-only on --data-dir (bit-identical, zero lock files created)
+            auth_file = data_dir / "auth.json"
+            auth_payload = json.dumps({"refresh_token": "rt-demo", "api_key": "ak-demo"}).encode("utf-8")
+            auth_file.write_bytes(auth_payload)
+            before_sha = hashlib.sha256(auth_file.read_bytes()).hexdigest()
+
+            class _OkClient:
+                TOPPAGE_QUERY = probe.SourceClient.TOPPAGE_QUERY
+                SCHEDULED_EPISODES_QUERY = probe.SourceClient.SCHEDULED_EPISODES_QUERY
+
+                def __init__(self, cfg=None, tokens=None):
+                    self.tokens = tokens
+
+                def _graphql(self, _q, _v, *, return_400_payload=False):
+                    return 200, {"data": {"scheduledEpisodes": {"edges": []}}}
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(probe, "SourceClient", _OkClient):
+                rc_ok = probe.main(["--data-dir", str(data_dir), "--json"])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(hashlib.sha256(auth_file.read_bytes()).hexdigest(), before_sha)
+            self.assertEqual([p.name for p in data_dir.iterdir()], ["auth.json"])
+
+            class _RejectClient(_OkClient):
+                def _graphql(self, _q, _v, *, return_400_payload=False):
+                    return 400, {"errors": [{"message": "operation rejected"}]}
+
+            with mock.patch.object(probe, "SourceClient", _RejectClient):
+                rc_400 = probe.main(["--data-dir", str(data_dir), "--json"])
+            self.assertEqual(rc_400, 2)
+            self.assertEqual([p.name for p in data_dir.iterdir()], ["auth.json"])
 
     def test_no_v1_jargon_in_empty_banner(self) -> None:
         self.assertNotIn("phase=live", self.html)

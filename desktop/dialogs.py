@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import shutil
+import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
@@ -27,6 +30,69 @@ _QUALITY_LABELS: dict[str, str] = {
 def _safe_parent(parent: object) -> W.QWidget | None:
     """Guard against QPushButton.clicked(bool) accidentally passing False as parent."""
     return parent if isinstance(parent, W.QWidget) else None
+
+
+class _TaskSignalEmitter(C.QObject):
+    finished = C.Signal(object, object)
+
+
+class _DialogAsyncRunner(C.QObject):
+    """Run blocking backend calls off the Qt UI thread with safe dialog-close cancellation."""
+
+    def __init__(self, dlg: W.QDialog) -> None:
+        super().__init__(dlg)
+        self._cancelled = False
+        self._active_count = 0
+        dlg.finished.connect(self.cancel)
+        dlg.destroyed.connect(self.cancel)
+
+    def cancel(self, *_args: object) -> None:
+        self._cancelled = True
+
+    @property
+    def busy(self) -> bool:
+        return self._active_count > 0
+
+    def start(
+        self,
+        work: Callable[[], Any],
+        on_done: Callable[[Any, BaseException | None], None],
+    ) -> None:
+        self._active_count += 1
+        done_called = False
+        emitter = _TaskSignalEmitter(self)
+
+        def _deliver(result: object, exc: object) -> None:
+            nonlocal done_called
+            if done_called:
+                return
+            done_called = True
+            self._active_count = max(0, self._active_count - 1)
+            try:
+                emitter.deleteLater()
+            except RuntimeError:
+                pass
+            if self._cancelled:
+                return
+            on_done(result, exc if isinstance(exc, BaseException) else None)
+
+        emitter.finished.connect(_deliver, C.Qt.ConnectionType.QueuedConnection)
+
+        def _run() -> None:
+            res: object = None
+            err: BaseException | None = None
+            try:
+                res = work()
+            except BaseException as exc:
+                err = exc
+            if self._cancelled:
+                return
+            try:
+                emitter.finished.emit(res, err)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_run, daemon=True, name="natslive-dialog-worker").start()
 
 
 def _exec_dialog(dlg: W.QDialog) -> bool:
@@ -294,10 +360,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     g_lay.addWidget(widgets.Divider())
     theme_row = W.QHBoxLayout()
-    theme_row.addWidget(widgets.label("界面主题", "muted"))
+    theme_lbl = widgets.label("界面主题", "muted")
+    theme_row.addWidget(theme_lbl)
     theme_row.addStretch()
     theme_combo = W.QComboBox()
     theme_combo.setObjectName("theme_combo")
+    theme_combo.setAccessibleName("界面主题")
+    theme_lbl.setBuddy(theme_combo)
     for text, value in (("跟随系统", "system"), ("浅色", "light"), ("深色", "dark")):
         theme_combo.addItem(text, value)
     cur_theme = str(settings.get("ui_theme") or "system")
@@ -308,10 +377,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     g_lay.addLayout(theme_row)
 
     close_row = W.QHBoxLayout()
-    close_row.addWidget(widgets.label("点击关闭按钮时", "muted"))
+    close_lbl = widgets.label("点击关闭按钮时", "muted")
+    close_row.addWidget(close_lbl)
     close_row.addStretch()
     close_action_combo = W.QComboBox()
     close_action_combo.setObjectName("close_action_combo")
+    close_action_combo.setAccessibleName("点击关闭按钮时")
+    close_lbl.setBuddy(close_action_combo)
     for text, value in (
         ("每次询问", "ask"),
         ("最小化到系统托盘", "tray"),
@@ -330,10 +402,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     g_lay.addWidget(widgets.label("网络代理", "subtitle"))
 
     proxy_mode_row = W.QHBoxLayout()
-    proxy_mode_row.addWidget(widgets.label("代理模式", "muted"))
+    proxy_mode_lbl = widgets.label("代理模式", "muted")
+    proxy_mode_row.addWidget(proxy_mode_lbl)
     proxy_mode_row.addStretch()
     proxy_mode_combo = W.QComboBox()
     proxy_mode_combo.setObjectName("proxy_mode_combo")
+    proxy_mode_combo.setAccessibleName("代理模式")
+    proxy_mode_lbl.setBuddy(proxy_mode_combo)
     for text, value in (
         ("跟随系统代理（默认）", "system"),
         ("不使用代理（直连）", "none"),
@@ -351,9 +426,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     pu_lay = W.QVBoxLayout(proxy_url_wrap)
     pu_lay.setContentsMargins(0, 0, 0, 0)
     pu_lay.setSpacing(6)
+    proxy_url_lbl = widgets.label("自定义代理地址", "muted")
     proxy_url_edit = W.QLineEdit(str(settings.get("proxy_url") or ""))
     proxy_url_edit.setObjectName("proxy_url_edit")
+    proxy_url_edit.setAccessibleName("自定义代理地址")
+    proxy_url_lbl.setBuddy(proxy_url_edit)
     proxy_url_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 http://user:pass@127.0.0.1:7890")
+    pu_lay.addWidget(proxy_url_lbl)
     pu_lay.addWidget(proxy_url_edit)
     pu_lay.addWidget(
         widgets.label(
@@ -385,10 +464,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     r_lay.setSpacing(12)
     r_lay.addWidget(widgets.label("录制与保存", "subtitle"))
 
-    r_lay.addWidget(widgets.label("成片保存目录", "muted"))
+    out_dir_lbl = widgets.label("成片保存目录", "muted")
+    r_lay.addWidget(out_dir_lbl)
     dir_row = W.QHBoxLayout()
     out_dir_edit = W.QLineEdit(str(settings.get("output_dir") or current_out_dir))
     out_dir_edit.setObjectName("output_dir_edit")
+    out_dir_edit.setAccessibleName("成片保存目录")
+    out_dir_lbl.setBuddy(out_dir_edit)
     out_dir_edit.setPlaceholderText(current_out_dir)
     out_dir_edit.setCursorPosition(0)
     out_dir_edit.setToolTip(out_dir_edit.text().strip() or current_out_dir)
@@ -419,6 +501,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     quality_combo = W.QComboBox()
     quality_combo.setObjectName("quality_combo")
+    quality_combo.setAccessibleName("默认录制画质")
     for q in services.QUALITY_CHOICES:
         quality_combo.addItem(_QUALITY_LABELS.get(q, q), q)
     cur_quality = str(settings.get("quality") or "best")
@@ -428,6 +511,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     default_camera_combo = W.QComboBox()
     default_camera_combo.setObjectName("default_camera_combo")
+    default_camera_combo.setAccessibleName("默认录制机位")
     for cam_label, cam_val in widgets.BOOKING_CAMERA_OPTIONS:
         default_camera_combo.addItem(cam_label, cam_val)
     cur_def_cam = str(settings.get("default_camera") or "both").strip().lower()
@@ -438,12 +522,14 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     runtime_wrap = W.QHBoxLayout()
     runtime_combo = W.QComboBox()
     runtime_combo.setObjectName("runtime_combo")
+    runtime_combo.setAccessibleName("单场最长录制时长")
     for sec in services.RUNTIME_PRESETS_S:
         runtime_combo.addItem(_format_runtime_preset(sec), sec)
     runtime_combo.addItem("自定义秒数…", -1)
     runtime_spin = widgets.spinbox(
         60, 86400, int(settings.get("max_runtime_s") or 14400), suffix=" 秒", object_name="runtime_custom_spin"
     )
+    runtime_spin.setAccessibleName("自定义最长录制秒数")
     cur_runtime = int(settings.get("max_runtime_s") or 14400)
     rt_idx = runtime_combo.findData(cur_runtime)
     if rt_idx >= 0:
@@ -484,10 +570,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     a_lay.addWidget(widgets.label("封装与回放补全", "subtitle"))
 
     container_row = W.QHBoxLayout()
-    container_row.addWidget(widgets.label("成片封装格式", "muted"))
+    container_lbl = widgets.label("成片封装格式", "muted")
+    container_row.addWidget(container_lbl)
     container_row.addStretch()
     container_combo = W.QComboBox()
     container_combo.setObjectName("container_combo")
+    container_combo.setAccessibleName("成片封装格式")
+    container_lbl.setBuddy(container_combo)
     container_combo.addItem("MP4（单遍无损转封装，推荐）", "mp4")
     container_combo.addItem("TS（零拷贝原片）", "ts")
     cur_container = str(settings.get("container") or "mp4").lower()
@@ -535,10 +624,13 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     )
 
     a_lay.addWidget(widgets.Divider())
-    a_lay.addWidget(widgets.label("自定义 FFmpeg 路径（可选）", "muted"))
+    ffmpeg_lbl = widgets.label("自定义 FFmpeg 路径（可选）", "muted")
+    a_lay.addWidget(ffmpeg_lbl)
     ff_row = W.QHBoxLayout()
     ffmpeg_edit = W.QLineEdit(str(settings.get("ffmpeg_path") or ""))
     ffmpeg_edit.setObjectName("ffmpeg_edit")
+    ffmpeg_edit.setAccessibleName("自定义 FFmpeg 路径")
+    ffmpeg_lbl.setBuddy(ffmpeg_edit)
     ffmpeg_edit.setPlaceholderText("留空自动发现系统或内置 FFmpeg")
     ff_row.addWidget(ffmpeg_edit, 1)
 
@@ -565,6 +657,7 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     f_lay.addWidget(widgets.label("已关注出演者", "subtitle"))
     follows_list = W.QListWidget()
     follows_list.setObjectName("follows_list")
+    follows_list.setAccessibleName("已关注出演者")
     pending_follows = list(settings.get("follows") or [])
     for name in pending_follows:
         follows_list.addItem(str(name))
@@ -974,30 +1067,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     body_lay, footer_lay = widgets.build_dialog_chrome(
         dlg, "环境自检", preset="standard"
     )
-
-    report = win.backend.run_diagnostics(probe_write=True)
-    checks = list(report.get("checks") or [])
-    bundle = str(report.get("bundle") or "")
-    has_fail = any(str(c.get("status") or "").lower() == "fail" for c in checks)
-    has_warn = any(str(c.get("status") or "").lower() == "warn" for c in checks)
-    # Hide internal technical runtime check ("database") from primary cards when healthy;
-    # full technical metrics always remain inside the collapsed technical details & bundle.
-    visible_checks = [
-        c
-        for c in checks
-        if str(c.get("key") or "") != "database"
-        or str(c.get("status") or "").lower() != "ok"
-    ]
-
-    if has_fail:
-        verdict = "存在必选问题"
-        verdict_desc = "请根据下方提示修复后重新检测。"
-    elif has_warn:
-        verdict = "受限"
-        verdict_desc = "核心功能可运行，但部分选项需要注意。"
-    else:
-        verdict = "就绪"
-        verdict_desc = "静态配置、本地记录读写与最近一次排期状态均正常，可以开始录制。"
+    runner = _DialogAsyncRunner(dlg)
 
     scroll = W.QScrollArea()
     scroll.setWidgetResizable(True)
@@ -1011,47 +1081,48 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     banner = W.QFrame()
     banner.setObjectName("info_banner")
     banner.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
-    if not has_fail and not has_warn:
-        banner.setProperty("accent", "brand")
     b_lay = W.QVBoxLayout(banner)
     b_lay.setContentsMargins(16, 12, 16, 12)
     b_lay.setSpacing(2)
-    b_lay.addWidget(widgets.label(f"自检结论：{verdict}", "subtitle"))
-    b_lay.addWidget(widgets.label(verdict_desc, "muted"))
+    banner_title = widgets.label("自检结论：正在检测…", "subtitle")
+    banner_desc = widgets.label(
+        "正在检查账号凭据、FFmpeg、输出目录与本地记录，请稍候…", "muted", wrap=True
+    )
+    b_lay.addWidget(banner_title)
+    b_lay.addWidget(banner_desc)
     content_lay.addWidget(banner)
 
-    cards: list[W.QFrame] = []
-    for item in visible_checks:
-        card = _make_check_card(item)
-        card.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
-        cards.append(card)
-        content_lay.addWidget(card)
+    cards_host = W.QWidget()
+    cards_lay = W.QVBoxLayout(cards_host)
+    cards_lay.setContentsMargins(0, 0, 0, 0)
+    cards_lay.setSpacing(12)
+    content_lay.addWidget(cards_host)
 
     tech_toggle = W.QPushButton("展开技术详情 ▸")
     tech_toggle.setObjectName("advanced_toggle")
     tech_toggle.setCursor(C.Qt.PointingHandCursor)
+    tech_toggle.setEnabled(False)
     content_lay.addWidget(tech_toggle)
 
     tech_box = W.QPlainTextEdit()
     tech_box.setObjectName("diag_tech_box")
     tech_box.setReadOnly(True)
     tech_box.setLineWrapMode(W.QPlainTextEdit.NoWrap)
-    tech_box.setPlainText(bundle)
+    tech_box.setPlainText("")
     # Single-scrollbar hygiene (P1-9): disable inner vertical scrollbar and expand to full
     # document height with no hard cap so long reports remain 100% reachable via outer scroll.
     tech_box.setVerticalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
     tech_box.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAsNeeded)
     tech_box.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Fixed)
-    block_count = max(6, tech_box.document().blockCount())
-    line_h = max(18, tech_box.fontMetrics().lineSpacing())
-    hbar_pad = 18
-    tech_box.setFixedHeight(block_count * line_h + hbar_pad + 24)
     tech_box.setVisible(False)
     content_lay.addWidget(tech_box)
 
     content_lay.addStretch()
     scroll.setWidget(content)
     body_lay.addWidget(scroll, 1)
+
+    cards: list[W.QFrame] = []
+    bundle_holder: list[str] = [""]
 
     def _toggle_tech(_checked: bool = False) -> None:
         show = not tech_box.isVisible()
@@ -1072,7 +1143,7 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     copy_clear_timer.timeout.connect(copy_status_lbl.clear_feedback)
 
     def _copy_report(_checked: bool = False) -> None:
-        if _copy_text_to_clipboard(bundle):
+        if _copy_text_to_clipboard(bundle_holder[0]):
             copy_status_lbl.set_feedback("已复制排障报告", "success")
             copy_clear_timer.start()
             if hasattr(win, "set_status"):
@@ -1083,10 +1154,13 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             copy_status_lbl.set_feedback("剪贴板不可用", "warning")
             copy_clear_timer.start()
 
+    copy_btn = widgets.button("复制排障报告", _copy_report)
+    copy_btn.setEnabled(False)
+
     footer_lay.addWidget(
         widgets.button("打开账号接入…", lambda _checked=False: auth_setup_dialog(win, dlg))
     )
-    footer_lay.addWidget(widgets.button("复制排障报告", _copy_report))
+    footer_lay.addWidget(copy_btn)
     footer_lay.addWidget(copy_status_lbl, 1)
     footer_lay.addWidget(widgets.button("关闭", dlg.accept, "primary"))
 
@@ -1095,7 +1169,98 @@ def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.tech_toggle = tech_toggle  # type: ignore[attr-defined]
     dlg.tech_box = tech_box  # type: ignore[attr-defined]
     dlg.copy_status_lbl = copy_status_lbl  # type: ignore[attr-defined]
-    dlg.report = report  # type: ignore[attr-defined]
+    dlg.copy_btn = copy_btn  # type: ignore[attr-defined]
+    dlg.report = None  # type: ignore[attr-defined]
+    dlg._async_runner = runner  # type: ignore[attr-defined]
+    dlg.is_busy = lambda: runner.busy  # type: ignore[attr-defined]
+
+    def _apply_report(report: object, exc: BaseException | None) -> None:
+        while cards_lay.count():
+            child = cards_lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        cards.clear()
+
+        if exc is not None or not isinstance(report, dict):
+            uerr = services.humanize_error(exc or "diagnostics failed")
+            banner.setProperty("accent", "")
+            banner.style().unpolish(banner)
+            banner.style().polish(banner)
+            banner_title.setText("自检结论：检测失败")
+            banner_desc.setText(f"{uerr.summary}。{uerr.suggestion}" if uerr.suggestion else uerr.summary)
+            bundle_text = uerr.detail or uerr.summary
+            bundle_holder[0] = bundle_text
+            tech_box.setPlainText(bundle_text)
+            block_count = max(6, tech_box.document().blockCount())
+            line_h = max(18, tech_box.fontMetrics().lineSpacing())
+            tech_box.setFixedHeight(block_count * line_h + 42)
+            tech_toggle.setEnabled(True)
+            copy_btn.setEnabled(True)
+            dlg.report = {"ok": False, "checks": [], "bundle": bundle_text}  # type: ignore[attr-defined]
+            return
+
+        try:
+            checks = list(report.get("checks") or [])
+            bundle = str(report.get("bundle") or "")
+            bundle_holder[0] = bundle
+            has_fail = any(str(c.get("status") or "").lower() == "fail" for c in checks)
+            has_warn = any(str(c.get("status") or "").lower() == "warn" for c in checks)
+            # Hide internal technical runtime check ("database") from primary cards when healthy;
+            # full technical metrics always remain inside the collapsed technical details & bundle.
+            visible_checks = [
+                c
+                for c in checks
+                if str(c.get("key") or "") != "database"
+                or str(c.get("status") or "").lower() != "ok"
+            ]
+            if has_fail:
+                verdict = "存在必选问题"
+                verdict_desc = "请根据下方提示修复后重新检测。"
+            elif has_warn:
+                verdict = "受限"
+                verdict_desc = "核心功能可运行，但部分选项需要注意。"
+            else:
+                verdict = "就绪"
+                verdict_desc = "静态配置、本地记录读写与最近一次排期状态均正常，可以开始录制。"
+
+            banner.setProperty("accent", "brand" if (not has_fail and not has_warn) else "")
+            banner.style().unpolish(banner)
+            banner.style().polish(banner)
+            banner_title.setText(f"自检结论：{verdict}")
+            banner_desc.setText(verdict_desc)
+
+            for item in visible_checks:
+                card = _make_check_card(item)
+                card.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Minimum)
+                cards.append(card)
+                cards_lay.addWidget(card)
+
+            tech_box.setPlainText(bundle)
+            block_count = max(6, tech_box.document().blockCount())
+            line_h = max(18, tech_box.fontMetrics().lineSpacing())
+            hbar_pad = 18
+            tech_box.setFixedHeight(block_count * line_h + hbar_pad + 24)
+            dlg.report = report  # type: ignore[attr-defined]
+        except Exception as ui_exc:
+            uerr = services.humanize_error(ui_exc)
+            banner.setProperty("accent", "")
+            banner.style().unpolish(banner)
+            banner.style().polish(banner)
+            banner_title.setText("自检结论：展示结果失败")
+            banner_desc.setText(uerr.summary)
+            bundle_holder[0] = uerr.detail or uerr.summary
+            tech_box.setPlainText(bundle_holder[0])
+            block_count = max(6, tech_box.document().blockCount())
+            line_h = max(18, tech_box.fontMetrics().lineSpacing())
+            tech_box.setFixedHeight(block_count * line_h + 42)
+            dlg.report = {"ok": False, "checks": [], "bundle": bundle_holder[0]}  # type: ignore[attr-defined]
+        finally:
+            tech_toggle.setEnabled(True)
+            copy_btn.setEnabled(True)
+
+    run_diag_fn = win.backend.run_diagnostics
+    runner.start(lambda: run_diag_fn(probe_write=True), _apply_report)
     return dlg
 
 
@@ -1196,9 +1361,15 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     mp_lay = W.QVBoxLayout(manual_panel)
     mp_lay.setContentsMargins(12, 10, 12, 10)
     mp_lay.setSpacing(8)
-    mp_lay.addWidget(widgets.label("刷新凭据（Refresh Token）", "muted"))
+    rt_lbl = widgets.label("刷新凭据（Refresh Token）", "muted")
+    refresh_edit.setAccessibleName("刷新凭据（Refresh Token）")
+    rt_lbl.setBuddy(refresh_edit)
+    mp_lay.addWidget(rt_lbl)
     mp_lay.addWidget(refresh_row)
-    mp_lay.addWidget(widgets.label("接口密钥（API Key）", "muted"))
+    ak_lbl = widgets.label("接口密钥（API Key）", "muted")
+    api_key_edit.setAccessibleName("接口密钥（API Key）")
+    ak_lbl.setBuddy(api_key_edit)
+    mp_lay.addWidget(ak_lbl)
     mp_lay.addWidget(api_key_row)
     manual_panel.setVisible(False)
 
@@ -1223,6 +1394,7 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         except Exception as exc:
             uerr = services.humanize_error(exc)
             msg_lbl.set_feedback(f"识别失败：{uerr.summary}", "error", tooltip=uerr.detail)
+            paste_edit.setFocus()
             return False
         if isinstance(parsed, tuple) and len(parsed) >= 2:
             rt, ak = parsed[0], parsed[1]
@@ -1231,17 +1403,18 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             ak = str(parsed.get("api_key") or "")
         else:
             _set_manual_visible(True)
-            msg_lbl.set_feedback("未能自动识别凭据格式，请在下方手动填写。", "warning")
+            msg_lbl.set_feedback("未能自动识别凭据格式，请检查粘贴内容或在下方手动填写。", "warning")
+            paste_edit.setFocus()
             return False
         if rt:
             refresh_edit.setText(str(rt))
         if ak:
             api_key_edit.setText(str(ak))
-        paste_edit.clear()
         if not rt or not ak:
             _set_manual_visible(True)
-            msg_lbl.set_feedback("仅识别到部分凭据，请补全下方空缺项。", "warning")
+            msg_lbl.set_feedback("仅识别到部分凭据，请补全下方空缺项或检查粘贴内容。", "warning")
             return False
+        paste_edit.clear()
         msg_lbl.set_feedback("已识别并填入凭据，粘贴区已自动清空；点击「保存凭据」即可。", "success")
         return True
 
@@ -1251,10 +1424,17 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             msg_lbl.set_feedback("请先粘贴凭据内容，或点击「导入凭据文件…」。", "warning")
             paste_edit.setFocus()
             return
+        _apply_parsed_auth(raw)
+
+    def _wipe_sensitive_fields(*_args: object) -> None:
         try:
-            _apply_parsed_auth(raw)
-        finally:
             paste_edit.clear()
+            refresh_edit.clear()
+            api_key_edit.clear()
+        except RuntimeError:
+            pass
+
+    dlg.finished.connect(_wipe_sensitive_fields)
 
     def _choose_json_file(_checked: bool = False) -> None:
         chosen, _ = W.QFileDialog.getOpenFileName(
@@ -1290,12 +1470,17 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     action_row.addStretch()
     c_lay.addLayout(action_row)
 
-    c_lay.addWidget(widgets.label("或粘贴凭据内容自动识别", "muted"))
+    paste_lbl = widgets.label("或粘贴凭据内容自动识别", "muted")
+    paste_edit.setAccessibleName("粘贴账号凭据内容")
+    paste_lbl.setBuddy(paste_edit)
+    c_lay.addWidget(paste_lbl)
     c_lay.addWidget(paste_edit)
 
     parse_row = W.QHBoxLayout()
-    parse_row.addWidget(widgets.button("自动识别", _parse_paste))
-    parse_row.addWidget(widgets.button("清空", lambda _checked=False: paste_edit.clear(), "subtle"))
+    parse_btn = widgets.button("自动识别", _parse_paste)
+    clear_paste_btn = widgets.button("清空", lambda _checked=False: paste_edit.clear(), "subtle")
+    parse_row.addWidget(parse_btn)
+    parse_row.addWidget(clear_paste_btn)
     parse_row.addStretch()
     c_lay.addLayout(parse_row)
 
@@ -1311,7 +1496,38 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     body_lay.addWidget(scroll, 1)
     body_lay.addWidget(msg_lbl)
 
+    runner = _DialogAsyncRunner(dlg)
+    auth_committed = False
+
+    def _set_auth_busy(busy: bool, *, verify: bool = True) -> None:
+        for w in (
+            save_btn,
+            choose_file_btn,
+            login_btn,
+            parse_btn,
+            clear_paste_btn,
+            refresh_edit,
+            api_key_edit,
+            paste_edit,
+            verify_chk,
+        ):
+            w.setEnabled(not busy)
+        if busy:
+            save_btn.setText("验证并保存中…" if verify else "保存中…")
+            msg_lbl.set_feedback(
+                "正在在线验证并保存账号凭据，请稍候…" if verify else "正在保存账号凭据，请稍候…",
+                "info",
+            )
+        else:
+            save_btn.setText("保存凭据")
+
     def _save(_checked: bool = False) -> None:
+        nonlocal auth_committed
+        if auth_committed:
+            dlg.accept()
+            return
+        if runner.busy:
+            return
         _clear_invalid()
         rt = refresh_edit.text().strip()
         ak = api_key_edit.text().strip()
@@ -1330,28 +1546,46 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
                 "error",
             )
             return
-        try:
-            win.backend.save_auth(rt, ak, verify=verify_chk.isChecked())
-        except services.CredentialError as exc:
-            msg_lbl.set_feedback(services.describe_credential_error(exc), "error")
-            return
-        except (services.StorageError, OSError) as exc:
-            uerr = services.humanize_error(exc)
-            msg_lbl.set_feedback(f"凭据保存失败：{uerr.summary}", "error", tooltip=uerr.detail)
-            return
-        except Exception as exc:
-            uerr = services.humanize_error(exc)
-            msg_lbl.set_feedback(f"保存失败：{uerr.summary}", "error", tooltip=uerr.detail)
-            return
-        refresh_edit.clear()
-        api_key_edit.clear()
-        paste_edit.clear()
-        if hasattr(win, "set_status"):
-            win.set_status("账号凭据已安全保存", level="success")
-        else:
-            win.status.setText("账号凭据已安全保存")
-        win.render()
-        dlg.accept()
+        verify_flag = verify_chk.isChecked()
+        save_fn = win.backend.save_auth
+        _set_auth_busy(True, verify=verify_flag)
+
+        def _on_saved(_res: object, exc: BaseException | None) -> None:
+            nonlocal auth_committed
+            if exc is not None:
+                _set_auth_busy(False)
+                if isinstance(exc, services.CredentialError):
+                    msg_lbl.set_feedback(services.describe_credential_error(exc), "error")
+                elif isinstance(exc, (services.StorageError, OSError)):
+                    uerr = services.humanize_error(exc)
+                    msg_lbl.set_feedback(
+                        f"凭据保存失败：{uerr.summary}", "error", tooltip=uerr.detail
+                    )
+                else:
+                    uerr = services.humanize_error(exc)
+                    msg_lbl.set_feedback(f"保存失败：{uerr.summary}", "error", tooltip=uerr.detail)
+                return
+            auth_committed = True
+            _wipe_sensitive_fields()
+            try:
+                if hasattr(win, "set_status"):
+                    win.set_status("账号凭据已安全保存", level="success")
+                else:
+                    win.status.setText("账号凭据已安全保存")
+                win.render()
+            except Exception as ui_exc:
+                save_btn.setText("关闭")
+                save_btn.setEnabled(True)
+                uerr = services.humanize_error(ui_exc)
+                msg_lbl.set_feedback(
+                    f"凭据已保存，但界面刷新失败：{uerr.summary}",
+                    "error",
+                    tooltip=uerr.detail,
+                )
+                return
+            dlg.accept()
+
+        runner.start(lambda: save_fn(rt, ak, verify=verify_flag), _on_saved)
 
     footer_lay.addStretch()
     footer_lay.addWidget(widgets.button("取消", dlg.reject))
@@ -1373,6 +1607,8 @@ def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.msg_lbl = msg_lbl  # type: ignore[attr-defined]
     dlg.save_btn = save_btn  # type: ignore[attr-defined]
     dlg.scroll_area = scroll  # type: ignore[attr-defined]
+    dlg._async_runner = runner  # type: ignore[attr-defined]
+    dlg.is_busy = lambda: runner.busy  # type: ignore[attr-defined]
     return dlg
 
 
@@ -1396,9 +1632,12 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         dlg, "按场次号添加", preset="compact"
     )
 
-    body_lay.addWidget(widgets.label("节目链接或场次号", "muted"))
+    ref_lbl = widgets.label("节目链接或场次号", "muted")
+    body_lay.addWidget(ref_lbl)
     ref_edit = W.QLineEdit()
     ref_edit.setObjectName("add_ep_ref_edit")
+    ref_edit.setAccessibleName("节目链接或场次号")
+    ref_lbl.setBuddy(ref_edit)
     ref_edit.setPlaceholderText("粘贴 natslive.jp 节目链接或输入场次号")
     body_lay.addWidget(ref_edit)
 
@@ -1407,12 +1646,14 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
 
     mode_combo = W.QComboBox()
     mode_combo.setObjectName("add_ep_mode_combo")
+    mode_combo.setAccessibleName("录制模式")
     for label_text, val in widgets.BOOKING_MODE_OPTIONS:
         mode_combo.addItem(label_text, val)
     form.addRow("录制模式", mode_combo)
 
     cam_combo = W.QComboBox()
     cam_combo.setObjectName("add_ep_cam_combo")
+    cam_combo.setAccessibleName("录制机位")
     for label_text, val in widgets.BOOKING_CAMERA_OPTIONS:
         cam_combo.addItem(label_text, val)
     def_cam = str(win.backend.get_setting("default_camera") or "both").strip().lower()
@@ -1443,7 +1684,31 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         )
     )
 
+    runner = _DialogAsyncRunner(dlg)
+    add_committed = False
+
+    def _sync_submit_label(_index: int = 0) -> None:
+        if add_committed:
+            return
+        is_vod = str(mode_combo.currentData() or "") == "vod"
+        submit_btn.setText("添加并开始补录" if is_vod else "添加并预约")
+
+    def _set_add_busy(busy: bool) -> None:
+        for w in (submit_btn, ref_edit, mode_combo, cam_combo, important_chk):
+            w.setEnabled(not busy)
+        if busy:
+            submit_btn.setText("正在解析场次…")
+            msg_lbl.set_feedback("正在联网解析场次信息，请稍候…", "info")
+        else:
+            _sync_submit_label()
+
     def _submit(_checked: bool = False) -> None:
+        nonlocal add_committed
+        if add_committed:
+            dlg.accept()
+            return
+        if runner.busy:
+            return
         widgets.set_field_invalid(ref_edit, False)
         raw = ref_edit.text().strip()
         if not raw:
@@ -1452,46 +1717,60 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
             return
         cam_val = str(cam_combo.currentData() or "main")
         cameras = ("main", "secondary") if cam_val == "both" else (cam_val,)
-        try:
-            result = win.backend.add_episode_by_ref(
-                raw,
-                cameras=cameras,
-                mode=str(mode_combo.currentData() or "auto"),
-                important=important_chk.isChecked(),
-            )
-        except Exception as exc:
-            uerr = services.humanize_error(exc)
-            widgets.set_field_invalid(ref_edit, True)
-            short_summary = f"添加失败：{uerr.summary}"
-            if uerr.suggestion and len(short_summary) + len(uerr.suggestion) <= 130:
-                short_summary = f"{short_summary}。{uerr.suggestion}"
-            msg_lbl.set_feedback(short_summary[:140], "error", tooltip=uerr.detail[:500])
-            return
-        msg_lbl.clear_feedback()
-        ep_obj = result.get("episode") if isinstance(result, dict) else None
-        eid = str(
-            (result.get("eid") if isinstance(result, dict) else "")
-            or (ep_obj.get("eid") if isinstance(ep_obj, dict) else getattr(ep_obj, "eid", ""))
-            or ""
-        ).strip()
-        if hasattr(win, "set_status"):
-            win.set_status("已添加场次", level="success")
-        else:
-            win.status.setText("已添加场次")
-        win.render()
-        if eid and hasattr(win, "select_episode"):
-            win.select_episode(eid)
-        dlg.accept()
+        mode_val = str(mode_combo.currentData() or "auto")
+        imp_val = important_chk.isChecked()
+        add_fn = win.backend.add_episode_by_ref
+        _set_add_busy(True)
+
+        def _on_added(result: object, exc: BaseException | None) -> None:
+            nonlocal add_committed
+            if exc is not None:
+                _set_add_busy(False)
+                uerr = services.humanize_error(exc)
+                widgets.set_field_invalid(ref_edit, True)
+                short_summary = f"添加失败：{uerr.summary}"
+                if uerr.suggestion and len(short_summary) + len(uerr.suggestion) <= 130:
+                    short_summary = f"{short_summary}。{uerr.suggestion}"
+                msg_lbl.set_feedback(short_summary[:140], "error", tooltip=uerr.detail[:500])
+                return
+            add_committed = True
+            try:
+                msg_lbl.clear_feedback()
+                ep_obj = result.get("episode") if isinstance(result, dict) else None
+                eid = str(
+                    (result.get("eid") if isinstance(result, dict) else "")
+                    or (ep_obj.get("eid") if isinstance(ep_obj, dict) else getattr(ep_obj, "eid", ""))
+                    or ""
+                ).strip()
+                if hasattr(win, "set_status"):
+                    win.set_status("已添加场次", level="success")
+                else:
+                    win.status.setText("已添加场次")
+                win.render()
+                if eid and hasattr(win, "select_episode"):
+                    win.select_episode(eid)
+            except Exception as ui_exc:
+                submit_btn.setText("关闭")
+                submit_btn.setEnabled(True)
+                uerr = services.humanize_error(ui_exc)
+                msg_lbl.set_feedback(
+                    f"场次已添加，但界面刷新失败：{uerr.summary}",
+                    "error",
+                    tooltip=uerr.detail[:500],
+                )
+                return
+            dlg.accept()
+
+        runner.start(
+            lambda: add_fn(raw, cameras=cameras, mode=mode_val, important=imp_val),
+            _on_added,
+        )
 
     footer_lay.addStretch()
     footer_lay.addWidget(widgets.button("取消", dlg.reject))
     submit_btn = widgets.button("添加并预约", _submit, "primary")
     submit_btn.setDefault(True)
     ref_edit.returnPressed.connect(_submit)
-
-    def _sync_submit_label(_index: int = 0) -> None:
-        is_vod = str(mode_combo.currentData() or "") == "vod"
-        submit_btn.setText("添加并开始补录" if is_vod else "添加并预约")
 
     mode_combo.currentIndexChanged.connect(_sync_submit_label)
     _sync_submit_label()
@@ -1504,6 +1783,8 @@ def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg.important_chk = important_chk  # type: ignore[attr-defined]
     dlg.msg_lbl = msg_lbl  # type: ignore[attr-defined]
     dlg.submit_btn = submit_btn  # type: ignore[attr-defined]
+    dlg._async_runner = runner  # type: ignore[attr-defined]
+    dlg.is_busy = lambda: runner.busy  # type: ignore[attr-defined]
     return dlg
 
 

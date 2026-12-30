@@ -305,6 +305,15 @@ def humanize_error(exc_or_msg: object) -> UserError:
                 code=f"HTTP_{code_num}",
                 detail=detail,
             )
+        if code_num == 400 and (
+            "graphql" in low or "allowlist" in low or "operation rejected" in low
+        ):
+            return UserError(
+                summary="NATSLIVE 服务端接口协议可能已变更（查询被拒）",
+                suggestion="请检查是否已有新版客户端更新，或打开「环境自检」导出排障报告反馈。",
+                code="GRAPHQL_ALLOWLIST_400",
+                detail=detail,
+            )
         return UserError(
             summary="请求暂未被服务接受",
             suggestion="请稍后重试；如持续失败，请打开「环境自检」导出排障报告。",
@@ -924,7 +933,7 @@ class DesktopBackend:
             return (self.data_dir / "preview_recordings").resolve()
         return self.orchestrator.output_dir()
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, active_streams: list[object] | None = None) -> dict[str, Any]:
         settings = self.db.get_all_settings()
         episodes = self.db.list_episodes()
         jobs = self.db.list_jobs()
@@ -940,6 +949,7 @@ class DesktopBackend:
         ]
         unread_notices = sum(1 for n in notices if not n.get("read"))
         auth_info = self.auth_status()
+        streams = self.active_streams() if active_streams is None else list(active_streams)
         with self._state_lock:
             syncing = self._syncing
             sync_error = self._sync_error
@@ -952,7 +962,7 @@ class DesktopBackend:
             "artifacts": artifacts,
             "notices": notices,
             "unread_notices": unread_notices,
-            "active_streams": self.active_streams(),
+            "active_streams": streams,
             "output_dir": str(self.output_dir()),
             "auth_exists": bool(auth_info.get("exists")),
             "auth_acl_warn": bool(auth_info.get("file_broad") or auth_info.get("dir_broad")),
@@ -967,15 +977,25 @@ class DesktopBackend:
             rows = conn.execute("SELECT * FROM programs").fetchall()
         return {str(row["program_id"]): dict(row) for row in rows}
 
-    def list_library_items(self) -> list[dict[str, Any]]:
+    def list_library_items(
+        self,
+        *,
+        artifacts: list[dict[str, Any]] | None = None,
+        episodes: list[dict[str, Any]] | None = None,
+        jobs: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Assemble a fully human-readable list of active recorded artifacts."""
-        artifacts = self.db.list_artifacts(active_only=True)
-        episodes_map = {str(ep["eid"]): ep for ep in self.db.list_episodes()}
-        jobs_map = {str(job["job_id"]): job for job in self.db.list_jobs()}
+        art_list = self.db.list_artifacts(active_only=True) if artifacts is None else list(artifacts)
+        if not art_list:
+            return []
+        ep_list = self.db.list_episodes() if episodes is None else episodes
+        job_list = self.db.list_jobs() if jobs is None else jobs
+        episodes_map = {str(ep["eid"]): ep for ep in ep_list}
+        jobs_map = {str(job["job_id"]): job for job in job_list}
         programs_map = self._load_programs_map()
 
         items: list[dict[str, Any]] = []
-        for art in artifacts:
+        for art in art_list:
             eid = str(art.get("eid") or "")
             job_id = str(art.get("job_id") or "")
             ep = episodes_map.get(eid) or {}
@@ -1043,14 +1063,22 @@ class DesktopBackend:
         items.sort(key=lambda item: (item["created_at"], item["artifact_id"]), reverse=True)
         return items
 
-    def list_task_items(self) -> list[dict[str, Any]]:
+    def list_task_items(
+        self,
+        *,
+        jobs: list[dict[str, Any]] | None = None,
+        episodes: list[dict[str, Any]] | None = None,
+        active_streams: list[object] | None = None,
+    ) -> list[dict[str, Any]]:
         """Assemble job-granularity task hub views split into active/scheduled/queued/attention."""
         now_ts = float(self._clock())
-        jobs = self.db.list_jobs()
-        episodes_map = {str(ep["eid"]): ep for ep in self.db.list_episodes()}
+        job_list = self.db.list_jobs() if jobs is None else jobs
+        ep_list = self.db.list_episodes() if episodes is None else episodes
+        stream_list = self.active_streams() if active_streams is None else active_streams
+        episodes_map = {str(ep["eid"]): ep for ep in ep_list}
         active_by_job = {
             str(getattr(view, "job_id", "") or ""): view
-            for view in self.active_streams()
+            for view in stream_list
             if getattr(view, "job_id", "")
         }
 
@@ -1061,7 +1089,7 @@ class DesktopBackend:
             "attention": [],
         }
 
-        for job in jobs:
+        for job in job_list:
             state = str(job.get("state") or "")
             mode = str(job.get("mode") or "live").lower()
             if state == "RUNNING":
@@ -1222,7 +1250,14 @@ class DesktopBackend:
             *buckets["attention"],
         ]
 
-    def resolve_notice_location(self, notice: dict[str, Any] | None) -> dict[str, Any] | None:
+    def resolve_notice_location(
+        self,
+        notice: dict[str, Any] | None,
+        *,
+        jobs_by_id: dict[str, dict[str, Any]] | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        episodes_by_eid: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         """Resolve an inspectable local directory for a job/episode notice.
 
         Returns `{"folder": Path, "file": Path | None, "kind": str, "label": str}`
@@ -1235,7 +1270,10 @@ class DesktopBackend:
         if not job_id and not eid:
             return None
 
-        job = self.db.get_job(job_id) if job_id else None
+        if job_id:
+            job = jobs_by_id.get(job_id) if jobs_by_id is not None else self.db.get_job(job_id)
+        else:
+            job = None
         if not eid and job is not None:
             eid = str(job.get("eid") or "").strip()
         job_state = str(job.get("state") or "").upper() if job is not None else ""
@@ -1269,17 +1307,31 @@ class DesktopBackend:
 
         def _find_artifact() -> dict[str, Any] | None:
             candidates: list[dict[str, Any]] = []
-            if job_id:
-                candidates.extend(
-                    reversed(self.db.list_artifacts(job_id=job_id, active_only=True))
-                )
-                candidates.extend(
-                    reversed(self.db.list_artifacts(job_id=job_id, active_only=False))
-                )
-            if eid:
-                candidates.extend(
-                    reversed(self.db.list_artifacts(eid=eid, active_only=True))
-                )
+            if artifacts is not None:
+                if job_id:
+                    candidates.extend(
+                        reversed(
+                            [a for a in artifacts if str(a.get("job_id") or "") == job_id]
+                        )
+                    )
+                if eid:
+                    candidates.extend(
+                        reversed(
+                            [a for a in artifacts if str(a.get("eid") or "") == eid]
+                        )
+                    )
+            else:
+                if job_id:
+                    candidates.extend(
+                        reversed(self.db.list_artifacts(job_id=job_id, active_only=True))
+                    )
+                    candidates.extend(
+                        reversed(self.db.list_artifacts(job_id=job_id, active_only=False))
+                    )
+                if eid:
+                    candidates.extend(
+                        reversed(self.db.list_artifacts(eid=eid, active_only=True))
+                    )
             seen_ids: set[str] = set()
             for art in candidates:
                 art_id = str(art.get("artifact_id") or "")
@@ -1325,7 +1377,11 @@ class DesktopBackend:
 
         out_dir = self.output_dir()
         if eid:
-            ep = self.db.get_episode(eid)
+            ep = (
+                episodes_by_eid.get(eid)
+                if episodes_by_eid is not None
+                else self.db.get_episode(eid)
+            )
             if ep is not None:
                 try:
                     series_folder = self.db.resolve_series_folder(
@@ -1635,7 +1691,8 @@ class DesktopBackend:
     ) -> dict[str, Any]:
         self._require_open()
         self._require_online()
-        assert self.orchestrator is not None
+        if self.orchestrator is None:
+            raise RuntimeError("OFFLINE_MODE")
         return self.orchestrator.add_episode_by_ref(
             raw_ref,
             cameras=cameras,
@@ -1717,7 +1774,8 @@ class DesktopBackend:
     ) -> dict[str, Any]:
         self._require_open()
         self._require_online()
-        assert self.auth is not None
+        if self.auth is None:
+            raise RuntimeError("OFFLINE_MODE")
         state = self.auth.save(
             refresh_token=refresh_token,
             api_key=api_key,

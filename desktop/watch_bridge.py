@@ -9,6 +9,7 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
+from . import theme
 from .live_watch import (
     LiveWatchServer,
     WatchStream,
@@ -62,14 +63,13 @@ def _backend_active_views(win) -> list[object]:
     return list(views or ())
 
 
-def refresh_watch_snapshot(win) -> list[WatchStream]:
-    if getattr(win, "offline", False) and not _backend_active_views(win):
+def refresh_watch_snapshot(win, *, views: list[object] | None = None) -> list[WatchStream]:
+    views = _backend_active_views(win) if views is None else list(views)
+    if getattr(win, "offline", False) and not views:
         with win._watch_lock:
             win._watch_snapshot = []
             win._recent_watch_streams.clear()
         return []
-
-    views = _backend_active_views(win)
     views.sort(
         key=lambda v: (
             str(getattr(v, "eid", "")),
@@ -150,10 +150,12 @@ def collect_watch_streams(win) -> list[WatchStream]:
         return list(win._watch_snapshot)
 
 
-def episode_live_watch_streams(win, eid: str) -> list[WatchStream]:
+def episode_live_watch_streams(
+    win, eid: str, *, views: list[object] | None = None
+) -> list[WatchStream]:
     if not eid:
         return []
-    views = _backend_active_views(win)
+    views = _backend_active_views(win) if views is None else list(views)
     if not views:
         return []
     streams: list[WatchStream] = []
@@ -233,7 +235,7 @@ def open_watch_live_menu(win) -> None:
     refresh_watch_snapshot(win)
     players = discover_players()
     menu = W.QMenu(win)
-    watch_url = srv.watch_page_url(episode_id=win.key)
+    watch_url = srv.watch_page_url(episode_id=win.key, theme_mode=theme.current_mode())
 
     def _open_watch_browser(url: str) -> None:
         if G.QDesktopServices.openUrl(C.QUrl(url)) is False:

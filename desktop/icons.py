@@ -24,17 +24,40 @@ def clear_cache() -> None:
     _RENDERER_CACHE.clear()
 
 
-def _effective_dpr(scale: float | None = None) -> float:
+def _effective_dpr(
+    scale: float | None = None,
+    *,
+    widget: object | None = None,
+    screen: G.QScreen | None = None,
+) -> float:
     if scale is not None:
         return max(1.0, min(4.0, float(scale)))
+    if screen is not None:
+        return max(1.0, min(4.0, float(screen.devicePixelRatio())))
+    if widget is not None:
+        scr_fn = getattr(widget, "screen", None)
+        if callable(scr_fn):
+            w_scr = scr_fn()
+            if w_scr is not None:
+                return max(1.0, min(4.0, float(w_scr.devicePixelRatio())))
+        dpr_fn = getattr(widget, "devicePixelRatioF", None)
+        if callable(dpr_fn):
+            return max(1.0, min(4.0, float(dpr_fn())))
     app = G.QGuiApplication.instance()
     dpr = 1.0
     if app is not None:
-        scr = app.primaryScreen()
-        if scr is not None:
-            dpr = float(scr.devicePixelRatio())
+        active_fn = getattr(app, "activeWindow", None)
+        active_win = active_fn() if callable(active_fn) else None
+        win_scr_fn = getattr(active_win, "screen", None) if active_win is not None else None
+        win_scr = win_scr_fn() if callable(win_scr_fn) else None
+        if win_scr is not None:
+            dpr = float(win_scr.devicePixelRatio())
         else:
-            dpr = float(app.devicePixelRatio())
+            scr = app.primaryScreen()
+            if scr is not None:
+                dpr = float(scr.devicePixelRatio())
+            else:
+                dpr = float(app.devicePixelRatio())
     return max(1.0, min(4.0, dpr))
 
 
@@ -82,9 +105,11 @@ def pixmap(
     color: str | None = None,
     mode: str | None = None,
     scale: float | None = None,
+    widget: object | None = None,
+    screen: G.QScreen | None = None,
 ) -> G.QPixmap:
     hex_color = _resolve_color(color, mode)
-    dpr = _effective_dpr(scale)
+    dpr = _effective_dpr(scale, widget=widget, screen=screen)
     dpr_key = int(round(dpr * 100))
     key = (name, hex_color, size, dpr_key)
     cached = _PIXMAP_CACHE.get(key)
@@ -111,11 +136,13 @@ def icon(
     color: str | None = None,
     mode: str | None = None,
     scale: float | None = None,
+    widget: object | None = None,
+    screen: G.QScreen | None = None,
 ) -> G.QIcon:
     resolved_mode = theme.resolve_mode(mode or theme.current_mode())
     hex_color = _resolve_color(color, resolved_mode)
     disabled_hex = theme.token(resolved_mode, "text-disabled")
-    dpr = _effective_dpr(scale)
+    dpr = _effective_dpr(scale, widget=widget, screen=screen)
     dpr_key = int(round(dpr * 100))
     key = (name, hex_color, disabled_hex, size, dpr_key)
     cached = _ICON_CACHE.get(key)

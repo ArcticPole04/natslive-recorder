@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _STAGING_DIR_NAME = ".natslive_staging"
@@ -40,7 +40,12 @@ _STAGING_FILE_RE = re.compile(r"^[0-9a-f]{32}\.ts$")
 _ATTEMPT_RE = re.compile(r"^a\d{3}$")
 _STREAM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
 _RUN_GEN_RE = re.compile(r"^[0-9a-f]{12}$")
-_ALLOWED_ASSET_FILES = frozenset({"hls.light.min.js"})
+_ALLOWED_ASSET_FILES = frozenset({"hls.light.min.js", "watch.css", "watch.js"})
+_ASSET_CONTENT_TYPES = {
+    "hls.light.min.js": "application/javascript; charset=utf-8",
+    "watch.js": "application/javascript; charset=utf-8",
+    "watch.css": "text/css; charset=utf-8",
+}
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _TS_PACKET_SIZE = 188
 _DEFAULT_SEG_DURATION_S = 2.0
@@ -52,12 +57,15 @@ _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x
 
 _CSP_HEADER = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
     "media-src 'self' blob:; "
     "connect-src 'self'; "
     "worker-src 'self' blob:; "
     "img-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
     "frame-ancestors 'none'"
 )
 
@@ -869,10 +877,11 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
                 return
             body = asset_path.read_bytes()
+            ctype = _ASSET_CONTENT_TYPES.get(asset_name, "application/octet-stream")
             self._send_bytes(
                 HTTPStatus.OK,
                 body,
-                "application/javascript; charset=utf-8",
+                ctype,
                 cache_control="private, max-age=3600",
                 head_only=head_only,
             )
@@ -981,7 +990,9 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
         *,
         head_only: bool,
     ) -> None:
-        assert stream.staging_file is not None
+        if stream.staging_file is None:
+            self._send_bytes(HTTPStatus.NOT_FOUND, b"Staging Unavailable", "text/plain; charset=utf-8", head_only=head_only)
+            return
         staging_path = _safe_staging_file(stream.media_root, stream.staging_file)
         if staging_path is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b"Staging Unavailable", "text/plain; charset=utf-8", head_only=head_only)
@@ -1186,7 +1197,14 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
         head_only: bool,
     ) -> None:
         cur_media = stream.media_root
-        assert stream.staging_file is not None
+        if stream.staging_file is None:
+            self._send_bytes(
+                HTTPStatus.NOT_FOUND,
+                b"No staging ts",
+                "text/plain; charset=utf-8",
+                head_only=head_only,
+            )
+            return
         cur_staging_req = stream.staging_file
         cur_staging = staging_path
         pos = self._pick_v2_initial_cursor(stream, cur_staging, from_mode)
@@ -1197,7 +1215,8 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
                 if not live_s:
                     break
                 if _is_v2_stream(live_s):
-                    assert live_s.staging_file is not None
+                    if live_s.staging_file is None:
+                        break
                     next_p = _safe_staging_file(live_s.media_root, live_s.staging_file)
                     if next_p is not None:
                         cur_media, cur_staging_req, cur_staging = live_s.media_root, live_s.staging_file, next_p
@@ -1261,15 +1280,15 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
             cur_stream = owner.get_stream(sid)
             ended = False
             if cur_stream is not None and _is_v2_stream(cur_stream):
-                assert cur_stream.staging_file is not None
-                next_p = _safe_staging_file(cur_stream.media_root, cur_stream.staging_file)
-                if next_p is not None and next_p != cur_staging:
-                    cur_media = cur_stream.media_root
-                    cur_staging_req = cur_stream.staging_file
-                    cur_staging = next_p
-                    pos = 0
-                    idle_since = None
-                    continue
+                if cur_stream.staging_file is not None:
+                    next_p = _safe_staging_file(cur_stream.media_root, cur_stream.staging_file)
+                    if next_p is not None and next_p != cur_staging:
+                        cur_media = cur_stream.media_root
+                        cur_staging_req = cur_stream.staging_file
+                        cur_staging = next_p
+                        pos = 0
+                        idle_since = None
+                        continue
                 if cur_stream.segment_index is not None:
                     try:
                         _segs, ended, _td = cur_stream.segment_index.snapshot()  # type: ignore[union-attr]
@@ -1503,9 +1522,15 @@ class LiveWatchServer:
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/{self.token}"
 
-    def watch_page_url(self, *, episode_id: str = "") -> str:
+    def watch_page_url(self, *, episode_id: str = "", theme_mode: str = "") -> str:
+        params: list[tuple[str, str]] = []
         if episode_id:
-            return f"{self.base_url}/watch?episode={episode_id}"
+            params.append(("episode", str(episode_id)))
+        tm = str(theme_mode or "").strip().lower()
+        if tm in ("light", "dark"):
+            params.append(("theme", tm))
+        if params:
+            return f"{self.base_url}/watch?{urlencode(params)}"
         return f"{self.base_url}/watch"
 
     def hls_url(self, stream_id: str) -> str:
@@ -1533,7 +1558,8 @@ class LiveWatchServer:
         valid_runs: set[str] = set()
         for s in self._current_streams():
             if _is_v2_stream(s):
-                assert s.staging_file is not None
+                if s.staging_file is None:
+                    continue
                 staging_path = _safe_staging_file(s.media_root, s.staging_file)
                 if staging_path is None:
                     continue

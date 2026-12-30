@@ -484,7 +484,7 @@ class SwitchCheckBox(W.QCheckBox):
     def sizeHint(self) -> C.QSize:
         fm = self.fontMetrics()
         tw = fm.horizontalAdvance(self.text()) if self.text() else 0
-        return C.QSize(40 + (10 + tw if tw else 0) + 4, 28)
+        return C.QSize(44 + (10 + tw if tw else 0) + 4, 28)
 
     def hitButton(self, pos: C.QPoint) -> bool:
         return self.rect().contains(pos)
@@ -499,7 +499,14 @@ class SwitchCheckBox(W.QCheckBox):
         track_w, track_h = 40, 20
         thumb_d = 14
         ty = (self.height() - track_h) / 2.0
-        track_rect = C.QRectF(0.5, ty, track_w, track_h)
+        track_rect = C.QRectF(2.5, ty, track_w, track_h)
+
+        if self.hasFocus():
+            focus_pen = G.QPen(G.QColor(theme.token(m, "brand")), 2.0)
+            painter.setPen(focus_pen)
+            painter.setBrush(C.Qt.NoBrush)
+            focus_rect = track_rect.adjusted(-1.5, -1.5, 1.5, 1.5)
+            painter.drawRoundedRect(focus_rect, (track_h + 3.0) / 2.0, (track_h + 3.0) / 2.0)
 
         if not enabled:
             track_bg = G.QColor(theme.token(m, "bg-layer-alt"))
@@ -522,7 +529,7 @@ class SwitchCheckBox(W.QCheckBox):
         painter.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
 
         margin = (track_h - thumb_d) / 2.0
-        tx = (track_w - margin - thumb_d + 0.5) if checked else (margin + 0.5)
+        tx = (track_rect.left() + track_w - margin - thumb_d) if checked else (track_rect.left() + margin)
         painter.setPen(C.Qt.NoPen)
         painter.setBrush(thumb_color)
         painter.drawEllipse(C.QRectF(tx, ty + margin, thumb_d, thumb_d))
@@ -532,7 +539,8 @@ class SwitchCheckBox(W.QCheckBox):
                 theme.token(m, "text-primary" if enabled else "text-disabled")
             )
             painter.setPen(text_color)
-            text_rect = C.QRect(track_w + 10, 0, self.width() - track_w - 10, self.height())
+            text_x = int(track_rect.right()) + 10
+            text_rect = C.QRect(text_x, 0, self.width() - text_x, self.height())
             painter.drawText(text_rect, C.Qt.AlignLeft | C.Qt.AlignVCenter, self.text())
         painter.end()
 
@@ -554,12 +562,15 @@ class MetricCard(W.QFrame):
         super().__init__(parent)
         self.setObjectName("status_chip")
         self.setCursor(C.Qt.PointingHandCursor)
+        self.setFocusPolicy(C.Qt.StrongFocus)
         self.setFixedHeight(26)
         if tooltip:
             self.setToolTip(tooltip)
+        self._title_text = title
         self._icon_name = icon_name
         self._accent_token = accent_token
         self._danger = False
+        self.setAccessibleName(f"{title}：0")
 
         lay = W.QHBoxLayout(self)
         lay.setContentsMargins(8, 0, 8, 0)
@@ -594,6 +605,8 @@ class MetricCard(W.QFrame):
         self._value_lbl.setText(value)
         self._sub_lbl.setText(f"({sub_text})" if sub_text else "")
         self._sub_lbl.setVisible(bool(sub_text))
+        acc_text = f"{self._title_text}：{value}" + (f"（{sub_text}）" if sub_text else "")
+        self.setAccessibleName(acc_text)
         if self._danger != danger:
             self._danger = danger
             self.setProperty("danger", "true" if danger else "false")
@@ -612,6 +625,13 @@ class MetricCard(W.QFrame):
         if event.button() == C.Qt.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: G.QKeyEvent) -> None:
+        if event.key() in (C.Qt.Key_Return, C.Qt.Key_Enter, C.Qt.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class MonitorBar(W.QFrame):

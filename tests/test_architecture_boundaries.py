@@ -415,6 +415,32 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
         self.assertIs(cli.main, commands.main)
 
+    def test_zero_assert_statements_in_production_packages(self):
+        """Production packages (recorder/ and desktop/) must never rely on `assert` (python -O strips them)."""
+        violations: list[str] = []
+        for mod_name, path in _iter_module_files():
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    violations.append(f"{mod_name}:{node.lineno}")
+        self.assertEqual(
+            violations,
+            [],
+            f"Found ast.Assert in production modules (stripped under python -O): {violations}",
+        )
+
+    def test_recorder_package_all_exports_importable(self):
+        import importlib
+        import recorder
+
+        exported = list(getattr(recorder, "__all__", ()))
+        self.assertTrue(exported)
+        for stale in ("source", "supervisor", "verify"):
+            self.assertNotIn(stale, exported)
+        for name in exported:
+            mod = importlib.import_module(f"recorder.{name}")
+            self.assertIsNotNone(mod)
+
 
 if __name__ == "__main__":
     unittest.main()

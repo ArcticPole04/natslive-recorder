@@ -559,8 +559,9 @@ class AppDB:
                     except sqlite3.Error:
                         pass
                 raise
-        assert last_exc is not None
-        raise last_exc
+        if last_exc is not None:
+            raise last_exc
+        raise sqlite3.OperationalError("SQLite connection failed after retries")
 
     def pin_connection(self) -> None:
         """Anchor a single long-lived WAL connection for daemon/desktop lifetimes."""

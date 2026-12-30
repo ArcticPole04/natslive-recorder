@@ -184,8 +184,51 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
     return "待开播"
 
 
+class _TitleScrollArea(W.QScrollArea):
+    """Height-capped borderless scroll wrapper keeping long inspector titles 100% reachable."""
+
+    def __init__(self, title_lbl: W.QLabel, *, max_height: int = 92) -> None:
+        super().__init__()
+        self._title_lbl = title_lbl
+        self._max_height = max_height
+        self.setObjectName("title_scroll")
+        self.setWidgetResizable(True)
+        self.setFrameShape(W.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(C.Qt.ScrollBarAsNeeded)
+        self.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Fixed)
+        container = W.QWidget()
+        container.setObjectName("title_scroll_content")
+        c_lay = W.QVBoxLayout(container)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(0)
+        c_lay.addWidget(title_lbl)
+        self.setWidget(container)
+        self.sync_height()
+
+    def sync_height(self) -> None:
+        vw = max(180, self.viewport().width())
+        h = (
+            self._title_lbl.heightForWidth(vw)
+            if self._title_lbl.hasHeightForWidth()
+            else self._title_lbl.sizeHint().height()
+        )
+        if h <= 0:
+            h = max(24, self._title_lbl.fontMetrics().lineSpacing() + 4)
+        target_h = max(24, min(self._max_height, h + 2))
+        if self.height() != target_h or self.maximumHeight() != target_h:
+            self.setFixedHeight(target_h)
+
+    def resizeEvent(self, event: G.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.sync_height()
+
+
 class Window(chrome.FramelessMainWindow):
     """Thin frameless Fluent 3 main window subscribing exclusively to DesktopBackend."""
+
+    _DESIGN_MIN_WIDTH = 940
+    _DESIGN_MIN_HEIGHT = 620
 
     def __init__(
         self,
@@ -210,6 +253,12 @@ class Window(chrome.FramelessMainWindow):
         self._inspector_bound_eid: str = ""
         self._inspector_bound_had_jobs: bool = False
         self._rows: list[tuple[str, dict]] = []
+        self._last_table_view_key: tuple | None = None
+        self._last_table_fingerprint: tuple | None = None
+        self._last_disk_probe_ts: float = 0.0
+        self._last_disk_probe_dir: str = ""
+        self._last_disk_text: str = "—"
+        self._notice_loc_cache: tuple[tuple, float, dict | None] | None = None
         self._quitting = False
         self._shutdown_done = False
         self._deferred_init_done = False
@@ -237,7 +286,7 @@ class Window(chrome.FramelessMainWindow):
 
         self.setWindowTitle("NATSLIVE Recorder" + ("（离线预览）" if self.offline else ""))
         self.resize(1240, 780)
-        self.setMinimumSize(940, 620)
+        self.setMinimumSize(self._DESIGN_MIN_WIDTH, self._DESIGN_MIN_HEIGHT)
 
         # System theme listener
         self._theme_cb = lambda _mode: self._on_system_theme_changed()
@@ -309,8 +358,8 @@ class Window(chrome.FramelessMainWindow):
         appbar = W.QFrame()
         appbar.setObjectName("appbar")
         ab_lay = W.QHBoxLayout(appbar)
-        ab_lay.setContentsMargins(16, 6, 8, 6)
-        ab_lay.setSpacing(8)
+        ab_lay.setContentsMargins(10, 5, 4, 5)
+        ab_lay.setSpacing(4)
         self.appbar = appbar
 
         logo = widgets.label("NATSLIVE", "logo")
@@ -320,12 +369,11 @@ class Window(chrome.FramelessMainWindow):
             badge.setObjectName("tz_tag")
             ab_lay.addWidget(badge)
 
-        ab_lay.addSpacing(8)
         capsule = W.QFrame()
         capsule.setObjectName("nav_capsule")
         cap_lay = W.QHBoxLayout(capsule)
-        cap_lay.setContentsMargins(4, 3, 4, 3)
-        cap_lay.setSpacing(2)
+        cap_lay.setContentsMargins(3, 2, 3, 2)
+        cap_lay.setSpacing(1)
         self.tab_buttons: dict[str, W.QPushButton] = {}
         for idx, (tab_key, label_text) in enumerate(
             (
@@ -433,6 +481,7 @@ class Window(chrome.FramelessMainWindow):
 
         self.search_edit = W.QLineEdit()
         self.search_edit.setObjectName("search_edit")
+        self.search_edit.setAccessibleName("搜索节目或记录")
         self.search_edit.setPlaceholderText("搜索标题 / 系列 / 出演者（Ctrl+F）")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMaximumWidth(520)
@@ -557,9 +606,12 @@ class Window(chrome.FramelessMainWindow):
         self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setFocusPolicy(C.Qt.StrongFocus)
+        self.table.setAccessibleName("列表")
         self.table.setMouseTracking(True)
         self.table.viewport().setMouseTracking(True)
         self.table.setProperty("_hovered_row", -1)
+        self.table.setContextMenuPolicy(C.Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         hdr = self.table.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(0, W.QHeaderView.Fixed)
@@ -574,6 +626,7 @@ class Window(chrome.FramelessMainWindow):
         self.table.setItemDelegateForColumn(2, widgets.StatusBadgeDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellClicked.connect(self._on_table_cell_clicked)
+        self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
 
         self.empty_state = widgets.EmptyStateWidget()
@@ -640,7 +693,9 @@ class Window(chrome.FramelessMainWindow):
         ih_lay.addLayout(series_row)
 
         self.title_lbl = widgets.label("请选择左侧节目", "headline", wrap=True)
-        ih_lay.addWidget(self.title_lbl)
+        self.title_lbl.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        self.title_scroll = _TitleScrollArea(self.title_lbl, max_height=92)
+        ih_lay.addWidget(self.title_scroll)
 
         self.cast_lbl = widgets.label("", "muted", wrap=True)
         ih_lay.addWidget(self.cast_lbl)
@@ -750,10 +805,13 @@ class Window(chrome.FramelessMainWindow):
         bg_lay.addWidget(self.booking_title_lbl)
 
         mode_row = W.QHBoxLayout()
-        mode_row.addWidget(widgets.label("录制模式", "muted"))
+        mode_lbl = widgets.label("录制模式", "muted")
+        mode_row.addWidget(mode_lbl)
         mode_row.addStretch()
         self.mode_box = W.QComboBox()
         self.mode_box.setObjectName("inspector_mode_combo")
+        self.mode_box.setAccessibleName("录制模式")
+        mode_lbl.setBuddy(self.mode_box)
         for text, val in widgets.BOOKING_MODE_OPTIONS:
             self.mode_box.addItem(text, val)
         self.mode_box.setMinimumWidth(160)
@@ -762,10 +820,13 @@ class Window(chrome.FramelessMainWindow):
         bg_lay.addLayout(mode_row)
 
         cam_row = W.QHBoxLayout()
-        cam_row.addWidget(widgets.label("录制机位", "muted"))
+        cam_lbl = widgets.label("录制机位", "muted")
+        cam_row.addWidget(cam_lbl)
         cam_row.addStretch()
         self.cam_combo = W.QComboBox()
         self.cam_combo.setObjectName("inspector_cam_combo")
+        self.cam_combo.setAccessibleName("录制机位")
+        cam_lbl.setBuddy(self.cam_combo)
         for text, val in widgets.BOOKING_CAMERA_OPTIONS:
             self.cam_combo.addItem(text, val)
         self.cam_combo.setMinimumWidth(160)
@@ -1224,8 +1285,11 @@ class Window(chrome.FramelessMainWindow):
 
     # ── Rendering ─────────────────────────────────────────────────────────
 
-    def render(self) -> None:
-        snap = self.backend.snapshot()
+    def render(self, *, active_streams: list[object] | None = None) -> None:
+        if active_streams is not None:
+            snap = self.backend.snapshot(active_streams=active_streams)
+        else:
+            snap = self.backend.snapshot()
         settings = snap["settings"]
         episodes = list(snap["episodes"])
         jobs = list(snap["jobs"])
@@ -1246,11 +1310,17 @@ class Window(chrome.FramelessMainWindow):
             self.auth_btn.setVisible(False)
         elif snap["auth_exists"]:
             self.auth_btn.setVisible(True)
-            self.auth_btn.setText("账号已接入" + (" · 权限提醒" if snap["auth_acl_warn"] else ""))
+            if snap["auth_acl_warn"]:
+                self.auth_btn.setText("账号 · 权限提醒")
+                self.auth_btn.setToolTip("账号已接入，但凭据文件权限过宽，建议点击查看修复建议")
+            else:
+                self.auth_btn.setText("账号已接入")
+                self.auth_btn.setToolTip("查看或更换已接入的 NATSLIVE 账号凭据")
             self.auth_btn.setEnabled(True)
         else:
             self.auth_btn.setVisible(True)
             self.auth_btn.setText("待接入账号")
+            self.auth_btn.setToolTip("点击接入 NATSLIVE 账号凭据")
             self.auth_btn.setEnabled(True)
 
         # In-flight sync state & top-level actionable alert banner (P0-2)
@@ -1295,7 +1365,10 @@ class Window(chrome.FramelessMainWindow):
             self._restore_baseline_status()
 
         # Single source of truth for Task Hub & MonitorBar (FB-BUG-04 + FB-FEAT-05)
-        all_tasks = self.backend.list_task_items()
+        active_streams = list(snap.get("active_streams") or ())
+        all_tasks = self.backend.list_task_items(
+            jobs=jobs, episodes=episodes, active_streams=active_streams
+        )
         task_counts = {"active": 0, "scheduled": 0, "queued": 0, "attention": 0}
         for t in all_tasks:
             b = str(t.get("bucket") or "")
@@ -1346,14 +1419,25 @@ class Window(chrome.FramelessMainWindow):
             for k, btn in self.task_subtab_buttons.items():
                 btn.setChecked(k == self._task_subtab)
 
-        disk_text = "—"
-        try:
-            out_dir = Path(str(snap["output_dir"]))
-            probe = out_dir if out_dir.exists() else out_dir.parent
-            if probe.exists():
-                disk_text = services.format_bytes(shutil.disk_usage(probe).free)
-        except OSError:
+        out_dir_str = str(snap["output_dir"])
+        now_mono = time.monotonic()
+        if (
+            out_dir_str != self._last_disk_probe_dir
+            or (now_mono - self._last_disk_probe_ts) >= 5.0
+        ):
             disk_text = "—"
+            try:
+                out_dir = Path(out_dir_str)
+                probe = out_dir if out_dir.exists() else out_dir.parent
+                if probe.exists():
+                    disk_text = services.format_bytes(shutil.disk_usage(probe).free)
+            except OSError:
+                disk_text = "—"
+            self._last_disk_probe_dir = out_dir_str
+            self._last_disk_probe_ts = now_mono
+            self._last_disk_text = disk_text
+        else:
+            disk_text = self._last_disk_text
         self.monitor_bar.update_metrics(
             active=active_count,
             pending=pending_primary,
@@ -1403,13 +1487,19 @@ class Window(chrome.FramelessMainWindow):
         query = self.search_edit.text().strip().casefold()
         only_follows = self.only_follows_chk.isChecked()
         now_ts = int(time.time())
-        starred_eids = set(self.backend.get_starred_eids())
+        starred_eids = {
+            str(e).strip()
+            for e in (settings.get("starred_eids") or [])
+            if str(e).strip()
+        }
+        episodes_by_eid = {str(ep.get("eid") or ""): ep for ep in episodes}
 
         self._rows = []
+        headers: list[str] = ["时间", "节目", "状态"]
         if is_ep_tab:
             desc = self._sort_desc.get(self.tab, self.tab == "past")
             time_hdr = "时间 ↓" if desc else "时间 ↑"
-            self.table.setHorizontalHeaderLabels([time_hdr, "节目", "状态"])
+            headers = [time_hdr, "节目", "状态"]
             ep_candidates: list[dict] = []
             for ep in episodes:
                 is_past = _is_past_episode(ep, now_ts)
@@ -1448,13 +1538,13 @@ class Window(chrome.FramelessMainWindow):
             self._rows = [("episode", ep) for ep in ep_candidates]
         elif is_task_tab:
             if self._task_subtab == "active":
-                self.table.setHorizontalHeaderLabels(["进度", "任务", "实时状态"])
+                headers = ["进度", "任务", "实时状态"]
             elif self._task_subtab == "scheduled":
-                self.table.setHorizontalHeaderLabels(["时间 / 重试", "任务", "状态"])
+                headers = ["时间 / 重试", "任务", "状态"]
             elif self._task_subtab == "queued":
-                self.table.setHorizontalHeaderLabels(["顺位", "任务", "状态"])
+                headers = ["顺位", "任务", "状态"]
             else:
-                self.table.setHorizontalHeaderLabels(["时间", "任务", "状态"])
+                headers = ["时间", "任务", "状态"]
             for task in all_tasks:
                 if task.get("bucket") != self._task_subtab:
                     continue
@@ -1471,8 +1561,10 @@ class Window(chrome.FramelessMainWindow):
                     continue
                 self._rows.append(("task", task))
         elif self.tab == "library":
-            self.table.setHorizontalHeaderLabels(["时间", "成片", "评级"])
-            all_lib_items = self.backend.list_library_items()
+            headers = ["时间", "成片", "评级"]
+            all_lib_items = self.backend.list_library_items(
+                artifacts=artifacts, episodes=episodes, jobs=jobs
+            )
             lib_counts = {"all": len(all_lib_items), "COMPLETE": 0, "USABLE": 0}
             for it in all_lib_items:
                 g = str(it.get("grade") or "").upper()
@@ -1502,7 +1594,7 @@ class Window(chrome.FramelessMainWindow):
                     continue
                 self._rows.append(("library", item))
         elif self.tab == "notices":
-            self.table.setHorizontalHeaderLabels(["状态", "内容", "时间 / 操作"])
+            headers = ["状态", "内容", "时间 / 操作"]
             notice_items = list(notices)
             if sync_err_raw:
                 uerr = services.humanize_error(sync_err_raw)
@@ -1534,19 +1626,14 @@ class Window(chrome.FramelessMainWindow):
                     continue
                 self._rows.append(("notice", n))
 
-        # Populate QTableWidget (clear stale cross-tab selection/currentIndex first)
-        self.table.blockSignals(True)
-        self.table.clearSelection()
-        sm = self.table.selectionModel()
-        if sm is not None:
-            sm.clearCurrentIndex()
-        self.table.setRowCount(len(self._rows))
+        # Build lightweight row specs first to detect no-op repaints & preserve scroll cleanly.
         selected_row = -1
         target_notice_key = _notice_stable_key(self._selected_notice)
         matched_task_item: dict | None = None
         matched_lib_item: dict | None = None
         matched_notice_item: dict | None = None
         needs_wide_col0 = False
+        row_specs: list[tuple[str, str, str, str, bool | None, bool | None, str, str]] = []
         for row_idx, (kind, payload) in enumerate(self._rows):
             if kind == "episode":
                 eid = str(payload.get("eid") or "")
@@ -1558,18 +1645,15 @@ class Window(chrome.FramelessMainWindow):
                 )
                 if len(local_t) > 11:
                     needs_wide_col0 = True
-                c0 = W.QTableWidgetItem(local_t)
-                c0.setData(C.Qt.UserRole + 2, jst_t)
-                if full_jst:
-                    c0.setToolTip(f"本地 {full_local} · {full_jst}")
+                c0_tip = f"本地 {full_local} · {full_jst}" if full_jst else ""
                 cast = _episode_cast_name(payload)
                 series = str(payload.get("series") or "")
                 title = str(payload.get("title") or "")
                 important = (eid in starred_eids) or any(bool(j.get("important")) for j in ep_jobs)
                 line2 = f"{series} · {title}" if series else title
-                c1 = W.QTableWidgetItem(f"{cast or series or title}\n{line2}")
-                c1.setData(C.Qt.UserRole + 1, important)
-                c2 = W.QTableWidgetItem(_episode_status_text(payload, ep_jobs, ep_arts))
+                c1_txt = f"{cast or series or title}\n{line2}"
+                c2_txt = _episode_status_text(payload, ep_jobs, ep_arts)
+                row_specs.append((local_t, jst_t, c0_tip, c1_txt, important, None, c2_txt, ""))
                 if eid == self.key:
                     selected_row = row_idx
             elif kind == "task":
@@ -1603,7 +1687,7 @@ class Window(chrome.FramelessMainWindow):
                         elif sw > 0:
                             telem_parts.append(f"{sw} 段")
                     c2_txt = " · ".join(telem_parts) if telem_parts else str(payload.get("status_label") or "录制中")
-                    c2_is_telemetry = bool(telem_parts)
+                    c2_kind = "telemetry" if telem_parts else ""
                     line2 = f"{series} · {cam_lbl} · {mode_lbl}"
                 elif bucket == "scheduled":
                     if payload.get("state") == "HEALING_WAIT":
@@ -1611,28 +1695,23 @@ class Window(chrome.FramelessMainWindow):
                     else:
                         c0_txt, _ = _format_local_and_jst(payload.get("start_ts"))
                     c2_txt = str(payload.get("status_label") or "已预约")
-                    c2_is_telemetry = False
+                    c2_kind = ""
                     line2 = f"{series} · {cam_lbl} · {mode_lbl}"
                 elif bucket == "queued":
                     qpos = payload.get("queue_position")
                     c0_txt = f"#{qpos}" if qpos else "排队"
                     c2_txt = "排队等待下载"
-                    c2_is_telemetry = False
+                    c2_kind = ""
                     line2 = f"{series} · {cam_lbl} · {mode_lbl}"
                 else:
                     c0_txt = _format_notice_local_time(payload.get("updated_at"), short=True) or "—"
                     c2_txt = str(payload.get("status_label") or "失败")
-                    c2_is_telemetry = False
+                    c2_kind = ""
                     err_s = str(payload.get("error_summary") or "").strip()
                     line2 = f"{series} · {cam_lbl}" + (f" · {err_s}" if err_s else "")
                 if len(c0_txt) > 11:
                     needs_wide_col0 = True
-                c0 = W.QTableWidgetItem(c0_txt)
-                c1 = W.QTableWidgetItem(f"{title}\n{line2}")
-                c1.setData(C.Qt.UserRole + 3, False)
-                c2 = W.QTableWidgetItem(c2_txt)
-                if c2_is_telemetry:
-                    c2.setData(C.Qt.UserRole + 4, "telemetry")
+                row_specs.append((c0_txt, "", "", f"{title}\n{line2}", None, False, c2_txt, c2_kind))
                 if jid and jid == self._selected_task_job_id:
                     selected_row = row_idx
                     matched_task_item = payload
@@ -1640,16 +1719,14 @@ class Window(chrome.FramelessMainWindow):
                 short_dt = _format_notice_local_time(payload.get("created_at"), short=True)
                 if len(short_dt) > 11:
                     needs_wide_col0 = True
-                c0 = W.QTableWidgetItem(short_dt or str(payload.get("size_label") or "—"))
-                full_dt = _format_notice_local_time(payload.get("created_at"), short=False)
-                if full_dt:
-                    c0.setToolTip(full_dt)
-                c1 = W.QTableWidgetItem(
+                c0_txt = short_dt or str(payload.get("size_label") or "—")
+                c0_tip = _format_notice_local_time(payload.get("created_at"), short=False)
+                c1_txt = (
                     f"[{payload['series']}] {payload['title']}\n"
                     f"{payload['camera_label']} · {payload['quality_label']} · {payload['size_label']}"
                 )
-                c1.setData(C.Qt.UserRole + 3, False)
-                c2 = W.QTableWidgetItem(str(payload.get("grade_label") or ""))
+                c2_txt = str(payload.get("grade_label") or "")
+                row_specs.append((c0_txt, "", c0_tip, c1_txt, None, False, c2_txt, ""))
                 if (
                     self._selected_library_item is not None
                     and payload.get("artifact_id") == self._selected_library_item.get("artifact_id")
@@ -1658,37 +1735,20 @@ class Window(chrome.FramelessMainWindow):
                     matched_lib_item = payload
             else:
                 is_read = bool(payload.get("read"))
-                c0 = W.QTableWidgetItem("已读" if is_read else "未读")
-                c1 = W.QTableWidgetItem(
-                    f"{payload.get('title', '')}\n{payload.get('body', '')}"
-                )
-                c1.setData(C.Qt.UserRole + 3, False)
+                c0_txt = "已读" if is_read else "未读"
+                c1_txt = f"{payload.get('title', '')}\n{payload.get('body', '')}"
                 if payload.get("eid"):
-                    c2_text = "查看详情"
-                    c2_is_ts = False
+                    c2_txt = "查看详情"
+                    c2_kind = ""
                 else:
                     short_time = _format_notice_local_time(payload.get("created_at"), short=True)
                     lvl_map = {"error": "错误", "warn": "提醒", "warning": "提醒", "info": "通知"}
-                    c2_text = short_time or lvl_map.get(str(payload.get("level") or "").lower(), "")
-                    c2_is_ts = bool(short_time)
-                c2 = W.QTableWidgetItem(c2_text)
-                if c2_is_ts:
-                    c2.setData(C.Qt.UserRole + 4, "timestamp")
+                    c2_txt = short_time or lvl_map.get(str(payload.get("level") or "").lower(), "")
+                    c2_kind = "timestamp" if short_time else ""
+                row_specs.append((c0_txt, "", "", c1_txt, None, False, c2_txt, c2_kind))
                 if target_notice_key and _notice_stable_key(payload) == target_notice_key:
                     selected_row = row_idx
                     matched_notice_item = payload
-            self.table.setItem(row_idx, 0, c0)
-            self.table.setItem(row_idx, 1, c1)
-            self.table.setItem(row_idx, 2, c2)
-
-        # Adaptive Column 0 width so 4-digit cross-year timestamps (YYYY-MM-DD HH:MM) never clip
-        if needs_wide_col0:
-            self.table.setColumnWidth(0, 156)
-        elif self.tab == "notices":
-            self.table.setColumnWidth(0, 100)
-        else:
-            self.table.setColumnWidth(0, 118)
-        self.table.setColumnWidth(2, 168 if is_task_tab and self._task_subtab == "active" else 160)
 
         if is_ep_tab and selected_row < 0:
             self.key = ""
@@ -1701,12 +1761,94 @@ class Window(chrome.FramelessMainWindow):
         elif self.tab == "notices":
             self._selected_notice = matched_notice_item
 
+        view_key = (
+            self.tab,
+            self._task_subtab if is_task_tab else "",
+            self._library_grade_filter if self.tab == "library" else "",
+            query,
+            only_follows,
+            self._sort_desc.get(self.tab, False) if is_ep_tab else False,
+        )
+        same_view = view_key == self._last_table_view_key
+        vbar = self.table.verticalScrollBar()
+        prev_scroll = vbar.value() if same_view else 0
+        table_fp = (view_key, needs_wide_col0, tuple(headers), tuple(row_specs))
+
+        self.table.blockSignals(True)
         if self._rows:
             self._empty_action_kind = ""
-            self.left_stack.setCurrentWidget(self.table)
+            if (
+                table_fp != self._last_table_fingerprint
+                or self.table.rowCount() != len(self._rows)
+                or self.left_stack.currentWidget() is not self.table
+            ):
+                self.table.setHorizontalHeaderLabels(headers)
+                self.table.clearSelection()
+                sm = self.table.selectionModel()
+                if sm is not None:
+                    sm.clearCurrentIndex()
+                self.table.setRowCount(len(row_specs))
+                for row_idx, (c0_txt, c0_u2, c0_tip, c1_txt, c1_u1, c1_u3, c2_txt, c2_kind) in enumerate(row_specs):
+                    c0 = W.QTableWidgetItem(c0_txt)
+                    if c0_u2:
+                        c0.setData(C.Qt.UserRole + 2, c0_u2)
+                    if c0_tip:
+                        c0.setToolTip(c0_tip)
+                    c1 = W.QTableWidgetItem(c1_txt)
+                    if c1_u1 is not None:
+                        c1.setData(C.Qt.UserRole + 1, c1_u1)
+                    if c1_u3 is not None:
+                        c1.setData(C.Qt.UserRole + 3, c1_u3)
+                    c2 = W.QTableWidgetItem(c2_txt)
+                    if c2_kind:
+                        c2.setData(C.Qt.UserRole + 4, c2_kind)
+                    self.table.setItem(row_idx, 0, c0)
+                    self.table.setItem(row_idx, 1, c1)
+                    self.table.setItem(row_idx, 2, c2)
+
+                # Adaptive Column 0 width so 4-digit cross-year timestamps (YYYY-MM-DD HH:MM) never clip
+                if needs_wide_col0:
+                    self.table.setColumnWidth(0, 156)
+                elif self.tab == "notices":
+                    self.table.setColumnWidth(0, 100)
+                else:
+                    self.table.setColumnWidth(0, 118)
+                self.table.setColumnWidth(
+                    2, 168 if is_task_tab and self._task_subtab == "active" else 160
+                )
+                self.left_stack.setCurrentWidget(self.table)
+                self._last_table_fingerprint = table_fp
+
+            # Sync selection without jumping the user's scroll position when staying on the same view.
+            sm = self.table.selectionModel()
             if selected_row >= 0:
-                self.table.selectRow(selected_row)
+                if same_view and sm is not None:
+                    idx0 = self.table.model().index(selected_row, 0)
+                    if self.table.currentRow() != selected_row or not sm.isRowSelected(selected_row):
+                        sm.select(
+                            idx0,
+                            C.QItemSelectionModel.SelectionFlag.ClearAndSelect
+                            | C.QItemSelectionModel.SelectionFlag.Rows,
+                        )
+                        sm.setCurrentIndex(idx0, C.QItemSelectionModel.SelectionFlag.NoUpdate)
+                else:
+                    self.table.selectRow(selected_row)
+            elif sm is not None and not same_view:
+                self.table.clearSelection()
+                sm.clearCurrentIndex()
+
+            if same_view:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
+            else:
+                vbar.setValue(0)
         else:
+            self.table.setHorizontalHeaderLabels(headers)
+            self.table.clearSelection()
+            sm = self.table.selectionModel()
+            if sm is not None:
+                sm.clearCurrentIndex()
+            self.table.setRowCount(0)
+            self._last_table_fingerprint = None
             self.left_stack.setCurrentWidget(self.empty_state)
             self._configure_empty_state(
                 is_ep_tab=is_ep_tab,
@@ -1716,9 +1858,27 @@ class Window(chrome.FramelessMainWindow):
                 follows=follows,
                 auth_exists=bool(snap.get("auth_exists")),
             )
+        self._last_table_view_key = view_key
         self.table.blockSignals(False)
 
-        self._render_inspector()
+        jobs_by_id = {
+            str(j.get("job_id") or ""): j
+            for j in jobs
+            if j.get("job_id")
+        }
+        self._render_inspector(
+            _ctx={
+                "settings": settings,
+                "output_dir": out_dir_str,
+                "episodes_by_eid": episodes_by_eid,
+                "jobs_by_eid": jobs_by_eid,
+                "jobs_by_id": jobs_by_id,
+                "artifacts": artifacts,
+                "arts_by_eid": arts_by_eid,
+                "follows": follows,
+                "active_streams": active_streams,
+            }
+        )
 
     def _configure_empty_state(
         self,
@@ -1860,7 +2020,9 @@ class Window(chrome.FramelessMainWindow):
         elif kind == "goto_past":
             self.set_tab("past")
 
-    def _sync_follow_buttons(self, ep: dict | None) -> None:
+    def _sync_follow_buttons(
+        self, ep: dict | None, *, follows: set[str] | None = None
+    ) -> None:
         mode = theme.current_mode()
         if ep is None:
             self.follow_btn.setVisible(False)
@@ -1881,7 +2043,14 @@ class Window(chrome.FramelessMainWindow):
             self.follow_btn.style().unpolish(self.follow_btn)
             self.follow_btn.style().polish(self.follow_btn)
             return
-        follows_cf = {str(f).strip().casefold() for f in self.backend.get_follows() if str(f).strip()}
+        if follows is None:
+            follows_cf = {
+                str(f).strip().casefold()
+                for f in self.backend.get_follows()
+                if str(f).strip()
+            }
+        else:
+            follows_cf = follows
         is_followed = name.casefold() in follows_cf
         self.follow_btn.setEnabled(True)
         if is_followed:
@@ -1910,7 +2079,37 @@ class Window(chrome.FramelessMainWindow):
                 if rect.isValid():
                     vp.update(0, rect.top(), vp.width(), rect.height())
 
+    def _on_table_context_menu(self, pos: C.QPoint) -> None:
+        idx = self.table.indexAt(pos)
+        if not idx.isValid() or idx.row() < 0 or idx.row() >= len(self._rows):
+            return
+        kind, payload = self._rows[idx.row()]
+        if kind != "episode":
+            return
+        eid = str(payload.get("eid") or "").strip()
+        if not eid:
+            return
+        self.table.selectRow(idx.row())
+        starred = eid in set(self.backend.get_starred_eids())
+        menu = W.QMenu(self.table)
+        label_text = "取消重要标记（Space / S）" if starred else "标记为重要（Space / S）"
+        menu.addAction(label_text, lambda _checked=False, target=eid: self._toggle_star_episode(target))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
     def eventFilter(self, obj: C.QObject, event: C.QEvent) -> bool:
+        if obj is self.table and event.type() == C.QEvent.KeyPress and isinstance(event, G.QKeyEvent):
+            mods = event.modifiers() & (
+                C.Qt.ControlModifier | C.Qt.AltModifier | C.Qt.MetaModifier
+            )
+            if mods == C.Qt.NoModifier and event.key() in (C.Qt.Key_Space, C.Qt.Key_S):
+                row = self.table.currentRow()
+                if 0 <= row < len(self._rows):
+                    kind, payload = self._rows[row]
+                    if kind == "episode":
+                        eid = str(payload.get("eid") or "").strip()
+                        if eid:
+                            self._toggle_star_episode(eid)
+                            return True
         if obj is self.table.viewport():
             etype = event.type()
             if etype == C.QEvent.MouseMove and isinstance(event, G.QMouseEvent):
@@ -2037,11 +2236,17 @@ class Window(chrome.FramelessMainWindow):
         self.task_dismiss_btn.setVisible(False)
         self.task_open_episode_btn.setVisible(False)
 
+    def _set_inspector_title(self, text: str) -> None:
+        clean = str(text or "")
+        self.title_lbl.setText(clean)
+        self.title_lbl.setToolTip(clean if len(clean) > 40 else "")
+        self.title_scroll.sync_height()
+
     def _show_inspector_empty(self, title: str, description: str) -> None:
         self.status_pill.setText("")
         self.series_lbl.setText("")
         self.custom_folder_btn.setVisible(False)
-        self.title_lbl.setText(title)
+        self._set_inspector_title(title)
         self.cast_lbl.setText("")
         self.time_lbl.setText("")
         self.multi_cam_lbl.setVisible(False)
@@ -2062,7 +2267,7 @@ class Window(chrome.FramelessMainWindow):
         self.inspector_stack.setCurrentWidget(self.inspector_empty)
         self._sync_follow_buttons(None)
 
-    def _render_inspector(self) -> None:
+    def _render_inspector(self, *, _ctx: dict | None = None) -> None:
         self.notice_retry_btn.setVisible(False)
         self.notice_diag_btn.setVisible(False)
         self._hide_extra_inspector_blocks()
@@ -2086,7 +2291,7 @@ class Window(chrome.FramelessMainWindow):
             self.status_pill.setText(str(task.get("status_label") or ""))
             self.series_lbl.setText(str(task.get("series") or "单期节目"))
             self.custom_folder_btn.setVisible(False)
-            self.title_lbl.setText(str(task.get("title") or ""))
+            self._set_inspector_title(str(task.get("title") or ""))
             self.cast_lbl.setText(
                 f"{task.get('camera_label', '')} · {task.get('mode_label', '')}"
                 + (f" · 出演：{task.get('cast_name')}" if task.get("cast_name") else "")
@@ -2158,7 +2363,10 @@ class Window(chrome.FramelessMainWindow):
             elif bucket == "queued":
                 self.task_detail_title.setText("回放排队详情")
                 qpos = task.get("queue_position")
-                max_c = int(self.backend.get_setting("max_concurrent") or 2)
+                max_c = int(
+                    (_ctx["settings"].get("max_concurrent") if _ctx is not None else self.backend.get_setting("max_concurrent"))
+                    or 2
+                )
                 metrics_lines.append(f"队列顺位：第 #{qpos or 1} 位")
                 metrics_lines.append(f"等待原因：受最大同时录制路数（{max_c} 路）限制，空出名额后自动开始")
                 if task.get("important"):
@@ -2190,7 +2398,9 @@ class Window(chrome.FramelessMainWindow):
             # Task footer buttons
             eid = str(task.get("eid") or "")
             live_streams = (
-                watch_bridge.episode_live_watch_streams(self, eid)
+                watch_bridge.episode_live_watch_streams(
+                    self, eid, views=_ctx["active_streams"] if _ctx is not None else None
+                )
                 if bucket == "active" and eid
                 else []
             )
@@ -2232,7 +2442,7 @@ class Window(chrome.FramelessMainWindow):
             self.status_pill.setText(str(item.get("grade_label") or ""))
             self.series_lbl.setText(str(item.get("series") or ""))
             self.custom_folder_btn.setVisible(False)
-            self.title_lbl.setText(str(item.get("title") or ""))
+            self._set_inspector_title(str(item.get("title") or ""))
             self.cast_lbl.setText(
                 f"{item.get('camera_label', '')} · {item.get('quality_label', '')} · {item.get('size_label', '')}"
             )
@@ -2277,9 +2487,16 @@ class Window(chrome.FramelessMainWindow):
             self.open_folder_btn.setVisible(bool(fp))
             item_eid = str(item.get("eid") or "")
             item_cam = str(item.get("camera") or "main")
-            has_live_job = bool(item.get("is_active_job")) or self._has_active_job_for_target(
-                item_eid, item_cam
-            )
+            if _ctx is not None:
+                has_live_job = bool(item.get("is_active_job")) or any(
+                    str(j.get("camera") or "main") == item_cam
+                    and str(j.get("state") or "") in ("BOOKED", "RUNNING", "HEALING_WAIT")
+                    for j in _ctx["jobs_by_eid"].get(item_eid, ())
+                )
+            else:
+                has_live_job = bool(item.get("is_active_job")) or self._has_active_job_for_target(
+                    item_eid, item_cam
+                )
             can_rebook = (
                 not self.offline
                 and str(item.get("grade") or "").upper() != "COMPLETE"
@@ -2311,7 +2528,7 @@ class Window(chrome.FramelessMainWindow):
             self.status_pill.setText("已读" if n.get("read") else "未读")
             self.series_lbl.setText("异常提醒" if is_err_notice else "系统通知")
             self.custom_folder_btn.setVisible(False)
-            self.title_lbl.setText(str(n.get("title") or ""))
+            self._set_inspector_title(str(n.get("title") or ""))
             self.cast_lbl.setText("")
             self.time_lbl.setText(_format_notice_local_time(n.get("created_at")))
             body_text = str(n.get("body") or "").strip()
@@ -2351,7 +2568,42 @@ class Window(chrome.FramelessMainWindow):
             self.notice_diag_btn.setVisible(show_retry)
             self.watch_btn.setVisible(False)
             self.open_video_btn.setVisible(False)
-            notice_loc = self.backend.resolve_notice_location(n)
+            if _ctx is not None:
+                n_jid = str(n.get("job_id") or "").strip()
+                n_job = _ctx["jobs_by_id"].get(n_jid) if n_jid else None
+                n_job_state = str(n_job.get("state") or "") if n_job else ""
+                n_eid = eid or (str(n_job.get("eid") or "").strip() if n_job else "")
+                rel_arts = tuple(
+                    (str(a.get("artifact_id") or ""), str(a.get("file_path") or ""))
+                    for a in _ctx["artifacts"]
+                    if (n_jid and str(a.get("job_id") or "") == n_jid)
+                    or (n_eid and str(a.get("eid") or "") == n_eid)
+                )
+                loc_cache_key = (
+                    _notice_stable_key(n),
+                    n_jid,
+                    n_eid,
+                    n_job_state,
+                    rel_arts,
+                    _ctx["output_dir"],
+                )
+                now_loc_m = time.monotonic()
+                if (
+                    self._notice_loc_cache is not None
+                    and self._notice_loc_cache[0] == loc_cache_key
+                    and (now_loc_m - self._notice_loc_cache[1]) < 3.0
+                ):
+                    notice_loc = self._notice_loc_cache[2]
+                else:
+                    notice_loc = self.backend.resolve_notice_location(
+                        n,
+                        jobs_by_id=_ctx["jobs_by_id"],
+                        artifacts=_ctx["artifacts"],
+                        episodes_by_eid=_ctx["episodes_by_eid"],
+                    )
+                    self._notice_loc_cache = (loc_cache_key, now_loc_m, notice_loc)
+            else:
+                notice_loc = self.backend.resolve_notice_location(n)
             if notice_loc is not None:
                 self.open_folder_btn.setText(str(notice_loc.get("label") or "打开下载目录"))
                 self.open_folder_btn.setVisible(True)
@@ -2364,7 +2616,10 @@ class Window(chrome.FramelessMainWindow):
             self._sync_follow_buttons(None)
             return
 
-        ep = self.backend.get_episode(self.key) if self.key else None
+        if _ctx is not None:
+            ep = _ctx["episodes_by_eid"].get(self.key) if self.key else None
+        else:
+            ep = self.backend.get_episode(self.key) if self.key else None
         if ep is None:
             self._show_inspector_empty(
                 "选择一个节目", "点击左侧任意条目查看简介、状态与录制配置"
@@ -2374,16 +2629,24 @@ class Window(chrome.FramelessMainWindow):
         self.inspector_stack.setCurrentWidget(self.inspector_content)
         self.view_episode_btn.setVisible(False)
         self.inspector_actions.setVisible(True)
-        self._sync_follow_buttons(ep)
+        self._sync_follow_buttons(ep, follows=_ctx["follows"] if _ctx is not None else None)
 
-        ep_jobs = self.backend.jobs_for_episode(self.key)
-        ep_arts = [
-            a for a in self.backend.list_library_items() if str(a.get("eid") or "") == self.key
-        ]
+        if _ctx is not None:
+            ep_jobs = list(_ctx["jobs_by_eid"].get(self.key, ()))
+            ep_arts = list(_ctx["arts_by_eid"].get(self.key, ()))
+            def_cam = str(_ctx["settings"].get("default_camera") or "both").strip().lower()
+            ctx_streams = _ctx["active_streams"]
+        else:
+            ep_jobs = self.backend.jobs_for_episode(self.key)
+            ep_arts = [
+                a for a in self.backend.list_library_items() if str(a.get("eid") or "") == self.key
+            ]
+            def_cam = str(self.backend.get_setting("default_camera") or "both").strip().lower()
+            ctx_streams = None
         self.status_pill.setText(_episode_status_text(ep, ep_jobs, ep_arts))
         self.series_lbl.setText(str(ep.get("series") or "单期节目"))
         self.custom_folder_btn.setVisible(bool(ep.get("program_id")))
-        self.title_lbl.setText(str(ep.get("title") or ""))
+        self._set_inspector_title(str(ep.get("title") or ""))
         self.cast_lbl.setText(f"出演：{_episode_cast_name(ep) or '未知'}")
         local_t, jst_t = _format_local_and_jst(ep.get("start_ts"), always_show_year=True)
         self.time_lbl.setText(f"本地 {local_t}  ·  {jst_t}" if jst_t else local_t)
@@ -2391,7 +2654,6 @@ class Window(chrome.FramelessMainWindow):
         cameras = list(ep.get("cameras") or ())
         known_single_cam = services.is_known_single_camera(ep)
         if len(cameras) > 1:
-            def_cam = str(self.backend.get_setting("default_camera") or "both").strip().lower()
             cam_label_map = {val: lbl for lbl, val in widgets.BOOKING_CAMERA_OPTIONS}
             def_label = cam_label_map.get(def_cam, "双机位（主+副）")
             self.multi_cam_lbl.setText(f"该场次提供多机位，默认已选择「{def_label}」，可在下方调整。")
@@ -2462,16 +2724,15 @@ class Window(chrome.FramelessMainWindow):
                 self.mode_box.blockSignals(True)
                 self.mode_box.setCurrentIndex(0)
                 self.mode_box.blockSignals(False)
-                default_cam = (
-                    "main"
-                    if known_single_cam
-                    else str(self.backend.get_setting("default_camera") or "both").strip().lower()
-                )
+                default_cam = "main" if known_single_cam else def_cam
                 dc_idx = self.cam_combo.findData(default_cam)
                 self.cam_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
-                self.auto_replay_chk.setChecked(
-                    bool(self.backend.get_setting("auto_vod_heal"))
+                auto_heal = (
+                    _ctx["settings"].get("auto_vod_heal")
+                    if _ctx is not None
+                    else self.backend.get_setting("auto_vod_heal")
                 )
+                self.auto_replay_chk.setChecked(bool(auto_heal))
                 self.quality_override_combo.setCurrentIndex(0)
                 self.runtime_override_combo.setCurrentIndex(0)
                 self._inspector_bound_eid = self.key
@@ -2489,7 +2750,7 @@ class Window(chrome.FramelessMainWindow):
         self.book_btn.setVisible(True)
 
         # Live watch button
-        live_streams = watch_bridge.episode_live_watch_streams(self, self.key)
+        live_streams = watch_bridge.episode_live_watch_streams(self, self.key, views=ctx_streams)
         self.watch_btn.setVisible(bool(live_streams))
 
         # Direct open buttons for finished artifacts
@@ -2937,7 +3198,8 @@ class Window(chrome.FramelessMainWindow):
             self.backend.tick()
         except Exception as exc:
             LOG.warning("backend.tick() failed: %s", exc)
-        watch_bridge.refresh_watch_snapshot(self)
+        active_views = self.backend.active_streams()
+        watch_bridge.refresh_watch_snapshot(self, views=active_views)
 
         # Update Windows power hold state
         if self.power is not None:
@@ -2956,11 +3218,11 @@ class Window(chrome.FramelessMainWindow):
                 elif ev.get("event") == "sync_error":
                     uerr = services.humanize_error(ev.get("error", ""))
                     self.set_status(f"刷新节目表失败：{uerr.summary}", level="error")
-            self.render()
-        elif self.backend.active_streams() or (
+            self.render(active_streams=active_views)
+        elif active_views or (
             self.tab == "booked" and self._task_subtab == "scheduled"
         ):
-            self.render()
+            self.render(active_streams=active_views)
 
     def _on_tray_activated(self, reason: W.QSystemTrayIcon.ActivationReason) -> None:
         if reason in (W.QSystemTrayIcon.Trigger, W.QSystemTrayIcon.DoubleClick):
@@ -3033,13 +3295,25 @@ class Window(chrome.FramelessMainWindow):
             if target_screen is not None
             else C.QRect(0, 0, 1920, 1080)
         )
+        avail_w = max(1, avail.width())
+        avail_h = max(1, avail.height())
+        eff_min_w = min(self._DESIGN_MIN_WIDTH, avail_w)
+        eff_min_h = min(self._DESIGN_MIN_HEIGHT, avail_h)
+        self.setMinimumSize(eff_min_w, eff_min_h)
         if isinstance(w, int) and isinstance(h, int):
-            clamped_w = max(self.minimumWidth(), min(w, avail.width()))
-            clamped_h = max(self.minimumHeight(), min(h, avail.height()))
+            clamped_w = max(eff_min_w, min(w, avail_w))
+            clamped_h = max(eff_min_h, min(h, avail_h))
             self.resize(clamped_w, clamped_h)
+        else:
+            clamped_w = max(eff_min_w, min(self.width(), avail_w))
+            clamped_h = max(eff_min_h, min(self.height(), avail_h))
+            if clamped_w != self.width() or clamped_h != self.height():
+                self.resize(clamped_w, clamped_h)
         if isinstance(x, int) and isinstance(y, int):
-            cx = max(avail.left(), min(x, avail.right() - self.width() + 1))
-            cy = max(avail.top(), min(y, avail.bottom() - self.height() + 1))
+            max_x = avail.left() + max(0, avail_w - self.width())
+            max_y = avail.top() + max(0, avail_h - self.height())
+            cx = max(avail.left(), min(x, max_x))
+            cy = max(avail.top(), min(y, max_y))
             self.move(cx, cy)
         self.set_saved_normal_geometry(self.geometry())
         sizes = raw.get("splitter_sizes")

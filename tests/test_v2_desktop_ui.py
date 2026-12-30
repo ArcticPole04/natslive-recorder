@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -197,6 +198,15 @@ class TestV2DesktopUI(unittest.TestCase):
     def _track(self, widget: W.QWidget):
         self._windows.append(widget)
         return widget
+
+    def _wait_dialog_idle(self, dlg: W.QDialog, *, timeout_s: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while getattr(dlg, "is_busy", lambda: False)():
+            self.app.processEvents()
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Dialog {dlg.objectName()} stayed busy past {timeout_s}s")
+            time.sleep(0.01)
+        self.app.processEvents()
 
     def _make_preview_window(self) -> tuple[win_mod.Window, services.DesktopBackend]:
         backend = services.DesktopBackend(self.data_dir, offline=True, repo_root=REPO_ROOT)
@@ -429,6 +439,7 @@ class TestV2DesktopUI(unittest.TestCase):
         }
         with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
             dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
+            self._wait_dialog_idle(dlg)
 
         self.assertEqual(len(dlg.check_cards), 3)
         self.assertTrue(dlg.tech_box.isHidden())
@@ -448,12 +459,14 @@ class TestV2DesktopUI(unittest.TestCase):
         auth_dlg.api_key_edit.setText("demo-api-key")
         with mock.patch.object(backend, "save_auth", return_value={"status": "saved"}) as save_mock:
             auth_dlg.save_btn.click()
+            self._wait_dialog_idle(auth_dlg)
             save_mock.assert_called_once_with("demo-refresh-token", "demo-api-key", verify=True)
 
         # Add episode dialog with parent=False
         add_dlg = self._track(dialogs.build_add_episode_dialog(win, False))  # type: ignore[arg-type]
         add_dlg.ref_edit.setText("https://natslive.jp/episodes/900099")
         add_dlg.submit_btn.click()
+        self._wait_dialog_idle(add_dlg)
         self.assertEqual(len(orch.added_refs), 1)
         self.assertEqual(orch.added_refs[0]["raw_ref"], "https://natslive.jp/episodes/900099")
 
@@ -591,7 +604,7 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertGreaterEqual(vod_idx, 0)
         add_dlg.mode_combo.setCurrentIndex(vod_idx)
         add_dlg.submit_btn.click()
-        self.app.processEvents()
+        self._wait_dialog_idle(add_dlg)
 
         self.assertEqual(len(orch.added_refs), 1)
         self.assertEqual(orch.added_refs[0]["mode"], "vod")
@@ -826,6 +839,7 @@ class TestV2DesktopUI(unittest.TestCase):
         with mock.patch.object(backend, "run_diagnostics", return_value=fake_report):
             dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
             dlg.show()
+            self._wait_dialog_idle(dlg)
             self.app.processEvents()
             scrolls = dlg.findChildren(W.QScrollArea)
             self.assertTrue(scrolls)
@@ -1079,7 +1093,7 @@ class TestV2DesktopUI(unittest.TestCase):
         with mock.patch.object(orch, "add_episode_by_ref", side_effect=_boom):
             dlg.ref_edit.setText("900099")
             dlg.submit_btn.click()
-            self.app.processEvents()
+            self._wait_dialog_idle(dlg)
 
         txt = dlg.msg_lbl.text()
         self.assertNotIn("SUPER_PASS", txt)
@@ -1122,11 +1136,27 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertEqual(dlg.api_key_edit.text(), "ak-secret-2")
         self.assertIn("已识别并填入凭据", dlg.msg_lbl.text())
 
-        # Failed auto-parse must ALSO clear paste_edit so plaintext secrets never linger.
-        dlg.paste_edit.setPlainText('{"refresh_token": "ONLY_RT_SECRET_123456"}')
+        # P1-4: Partial/invalid auto-parse preserves paste_edit so user can inspect & fix typos,
+        # while closing/rejecting the dialog always wipes plaintext secrets.
+        partial_text = '{"refresh_token": "ONLY_RT_SECRET_123456"}'
+        dlg.paste_edit.setPlainText(partial_text)
         parse_btn.click()
         self.app.processEvents()
+        self.assertEqual(dlg.paste_edit.toPlainText(), partial_text)
+        self.assertIn(dlg.msg_lbl.severity(), ("error", "warning"))
+
+        bad_json = '{"refresh_token": "BROKEN_TYPO'
+        dlg.paste_edit.setPlainText(bad_json)
+        parse_btn.click()
+        self.app.processEvents()
+        self.assertEqual(dlg.paste_edit.toPlainText(), bad_json)
+        self.assertEqual(dlg.msg_lbl.severity(), "error")
+
+        dlg.reject()
+        self.app.processEvents()
         self.assertEqual(dlg.paste_edit.toPlainText(), "")
+        self.assertEqual(dlg.refresh_edit.text(), "")
+        self.assertEqual(dlg.api_key_edit.text(), "")
 
     def test_27b_m1_parse_episode_ref_no_raw_echo_for_non_url_or_bad_port(self) -> None:
         from recorder.metadata import parse_episode_ref
@@ -1154,6 +1184,7 @@ class TestV2DesktopUI(unittest.TestCase):
         }
         with mock.patch.object(backend, "run_diagnostics", return_value=ok_report):
             dlg_ok = self._track(dialogs.build_diagnostics_dialog(win, win))
+            self._wait_dialog_idle(dlg_ok)
         self.assertEqual(len(dlg_ok.check_cards), 3)
         self.assertIn("db_writable", dlg_ok.tech_box.toPlainText())
 
@@ -1170,6 +1201,7 @@ class TestV2DesktopUI(unittest.TestCase):
         }
         with mock.patch.object(backend, "run_diagnostics", return_value=warn_report):
             dlg_warn = self._track(dialogs.build_diagnostics_dialog(win, win))
+            self._wait_dialog_idle(dlg_warn)
         self.assertEqual(len(dlg_warn.check_cards), 4)
         self.assertTrue(
             any("节目表与本地记录" in lbl.text() for lbl in dlg_warn.check_cards[3].findChildren(W.QLabel))
@@ -2560,6 +2592,605 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertIsNone(windows.hit_test_win32_resize_border(0, 0, 0, resizable=True))
         self.assertIsNone(windows.screen_to_client_win32(0, 10, 20))
         self.assertFalse(windows.post_syscommand_win32(0, windows.SC_MAXIMIZE))
+
+    def test_43_v021_wave_a_scroll_preservation_and_single_snapshot_render(self) -> None:
+        live_view = SimpleNamespace(
+            job_id="job-live-scroll",
+            eid="960000",
+            camera="main",
+            title="滚动测试直播",
+            staging_path=self.out_dir / "scroll.ts",
+            output_dir=self.out_dir,
+            bytes_written=4096,
+            segments_written=4,
+            segments_total=None,
+            duration_s=16.0,
+            expected_duration_s=0.0,
+            speed_bps=512_000.0,
+            reconnects=0,
+            started_at=time.time() - 10.0,
+            run_token="tok-scroll",
+            segment_index=None,
+        )
+        win, backend, _orch = self._make_online_window(active_views=[live_view])
+        now_ts = int(time.time())
+        bulk_eps = [
+            {
+                "eid": str(960000 + i),
+                "gid": f"gid-{960000 + i}",
+                "title": f"滚动测试节目 #{i}",
+                "program_id": f"p-{i % 10}",
+                "series": f"系列 {i % 10}",
+                "cast": f"出演 {i % 20}",
+                "start_ts": now_ts + 3600 + i * 600,
+                "end_ts": now_ts + 7200 + i * 600,
+                "is_live": i == 0,
+                "cameras": ["main"],
+                "has_archive": False,
+            }
+            for i in range(220)
+        ]
+        backend.db.upsert_episodes(bulk_eps)
+        win.resize(1100, 680)
+        win.show()
+        win.render()
+        self.app.processEvents()
+
+        # Select top row, then scroll halfway down the 220-row table
+        win.table.selectRow(0)
+        self.app.processEvents()
+        vbar = win.table.verticalScrollBar()
+        self.assertGreater(vbar.maximum(), 100)
+        target_scroll = vbar.maximum() // 2
+        vbar.setValue(target_scroll)
+        self.app.processEvents()
+        self.assertEqual(vbar.value(), target_scroll)
+
+        # Simulate 1Hz pulse() while active stream telemetry changes AND an episode title updates
+        live_view.bytes_written += 8192
+        win.pulse()
+        self.app.processEvents()
+        self.assertEqual(vbar.value(), target_scroll)
+
+        # Even when row data mutates and forces table rebuild, scroll position is preserved
+        bulk_eps[1]["title"] = "滚动测试节目 #1（已更新）"
+        backend.db.upsert_episodes([bulk_eps[1]])
+        win.render()
+        self.app.processEvents()
+        self.assertEqual(vbar.value(), target_scroll)
+        self.assertEqual(win.key, "960000")
+
+        # Switching tabs resets scroll cleanly to 0
+        win.set_tab("booked")
+        self.app.processEvents()
+        self.assertEqual(vbar.value(), 0)
+        win.set_tab("schedule")
+        self.app.processEvents()
+        self.assertEqual(vbar.value(), 0)
+
+        # Single-snapshot render query budget: each table read happens at most once per render()
+        counts = {"episodes": 0, "jobs": 0, "artifacts": 0, "active_streams": 0}
+        orig_eps = backend.db.list_episodes
+        orig_jobs = backend.db.list_jobs
+        orig_arts = backend.db.list_artifacts
+        orig_streams = backend.active_streams
+
+        def _wrap_eps(*a, **kw):
+            counts["episodes"] += 1
+            return orig_eps(*a, **kw)
+
+        def _wrap_jobs(*a, **kw):
+            counts["jobs"] += 1
+            return orig_jobs(*a, **kw)
+
+        def _wrap_arts(*a, **kw):
+            counts["artifacts"] += 1
+            return orig_arts(*a, **kw)
+
+        def _wrap_streams(*a, **kw):
+            counts["active_streams"] += 1
+            return orig_streams(*a, **kw)
+
+        with (
+            mock.patch.object(backend.db, "list_episodes", side_effect=_wrap_eps),
+            mock.patch.object(backend.db, "list_jobs", side_effect=_wrap_jobs),
+            mock.patch.object(backend.db, "list_artifacts", side_effect=_wrap_arts),
+            mock.patch.object(backend, "active_streams", side_effect=_wrap_streams),
+        ):
+            win.render()
+        self.assertEqual(counts["episodes"], 1)
+        self.assertEqual(counts["jobs"], 1)
+        self.assertEqual(counts["artifacts"], 1)
+        self.assertEqual(counts["active_streams"], 1)
+
+        # pulse() with an active stream fetches active_streams() once total (shared across watch_bridge & snapshot)
+        counts["active_streams"] = 0
+        with mock.patch.object(backend, "active_streams", side_effect=_wrap_streams):
+            win.pulse()
+        self.assertEqual(counts["active_streams"], 1)
+
+        # Job-linked notice selected on notices tab still obeys single-snapshot query budget
+        job = backend.db.upsert_job("960000", camera="main", mode="vod", state="FAILED")
+        backend.db.add_notice("error", "任务失败提醒", "测试关联通知", job_id=job["job_id"])
+        win.set_tab("notices")
+        win.table.selectRow(0)
+        self.app.processEvents()
+        notice_counts = {"get_job": 0, "list_artifacts": 0, "get_episode": 0}
+        orig_get_job = backend.db.get_job
+        orig_get_ep = backend.db.get_episode
+
+        def _wrap_get_job(*a, **kw):
+            notice_counts["get_job"] += 1
+            return orig_get_job(*a, **kw)
+
+        def _wrap_list_arts(*a, **kw):
+            notice_counts["list_artifacts"] += 1
+            return orig_arts(*a, **kw)
+
+        def _wrap_get_ep(*a, **kw):
+            notice_counts["get_episode"] += 1
+            return orig_get_ep(*a, **kw)
+
+        win._notice_loc_cache = None
+        with (
+            mock.patch.object(backend.db, "get_job", side_effect=_wrap_get_job),
+            mock.patch.object(backend.db, "list_artifacts", side_effect=_wrap_list_arts),
+            mock.patch.object(backend.db, "get_episode", side_effect=_wrap_get_ep),
+        ):
+            win.render()
+        self.assertEqual(notice_counts["get_job"], 0)
+        self.assertEqual(notice_counts["list_artifacts"], 1)
+        self.assertEqual(notice_counts["get_episode"], 0)
+
+    def test_44_v021_wave_a_async_dialogs_nonblocking_and_close_safe(self) -> None:
+        win, backend, orch = self._make_online_window()
+
+        # 1. Diagnostics runs off UI thread: builder returns immediately while Qt timers still tick
+        diag_report = {
+            "ok": True,
+            "summary": "ok",
+            "checks": [
+                {"key": "auth", "label": "账号凭据", "status": "ok", "summary": "正常", "hint": ""},
+                {"key": "ffmpeg", "label": "FFmpeg", "status": "ok", "summary": "正常", "hint": ""},
+            ],
+            "bundle": "async diag bundle",
+        }
+
+        def _slow_diag(*_a, **_kw):
+            time.sleep(0.18)
+            return diag_report
+
+        ticks = [0]
+        probe_timer = C.QTimer(win)
+        probe_timer.setInterval(20)
+        probe_timer.timeout.connect(lambda: ticks.__setitem__(0, ticks[0] + 1))
+        probe_timer.start()
+
+        with mock.patch.object(backend, "run_diagnostics", side_effect=_slow_diag):
+            t0 = time.perf_counter()
+            diag_dlg = self._track(dialogs.build_diagnostics_dialog(win, win))
+            open_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(open_ms, 120.0, f"build_diagnostics_dialog blocked UI thread: {open_ms:.1f}ms")
+            self.assertTrue(diag_dlg.is_busy())
+            self.assertFalse(diag_dlg.copy_btn.isEnabled())
+            self._wait_dialog_idle(diag_dlg)
+        self.assertGreaterEqual(ticks[0], 2, "Qt event loop failed to tick during async diagnostics")
+        self.assertEqual(len(diag_dlg.check_cards), 2)
+        self.assertTrue(diag_dlg.copy_btn.isEnabled())
+
+        # 2. Auth save_auth runs off UI thread & tolerates dialog close mid-flight
+        auth_done = threading.Event()
+
+        def _slow_save(_rt, _ak, *, verify=True):
+            time.sleep(0.16)
+            auth_done.set()
+            return {"status": "saved", "verify": verify}
+
+        auth_dlg = self._track(dialogs.build_auth_setup_dialog(win, win))
+        auth_dlg.refresh_edit.setText("rt-async-1")
+        auth_dlg.api_key_edit.setText("ak-async-1")
+        with mock.patch.object(backend, "save_auth", side_effect=_slow_save):
+            t0 = time.perf_counter()
+            auth_dlg.save_btn.click()
+            click_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(click_ms, 100.0)
+            self.assertTrue(auth_dlg.is_busy())
+            self.assertFalse(auth_dlg.save_btn.isEnabled())
+            # User closes dialog while background request is still in flight
+            auth_dlg.reject()
+            self.app.processEvents()
+        self.assertTrue(auth_done.wait(timeout=2.0))
+        self.app.processEvents()
+
+        # 3. Add episode runs off UI thread & tolerates mid-flight close cleanly
+        add_done = threading.Event()
+
+        def _slow_add(*_a, **_kw):
+            time.sleep(0.16)
+            add_done.set()
+            return {"eid": "900099", "episode": {"eid": "900099"}}
+
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        add_dlg.ref_edit.setText("900099")
+        with mock.patch.object(orch, "add_episode_by_ref", side_effect=_slow_add):
+            t0 = time.perf_counter()
+            add_dlg.submit_btn.click()
+            click_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(click_ms, 100.0)
+            self.assertTrue(add_dlg.is_busy())
+            self.assertFalse(add_dlg.submit_btn.isEnabled())
+            add_dlg.reject()
+            self.app.processEvents()
+        self.assertTrue(add_done.wait(timeout=2.0))
+        probe_timer.stop()
+        self.app.processEvents()
+
+        # 4. Callback UI exception recovery: RuntimeError inside win.render() never leaves dialogs stuck busy
+        #    AND never allows duplicate backend mutations after backend commit succeeded.
+        auth_err_dlg = self._track(dialogs.build_auth_setup_dialog(win, win))
+        auth_err_dlg.refresh_edit.setText("rt-cb-err")
+        auth_err_dlg.api_key_edit.setText("ak-cb-err")
+        with (
+            mock.patch.object(backend, "save_auth", return_value={"status": "saved"}) as save_cb_mock,
+            mock.patch.object(win, "render", side_effect=RuntimeError("render-boom")),
+        ):
+            auth_err_dlg.save_btn.click()
+            self._wait_dialog_idle(auth_err_dlg)
+            self.assertTrue(auth_err_dlg.save_btn.isEnabled())
+            self.assertEqual(auth_err_dlg.save_btn.text(), "关闭")
+            self.assertEqual(auth_err_dlg.msg_lbl.severity(), "error")
+            self.assertFalse(auth_err_dlg.refresh_edit.isEnabled())
+            # Clicking the button again closes cleanly without re-calling save_auth
+            auth_err_dlg.save_btn.click()
+            self.app.processEvents()
+            self.assertEqual(save_cb_mock.call_count, 1)
+
+        add_err_dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        add_err_dlg.ref_edit.setText("900099")
+        with (
+            mock.patch.object(
+                orch,
+                "add_episode_by_ref",
+                return_value={"eid": "900099", "episode": {"eid": "900099"}},
+            ) as add_cb_mock,
+            mock.patch.object(win, "render", side_effect=RuntimeError("render-boom")),
+        ):
+            add_err_dlg.submit_btn.click()
+            self._wait_dialog_idle(add_err_dlg)
+            self.assertTrue(add_err_dlg.submit_btn.isEnabled())
+            self.assertEqual(add_err_dlg.submit_btn.text(), "关闭")
+            self.assertEqual(add_err_dlg.msg_lbl.severity(), "error")
+            self.assertFalse(add_err_dlg.ref_edit.isEnabled())
+            # Clicking again closes cleanly without duplicate backend add_episode_by_ref
+            add_err_dlg.submit_btn.click()
+            self.app.processEvents()
+            self.assertEqual(add_cb_mock.call_count, 1)
+
+    def test_45_v021_wave_a_min_window_long_title_and_small_screen_restore(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        long_title = "超长标题实测：" + "薮島朱音のピリッとやぶちゃん飯特別編・限定レシピ＆アフタートーク完全収録版" * 6
+        self.assertGreaterEqual(len(long_title), 220)
+        now_ts = int(time.time())
+        backend.db.upsert_episodes(
+            [
+                {
+                    "eid": "970001",
+                    "gid": "gid-970001",
+                    "title": long_title,
+                    "program_id": "p-long",
+                    "series": "ピリッとやぶちゃん飯",
+                    "cast": "薮島朱音",
+                    "description": "简介正文内容用于验证长标题不会挤爆下方滚动区。",
+                    "start_ts": now_ts + 7200,
+                    "end_ts": now_ts + 10800,
+                    "is_live": False,
+                    "cameras": ["main", "secondary"],
+                    "has_archive": False,
+                }
+            ]
+        )
+        win.resize(940, 620)
+        win.show()
+        win.render()
+        self.app.processEvents()
+
+        # Worst-case AppBar badges at 940x620 minimum window: zero truncation
+        win.tab_buttons["booked"].setText("任务中心 (99)")
+        win.tab_buttons["notices"].setText("通知 (99)")
+        win.auth_btn.setText("账号 · 权限提醒")
+        self.app.processEvents()
+        self.assertLessEqual(win.minimumSizeHint().width(), 940)
+        for tab_key, btn in win.tab_buttons.items():
+            self.assertGreaterEqual(
+                btn.width(),
+                btn.sizeHint().width(),
+                f"Tab {tab_key} truncated at 940px: {btn.width()} < {btn.sizeHint().width()}",
+            )
+        self.assertGreaterEqual(win.auth_btn.width(), win.auth_btn.sizeHint().width())
+
+        # 227+ char title stays inside sticky inspector_header, fully reachable via title_scroll + tooltip,
+        # without crushing inspector_scroll below at 940x620.
+        win.select_episode("970001")
+        self.app.processEvents()
+        self.assertTrue(win.inspector_header.isAncestorOf(win.title_lbl))
+        self.assertEqual(win.title_lbl.text(), long_title)
+        self.assertEqual(win.title_lbl.toolTip(), long_title)
+        self.assertLessEqual(win.title_scroll.height(), 92)
+        self.assertGreater(win.title_scroll.verticalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(win.inspector_scroll.height(), 150)
+
+        # Multi-screen / split-screen restore when work area is smaller than 940x620
+        small_avail = C.QRect(100, 50, 800, 540)
+        fake_screen = mock.MagicMock()
+        fake_screen.availableGeometry.return_value = small_avail
+        backend.update_settings(
+            {"window_state": {"x": 1600, "y": 900, "width": 1240, "height": 780, "maximized": False}}
+        )
+        with (
+            mock.patch.object(G.QGuiApplication, "screenAt", return_value=fake_screen),
+            mock.patch.object(G.QGuiApplication, "screens", return_value=[fake_screen]),
+        ):
+            win._restore_window_state()
+            self.app.processEvents()
+        self.assertLessEqual(win.width(), 800)
+        self.assertLessEqual(win.height(), 540)
+        self.assertGreaterEqual(win.x(), 100)
+        self.assertGreaterEqual(win.y(), 50)
+        self.assertLessEqual(win.x() + win.width(), 900)
+        self.assertLessEqual(win.y() + win.height(), 590)
+
+        # Returning to a full-size monitor restores the 940x620 design minimumSize
+        large_avail = C.QRect(0, 0, 1920, 1080)
+        large_screen = mock.MagicMock()
+        large_screen.availableGeometry.return_value = large_avail
+        with (
+            mock.patch.object(G.QGuiApplication, "screenAt", return_value=large_screen),
+            mock.patch.object(G.QGuiApplication, "screens", return_value=[large_screen]),
+        ):
+            win._restore_window_state()
+            self.app.processEvents()
+        self.assertEqual((win.minimumWidth(), win.minimumHeight()), (940, 620))
+
+        # Ultra-small work area (< 320x240) clamps strictly within availableGeometry
+        tiny_avail = C.QRect(10, 20, 300, 200)
+        tiny_screen = mock.MagicMock()
+        tiny_screen.availableGeometry.return_value = tiny_avail
+        with (
+            mock.patch.object(G.QGuiApplication, "screenAt", return_value=tiny_screen),
+            mock.patch.object(G.QGuiApplication, "screens", return_value=[tiny_screen]),
+        ):
+            win._restore_window_state()
+            self.app.processEvents()
+        self.assertLessEqual(win.width(), 300)
+        self.assertLessEqual(win.height(), 200)
+        self.assertLessEqual(win.minimumWidth(), 300)
+        self.assertLessEqual(win.minimumHeight(), 200)
+        self.assertGreaterEqual(win.x(), 10)
+        self.assertGreaterEqual(win.y(), 20)
+        self.assertLessEqual(win.x() + win.width(), 310)
+        self.assertLessEqual(win.y() + win.height(), 220)
+
+    def test_46_v021_wave_b_a11y_focus_rings_keyboard_star_icons_and_live_watch(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from urllib.request import Request, urlopen
+        from desktop import icons, live_watch
+
+        # 1. Focus ring QSS coverage (including compound states) & >= 4.5:1 primary focus contrast
+        for mode_name in ("light", "dark"):
+            t = theme.TOKENS[mode_name]
+            qss = theme.build_qss(mode_name)
+            self.assertGreaterEqual(
+                theme.contrast_ratio(t["text-on-brand"], t["brand-hover"]),
+                4.5,
+                f"Primary focus border contrast too low in {mode_name}",
+            )
+            for selector in (
+                "QPushButton#primary:focus",
+                "QPushButton#subtle:focus",
+                "QPushButton#danger:focus",
+                "QPushButton#subtle_danger:focus",
+                "QPushButton#tab:focus",
+                "QPushButton#tab:checked:focus",
+                "QPushButton#subtab:focus",
+                'QPushButton#subtab[danger="true"]:checked:focus',
+                "QPushButton#follow_toggle:focus",
+                'QPushButton#follow_toggle[followed="true"]:focus',
+                "QPushButton#auth_pill:focus",
+                "QPushButton#advanced_toggle:focus",
+                "QPushButton#nav_item:focus",
+                "QPushButton#icon_btn:focus",
+                'QPushButton#icon_btn[alert="true"]:focus',
+                "QCheckBox#filter_chip:focus",
+                "QFrame#status_chip:focus",
+                'QFrame#status_chip[danger="true"]:focus',
+                "QTableWidget:focus",
+                "QTextEdit:focus",
+            ):
+                self.assertIn(selector, qss, f"Missing focus rule {selector} in {mode_name} QSS")
+
+        # 2. SwitchCheckBox focus ring renders visually distinct pixels
+        win, backend, _orch = self._make_online_window()
+        now_ts = int(time.time())
+        backend.db.upsert_episodes(
+            [
+                {
+                    "eid": "980001",
+                    "gid": "gid-980001",
+                    "title": "无障碍焦点测试节目",
+                    "program_id": "p-a11y",
+                    "series": "无障碍测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts + 3600,
+                    "end_ts": now_ts + 7200,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": False,
+                }
+            ]
+        )
+        win.show()
+        win.render()
+        self.app.processEvents()
+        win.table.selectRow(0)
+        self.app.processEvents()
+
+        sw = win.auto_replay_chk
+        sw.clearFocus()
+        self.app.processEvents()
+        img_unfocused = sw.grab().toImage().constBits().tobytes()
+        sw.setFocus()
+        self.app.processEvents()
+        img_focused = sw.grab().toImage().constBits().tobytes()
+        self.assertNotEqual(img_unfocused, img_focused)
+
+        # 3. MetricCard keyboard focusable, accessibleName populated, Space/Enter emits clicked
+        card = win.monitor_bar.card_active
+        self.assertEqual(card.focusPolicy(), C.Qt.StrongFocus)
+        self.assertTrue(bool(card.accessibleName()))
+        clicked_hits: list[str] = []
+        win.monitor_bar.card_clicked.connect(clicked_hits.append)
+        card.setFocus()
+        self.app.processEvents()
+        QtTest.QTest.keyClick(card, C.Qt.Key_Space)
+        QtTest.QTest.keyClick(card, C.Qt.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(clicked_hits, ["active", "active"])
+
+        # 4. Table inline star is keyboard-reachable via Space / S on episode rows
+        win.set_tab("schedule")
+        self.app.processEvents()
+        win.table.selectRow(0)
+        win.table.setFocus()
+        self.app.processEvents()
+        self.assertNotIn("980001", backend.get_starred_eids())
+        QtTest.QTest.keyClick(win.table, C.Qt.Key_Space)
+        self.app.processEvents()
+        self.assertIn("980001", backend.get_starred_eids())
+        QtTest.QTest.keyClick(win.table, C.Qt.Key_S)
+        self.app.processEvents()
+        self.assertNotIn("980001", backend.get_starred_eids())
+
+        # 5. Form buddies & accessible names on inspector + dialogs
+        self.assertEqual(win.mode_box.accessibleName(), "录制模式")
+        self.assertEqual(win.cam_combo.accessibleName(), "录制机位")
+        self.assertEqual(win.search_edit.accessibleName(), "搜索节目或记录")
+        auth_dlg = self._track(dialogs.build_auth_setup_dialog(win, win))
+        self.assertEqual(auth_dlg.paste_edit.accessibleName(), "粘贴账号凭据内容")
+        self.assertEqual(auth_dlg.refresh_edit.accessibleName(), "刷新凭据（Refresh Token）")
+        self.assertEqual(auth_dlg.api_key_edit.accessibleName(), "接口密钥（API Key）")
+        add_dlg = self._track(dialogs.build_add_episode_dialog(win, win))
+        self.assertEqual(add_dlg.ref_edit.accessibleName(), "节目链接或场次号")
+
+        settings_dlg = self._track(dialogs.build_settings_dialog(win, win))
+        all_labels = settings_dlg.findChildren(W.QLabel)
+        for obj_name in (
+            "theme_combo",
+            "close_action_combo",
+            "proxy_mode_combo",
+            "proxy_url_edit",
+            "output_dir_edit",
+            "container_combo",
+            "ffmpeg_edit",
+        ):
+            ctrl = settings_dlg.findChild(W.QWidget, obj_name)
+            self.assertIsNotNone(ctrl, f"Missing settings control {obj_name}")
+            self.assertTrue(
+                bool(ctrl.accessibleName()),
+                f"Settings control {obj_name} missing accessibleName",
+            )
+            self.assertTrue(
+                any(lbl.buddy() is ctrl for lbl in all_labels),
+                f"Settings control {obj_name} missing buddy QLabel",
+            )
+
+        # 5b. watch.css shared dark/light CSS tokens match desktop/theme.py TOKENS 100%
+        watch_css = (REPO_ROOT / "desktop" / "assets" / "watch.css").read_text(encoding="utf-8")
+        dark_block = watch_css.split('html[data-theme="dark"] {', 1)[1].split("}", 1)[0]
+        light_block = watch_css.split('html[data-theme="light"] {', 1)[1].split("}", 1)[0]
+        shared_tokens = (
+            "bg-canvas",
+            "bg-layer",
+            "bg-layer-alt",
+            "bg-control",
+            "bg-control-hover",
+            "stroke-subtle",
+            "stroke-default",
+            "stroke-strong",
+            "text-primary",
+            "text-secondary",
+            "text-tertiary",
+            "text-on-brand",
+            "brand",
+            "brand-hover",
+            "brand-tint",
+            "st-live-dot",
+            "st-danger",
+            "st-danger-tint",
+        )
+        for tok_name in shared_tokens:
+            self.assertIn(
+                f"--{tok_name}: {theme.TOKENS['dark'][tok_name]};",
+                dark_block,
+                f"watch.css dark token drift for --{tok_name}",
+            )
+            self.assertIn(
+                f"--{tok_name}: {theme.TOKENS['light'][tok_name]};",
+                light_block,
+                f"watch.css light token drift for --{tok_name}",
+            )
+
+        # 6. All 4 vendored chevron_*_light/dark.svg hex fills match theme.TOKENS['text-secondary']
+        icons_dir = REPO_ROOT / "desktop" / "assets" / "icons"
+        for direction in ("up", "down"):
+            for mode_name in ("light", "dark"):
+                svg_text = (icons_dir / f"chevron_{direction}_{mode_name}.svg").read_text(encoding="utf-8")
+                expected_hex = theme.TOKENS[mode_name]["text-secondary"]
+                self.assertIn(
+                    f'fill="{expected_hex}"',
+                    svg_text,
+                    f"chevron_{direction}_{mode_name}.svg drifted from TOKENS[{mode_name}]['text-secondary']",
+                )
+
+        # 7. Mixed-DPI icons respect explicit screen DPR (1.25x vs 2.0x)
+        scr_125 = mock.MagicMock()
+        scr_125.devicePixelRatio.return_value = 1.25
+        scr_200 = mock.MagicMock()
+        scr_200.devicePixelRatio.return_value = 2.0
+        pm_125 = icons.pixmap("star", 16, screen=scr_125)
+        pm_200 = icons.pixmap("star", 16, screen=scr_200)
+        self.assertEqual(pm_125.width(), 20)
+        self.assertEqual(pm_200.width(), 32)
+
+        # 8. GraphQL 400 allowlist rejection produces prominent protocol-change UserError
+        gql_err = services.humanize_error("GraphQL HTTP 400 (operation rejected): query not in allowlist")
+        self.assertEqual(gql_err.code, "GRAPHQL_ALLOWLIST_400")
+        self.assertIn("协议", gql_err.summary)
+
+        # 9. LiveWatchServer serves external watch.css / watch.js with strict CSP, encoded query & theme URL param
+        srv = live_watch.LiveWatchServer(lambda: [])
+        srv.start()
+        try:
+            url_light = srv.watch_page_url(episode_id="980001", theme_mode="light")
+            self.assertIn("episode=980001", url_light)
+            self.assertIn("theme=light", url_light)
+            url_tricky = srv.watch_page_url(episode_id="123&theme=dark#frag", theme_mode="light")
+            parsed_q = parse_qs(urlsplit(url_tricky).query)
+            self.assertEqual(parsed_q.get("episode"), ["123&theme=dark#frag"])
+            self.assertEqual(parsed_q.get("theme"), ["light"])
+            with urlopen(Request(url_light), timeout=3.0) as resp:
+                csp = resp.headers.get("Content-Security-Policy", "")
+                self.assertNotIn("unsafe-inline", csp)
+                self.assertIn("object-src 'none'", csp)
+                self.assertIn("base-uri 'none'", csp)
+                self.assertIn("form-action 'none'", csp)
+            with urlopen(Request(f"{srv.base_url}/assets/watch.css"), timeout=3.0) as resp:
+                self.assertIn("text/css", resp.headers.get("Content-Type", ""))
+                self.assertIn(b'html[data-theme="light"]', resp.read())
+            with urlopen(Request(f"{srv.base_url}/assets/watch.js"), timeout=3.0) as resp:
+                self.assertIn("javascript", resp.headers.get("Content-Type", ""))
+                self.assertIn(b"visibilitychange", resp.read())
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":
