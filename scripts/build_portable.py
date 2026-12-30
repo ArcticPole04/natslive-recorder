@@ -149,8 +149,10 @@ def _build_host_leak_needles(
         else (os.environ.get("USERNAME") or os.environ.get("USER") or "")
     ).strip()
     raw_host = (hostname if hostname is not None else socket.gethostname()).strip()
-    root_path = (repo_root if repo_root is not None else REPO_ROOT).resolve()
-    home_path = (home_dir if home_dir is not None else Path.home()).resolve()
+    raw_root = repo_root if repo_root is not None else REPO_ROOT
+    raw_home = home_dir if home_dir is not None else Path.home()
+    root_path = raw_root.resolve()
+    home_path = raw_home.resolve()
 
     needles: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -166,7 +168,12 @@ def _build_host_leak_needles(
         _add("host_username", raw_user)
     if raw_host:
         _add("host_name", raw_host)
-    for label, path_obj in (("local_repo_path", root_path), ("local_home_path", home_path)):
+    for label, path_obj in (
+        ("local_repo_path", raw_root),
+        ("local_repo_path", root_path),
+        ("local_home_path", raw_home),
+        ("local_home_path", home_path),
+    ):
         _add(label, str(path_obj))
         _add(label, path_obj.as_posix())
     return needles
