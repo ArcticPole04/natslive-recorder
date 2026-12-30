@@ -15,7 +15,11 @@ def data_file(argv: list[str] | None = None) -> str:
             return str(Path(arg.split("=", 1)[1]).expanduser() / "app.sqlite")
     if "--preview" in args:
         return "（离线预览临时目录）"
-    root = Path(__file__).resolve().parent
+    root = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
     return str(root / ".natslive-data" / "app.sqlite")
 
 

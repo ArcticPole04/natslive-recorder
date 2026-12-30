@@ -30,56 +30,69 @@
 
 - **开播自动蹲点，断流自动回放补全**：预约后可最小化到系统托盘后台待录（可在「设置 → 常规」开启防休眠）；若直播因网络波动出现缺口或失败，软件会在回放上架后自动补录完整版本，并守住画质与完整时长，绝不用残缺或更低画质的回放静默覆盖直播原版。
 - **默认双机位留档，不漏副机位也不误打扰**：桌面端默认勾选「双机位（主+副）」——对明确仅有主机位的场次自动静默按单机位录制；对开播前机位未知的场次双路守候，若开播后实测无副机位会明确记录提醒。
-- **一眼看清录制进度与成片状态**：顶栏五大视图（`节目表` / `过往回放` / `任务中心` / `成片库` / `通知`）搭配顶部紧凑状态条一键直达。「任务中心」拆分 `进行中`、`预约守候`、`排队下载`、`异常` 四栏，实时显示网速、分段进度与预计剩余时间；「成片库」按系列自动归类，出现分片缺失时会用中文时间轴标明缺失位置与时长，并支持展开已脱敏的原分片对照明细。
-- **边录边看，互不抢文件**：录制过程中可一键在系统浏览器里只读预览主/副双机位实时画面，不影响本地录制写入与封装。
-- **轻量简洁的 Windows 原生体验**：无需额外安装第三方下载器，内置断点续传与无损 MP4/TS 封装；支持浅/深色跟随系统、Windows 10/11 原生无边框与阴影（Windows 11 自动启用原生圆角与边框着色）、非当年节目自动显示年份（`YYYY-MM-DD HH:MM`）及单按钮关注切换。
+- **一眼看清录制进度、场次与成片状态**：顶栏五大视图（`节目表` / `过往回放` / `任务中心` / `成片库` / `通知`）搭配顶部紧凑状态条一键直达。明确区分 `可补录回放`、`回放转码中`、`需 Gold 会员`、`无可用回放`、`场次已取消`、`待定档` 六类状态——不可录场次直接隐藏预约表单并提供一键异步「重新检查回放状态」，杜绝误建任务与误报。「任务中心」拆分 `进行中`、`预约守候`、`排队下载`、`异常` 四栏，实时显示网速、分段进度与预计剩余时间；「成片库」按系列自动归类，出现分片缺失时会用中文时间轴标明缺失位置与时长，并支持展开已脱敏的原分片对照明细。
+- **边录边看，互不抢文件**：录制过程中可一键在系统浏览器里只读预览主/副双机位实时画面（自动联动深/浅色主题与严格 CSP 隔离），不影响本地录制写入与封装。
+- **轻量简洁的 Windows 原生体验**：无需额外安装第三方下载器，内置断点续传与无损 MP4/TS 封装；支持浅/深色跟随系统、Windows 10/11 原生无边框与阴影（Windows 11 自动启用原生圆角与边框着色）、全局键盘 `:focus-visible` 焦点环、非当年节目自动显示年份（`YYYY-MM-DD HH:MM`）及单按钮关注切换。
 
 ---
 
-## 快速上手（5 分钟跑通）
+## 快速上手（3 分钟跑通）
 
-> **发布形态说明**：本项目当前为**源码运行**，暂未提供免装 Python 的独立 `.exe` 安装包（当前发布版本 `v0.2.0`，可从 [Releases](https://github.com/ArcticPole04/natslive-recorder/releases) 下载源码包或直接克隆仓库）。
+> **发布形态说明**：自 **`v0.2.1`** 起，[Releases](https://github.com/ArcticPole04/natslive-recorder/releases) 已正式提供**免装 Python 的 Windows 64 位便携包（`NATSLIVE-Recorder-v0.2.1-win64-portable.zip`）**，解压即用；同时保留源码运行方式供开发者与 CLI 用户使用。
 
-### 第 1 步：获取代码
+### 方式一：Windows 便携包（推荐，免装 Python）
 
-- **方式 A（最简单，无需 Git）**：点击本页右上角绿色 **`Code`** → **`Download ZIP`**，下载后解压到不含特殊权限限制的本地目录（例如 `D:\Tools\natslive-recorder`）。
-- **方式 B（使用 Git）**：
+1. 前往 [Releases](https://github.com/ArcticPole04/natslive-recorder/releases) 下载 **`NATSLIVE-Recorder-v0.2.1-win64-portable.zip`**（可按附带的 `.sha256.txt` 校验文件完整性），解压到本地目录（例如 `D:\Tools\NATSLIVE-Recorder`）。
+2. 安装 **FFmpeg / FFprobe**（用于无损 MP4 封装，二选一）：
+   - **系统安装（最简单）**：在 PowerShell 执行 `winget install Gyan.FFmpeg` 后重启软件即可自动识别；
+   - **完全便携**：将 `ffmpeg.exe` 与 `ffprobe.exe` 放入解压目录下的 `tools\` 文件夹（或在「设置 → 高级」直接浏览选择 `ffmpeg.exe`）。
+3. 先双击 **`NATSLIVE-Preview.cmd`** 打开离线演示沙盒确认界面正常；日常使用直接双击 **`NATSLIVE.exe`**（数据自动保存在同目录 `.natslive-data\`，成片保存在同目录 `recordings\`，支持「设置 → 常规」开机自启）。
+
+> 从旧版升级：直接将原有 `.natslive-data\` 与 `recordings\` 文件夹复制到新版便携包目录即可，数据库会自动平滑升级至 schema v3。
+
+<details>
+<summary>方式二：从源码运行（适合开发者与 CLI 用户）</summary>
+
+#### 1. 获取代码
+
+- **Download ZIP**：点击本页右上角绿色 **`Code`** → **`Download ZIP`** 解压到本地目录；
+- **Git 克隆**：
   ```powershell
   git clone https://github.com/ArcticPole04/natslive-recorder.git
   cd natslive-recorder
   ```
 
-### 第 2 步：安装 Python 与 FFmpeg
+#### 2. 安装 Python 3.11+、FFmpeg 与依赖
 
 | 组件 | 要求与安装建议 |
 |---|---|
 | **系统** | Windows 10 / 11（64 位） |
-| **Python** | **3.11 或以上**（已验证 3.12）。安装官方安装包时请务必勾选 **`Add python.exe to PATH`**。 |
-| **FFmpeg / FFprobe** | 推荐在 PowerShell 执行：`winget install Gyan.FFmpeg`（装完重开终端生效）；也可手动下载 FFmpeg 压缩包，启动软件后在「设置 → 高级」直接浏览选择 `ffmpeg.exe`，无需改系统 PATH。 |
+| **Python** | **3.11 或以上**（已验证 3.12）。安装官方安装包时请勾选 **`Add python.exe to PATH`**。 |
+| **FFmpeg / FFprobe** | 推荐执行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe`/`ffprobe.exe` 放至项目 `tools\` 目录，或在「设置 → 高级」浏览指定。 |
 
-在项目根目录打开 PowerShell，安装 Python 运行依赖（仅 `PySide6-Essentials`、`psutil`、`urllib3`）：
+在项目根目录安装依赖（仅 `PySide6-Essentials`、`psutil`、`urllib3`）：
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-> 可选：如需在虚拟环境（`venv`）内隔离依赖，可先创建并激活 `.venv` 再执行上述命令；使用 `venv` 时请在该终端运行 `pythonw -B .\NATSLIVE.pyw` 启动（而非直接双击依赖全局 PATH 的 `NATSLIVE.cmd`）。
-
-### 第 3 步：先打开离线预览确认界面正常
+#### 3. 启动桌面端
 
 ```powershell
-# 离线预览沙盒（不联网、不读写正式数据；用 python 可在终端看到排错输出）
+# 离线预览沙盒（不联网、不读写正式数据）
 python -B .\NATSLIVE.pyw --preview
 ```
 
-确认界面正常后，日常使用可直接**双击 `NATSLIVE.cmd` 或 `NATSLIVE.pyw`** 无黑框启动（重复启动会自动唤醒已有窗口）。
+日常使用可直接**双击 `NATSLIVE.cmd` 或 `NATSLIVE.pyw`** 无黑框启动（使用 `venv` 时请激活环境后运行 `pythonw -B .\NATSLIVE.pyw`）。
 
-桌面端常用启动参数（`NATSLIVE.pyw` 与 `NATSLIVE.cmd` 均支持透传）：
+常用启动参数（`NATSLIVE.exe`、`NATSLIVE.pyw`、`NATSLIVE.cmd` 均支持）：
 - `--preview`：离线演示沙盒（与 `--tray` 互斥）
 - `--tray`：静默启动到系统托盘（与 `--preview` 互斥）
-- `--data-dir <目录>`：覆盖默认便携数据目录（默认为项目根目录下的 `.natslive-data/`）
+- `--data-dir <目录>`：覆盖默认便携数据目录（默认为程序根目录下的 `.natslive-data/`）
 
-### 第 4 步：接入账号
+</details>
+
+### 接入账号
 
 软件**不会询问你的账号密码**，仅读取你本人从浏览器导出的本地登录续期凭据：
 
@@ -110,7 +123,7 @@ python -B .\NATSLIVE.pyw --preview
 
 </details>
 
-### 第 5 步：日常录制与成片目录
+### 日常录制与成片目录
 
 - **默认输出目录**：项目根目录下的 **`recordings/<系列名>/<日期>_<标题>.mp4`**（或 `.ts`，双机位场次自动附加 `_主机位` / `_副机位` 后缀），可在「设置 → 录制」或「成片与存储」中随时更改。
 - **常用键盘快捷键**：`Ctrl+1` ~ `Ctrl+5` 快速切换顶部 5 个视图、`Ctrl+F` 聚焦搜索框、`F5` 刷新节目表。
@@ -207,7 +220,15 @@ python -m recorder.cli migrate-v1 [--v1-root <dir>]
 <details>
 <summary>查看技术架构亮点与验证命令（离线单测 / 实证验收）</summary>
 
-- **技术亮点**：纯 `PySide6-Essentials` + 自研浅/深色 Design Tokens 与 `desktop/chrome.py` 原生 Win32 DWM 封装；原生 `urllib3` HLS 引擎 + VOD 尾部 SHA-256 校验续传 + 单遍 FFmpeg 无损转封装；单库 `.natslive-data/app.sqlite`（schema v2，含 `artifacts.continuity_json`）；严格 L0–L5 单向分层（由 `tests/test_architecture_boundaries.py` AST 静态守护）。
+- **技术亮点**：纯 `PySide6-Essentials` + 自研浅/深色 Design Tokens 与 `desktop/chrome.py` 原生 Win32 DWM 封装；原生 `urllib3` HLS 引擎 + VOD 尾部 SHA-256 校验续传 + 单遍 FFmpeg 无损转封装；单库 `.natslive-data/app.sqlite`（schema v3，含 `artifacts.continuity_json` 与完整 `live_status`/`archive_status`/`is_cancelled` 状态细粒度）；严格 L0–L5 单向分层（由 `tests/test_architecture_boundaries.py` AST 静态守护，生产包零 `assert`）。
+
+#### 自行构建 Windows 便携包
+
+```powershell
+python -m pip install pyinstaller
+python -B scripts/build_portable.py
+# 产物输出至 dist/NATSLIVE-Recorder-v0.2.1-win64-portable.zip 及对应 .sha256.txt
+```
 
 #### 离线单元测试（无需账号或外网）
 

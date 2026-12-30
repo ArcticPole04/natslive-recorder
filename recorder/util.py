@@ -75,6 +75,15 @@ class ProxyConfigError(ValueError):
 VALID_PROXY_MODES: frozenset[str] = frozenset({"system", "none", "custom"})
 
 
+def app_base_dir(anchor_file: str | Path | None = None) -> Path:
+    """Return portable application root directory (exe folder when frozen, repo root in source mode)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    if anchor_file is not None:
+        return Path(anchor_file).resolve().parents[1]
+    return Path(__file__).resolve().parents[1]
+
+
 def should_bypass_proxy(
     url: str,
     *,

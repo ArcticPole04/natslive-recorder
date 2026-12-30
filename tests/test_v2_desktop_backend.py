@@ -1046,6 +1046,38 @@ class DesktopBackendTests(unittest.TestCase):
                 backend.offline = True
                 backend.shutdown()
 
+    def test_frozen_portable_paths_startup_command_and_direct_tools_ffmpeg(self) -> None:
+        from desktop import windows as win_mod
+        from recorder.auth import default_data_dir
+        from recorder.remux import find_ffmpeg_tools
+        from recorder.util import app_base_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "NATSLIVE-Portable"
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            fake_exe = bundle_dir / "NATSLIVE.exe"
+            fake_exe.write_bytes(b"MZ")
+            tools_dir = bundle_dir / "tools"
+            tools_dir.mkdir(exist_ok=True)
+            (tools_dir / "ffmpeg.exe").write_bytes(b"")
+            (tools_dir / "ffprobe.exe").write_bytes(b"")
+
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+            ):
+                self.assertEqual(app_base_dir(), bundle_dir.resolve())
+                self.assertEqual(default_data_dir(), bundle_dir.resolve() / ".natslive-data")
+                cmd = win_mod.startup_command()
+                self.assertIn("NATSLIVE.exe", cmd)
+                self.assertIn("--tray", cmd)
+                self.assertNotIn("pythonw.exe", cmd)
+
+            tools = find_ffmpeg_tools("", bundle_dir)
+            self.assertEqual(tools.source, "tools")
+            self.assertEqual(tools.ffmpeg, tools_dir / "ffmpeg.exe")
+            self.assertEqual(tools.ffprobe, tools_dir / "ffprobe.exe")
+
 
 if __name__ == "__main__":
     unittest.main()

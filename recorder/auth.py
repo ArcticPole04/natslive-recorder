@@ -19,7 +19,7 @@ from .credential import (
     parse_auth_input,
     setup_auth_state,
 )
-from .util import inspect_path_acl_broad_access
+from .util import app_base_dir, inspect_path_acl_broad_access
 
 DEFAULT_DATA_DIR_NAME = ".natslive-data"
 DEFAULT_AUTH_FILENAME = "auth.json"
@@ -45,7 +45,7 @@ __all__ = [
 
 
 def default_data_dir(root: str | Path | None = None) -> Path:
-    base = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[1]
+    base = Path(root).resolve() if root is not None else app_base_dir(__file__)
     return base / DEFAULT_DATA_DIR_NAME
 
 

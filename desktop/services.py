@@ -44,6 +44,7 @@ from recorder.util import (
     ProxyConfigError,
     StorageError,
     VALID_PROXY_MODES,
+    app_base_dir,
     build_logger,
     close_file_logging,
     configure_rotating_file_logging,
@@ -596,7 +597,7 @@ class DesktopBackend:
         self.repo_root = (
             Path(repo_root).resolve()
             if repo_root is not None
-            else Path(__file__).resolve().parents[1]
+            else app_base_dir(__file__)
         )
         self._recycle_fn = recycle_fn
         self._clock = clock

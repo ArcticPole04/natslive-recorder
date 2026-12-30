@@ -15,11 +15,11 @@ from .auth import AuthManager, CredentialError, default_data_dir, parse_auth_inp
 from .db import DB_FILENAME, AppDB
 from .diagnostics import format_diagnostic_bundle, run_diagnostics
 from .orchestrator import JobOrchestrator, JobRunOutcome
-from .util import redact, redact_error
+from .util import app_base_dir, redact, redact_error
 
 __all__ = ["build_parser", "main"]
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = app_base_dir(__file__)
 _OK_GRADES = frozenset({"COMPLETE", "USABLE"})
 
 

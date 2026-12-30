@@ -15,7 +15,7 @@ from pathlib import Path
 from .auth import AuthManager, CredentialError
 from .db import DB_FILENAME, SCHEMA_VERSION
 from .remux import FfmpegTools, find_ffmpeg_tools
-from .util import format_proxy_for_diagnostics, redact, utc_stamp
+from .util import app_base_dir, format_proxy_for_diagnostics, redact, utc_stamp
 
 _GiB = 1024**3
 LOW_DISK_WARN_BYTES = 2 * _GiB
@@ -600,7 +600,7 @@ def run_diagnostics(
     """Run the 4-item V2 environment self-check (auth, ffmpeg, output_dir, database)."""
     resolved_data_dir = Path(data_dir)
     resolved_repo_root = (
-        Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+        Path(repo_root) if repo_root is not None else app_base_dir(__file__)
     )
     resolved_output_dir = (
         Path(output_dir) if output_dir is not None else resolved_repo_root / "recordings"

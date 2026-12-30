@@ -29,7 +29,7 @@ from .remux import (
     grade_recording,
     probe_media,
 )
-from .util import build_logger, move_to_recycle_bin, redact_error
+from .util import app_base_dir, build_logger, move_to_recycle_bin, redact_error
 
 __all__ = [
     "ActiveJobView",
@@ -342,7 +342,7 @@ class JobOrchestrator:
     ) -> None:
         self.db = db
         self.source = source
-        self._repo_root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[1]
+        self._repo_root = Path(repo_root).resolve() if repo_root is not None else app_base_dir(__file__)
         self._hls_runner = hls_runner
         self._deliver_fn = deliver_fn
         self._probe_fn = probe_fn

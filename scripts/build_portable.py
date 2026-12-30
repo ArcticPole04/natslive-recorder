@@ -1,0 +1,257 @@
+"""Build the standalone Windows portable package (PyInstaller --onedir ZIP + SHA256SUMS)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_EXCLUDED_MODULES: tuple[str, ...] = (
+    "tkinter",
+    "_tkinter",
+    "unittest",
+    "pydoc",
+    "doctest",
+    "test",
+    "PySide6.Qt3DAnimation",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DExtras",
+    "PySide6.Qt3DInput",
+    "PySide6.Qt3DLogic",
+    "PySide6.Qt3DRender",
+    "PySide6.QtBluetooth",
+    "PySide6.QtCharts",
+    "PySide6.QtConcurrent",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtDBus",
+    "PySide6.QtDesigner",
+    "PySide6.QtGraphs",
+    "PySide6.QtGraphsWidgets",
+    "PySide6.QtHelp",
+    "PySide6.QtHttpServer",
+    "PySide6.QtLocation",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtNfc",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtPositioning",
+    "PySide6.QtPrintSupport",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuick3D",
+    "PySide6.QtQuickControls2",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtScxml",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialBus",
+    "PySide6.QtSerialPort",
+    "PySide6.QtSpatialAudio",
+    "PySide6.QtSql",
+    "PySide6.QtStateMachine",
+    "PySide6.QtTest",
+    "PySide6.QtTextToSpeech",
+    "PySide6.QtUiTools",
+    "PySide6.QtWebChannel",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebSockets",
+    "PySide6.QtXml",
+)
+
+_REQUIRED_BUNDLE_ASSETS: tuple[str, ...] = (
+    "desktop/assets/watch.html",
+    "desktop/assets/watch.css",
+    "desktop/assets/watch.js",
+    "desktop/assets/hls.light.min.js",
+    "desktop/assets/icons/dismiss.svg",
+    "desktop/assets/icons/window_minimize.svg",
+    "desktop/assets/icons/window_maximize.svg",
+    "desktop/assets/icons/window_restore.svg",
+    "desktop/assets/icons/chevron_down_light.svg",
+    "desktop/assets/icons/chevron_down_dark.svg",
+)
+
+_TOOLS_README = """FFmpeg 放置说明（便携模式可选）
+================================
+
+NATSLIVE Recorder 支持通过以下任意一种方式自动找到 FFmpeg / FFprobe：
+
+1. 推荐（系统安装）：在 PowerShell 执行：
+       winget install Gyan.FFmpeg
+   安装完成后重启本程序即可自动识别。
+
+2. 便携放置（不改系统环境）：
+   将 ffmpeg.exe 与 ffprobe.exe 直接放到当前 tools\\ 目录下，
+   或将官方解压后的 ffmpeg-*\\bin\\ 整体放到 tools\\ 目录下，
+   程序启动时会自动检测并优先使用。
+
+3. 手动指定：
+   启动软件后点击右上角齿轮 ->「设置 -> 高级」，直接浏览选择 ffmpeg.exe。
+"""
+
+_PREVIEW_CMD = '@echo off\r\nstart "" "%~dp0NATSLIVE.exe" --preview %*\r\n'
+
+
+def _read_version() -> str:
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    ver = str(data.get("project", {}).get("version") or "").strip()
+    if not ver:
+        raise RuntimeError("Missing [project].version in pyproject.toml")
+    return ver
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_bundle(bundle_dir: Path, *, run_smoke: bool) -> None:
+    exe = bundle_dir / "NATSLIVE.exe"
+    if not exe.is_file():
+        raise RuntimeError(f"Expected executable missing: {exe}")
+    internal = bundle_dir / "_internal"
+    for rel in _REQUIRED_BUNDLE_ASSETS:
+        cand = internal / rel
+        if not cand.is_file():
+            raise RuntimeError(f"Bundled asset missing: {cand}")
+    if not run_smoke:
+        return
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PYTHONUTF8"] = "1"
+    env["NO_PROXY"] = "*"
+    proc = subprocess.Popen(
+        [str(exe), "--preview"],
+        cwd=str(bundle_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        time.sleep(3.0)
+        rc = proc.poll()
+        if rc is not None:
+            out, err = proc.communicate(timeout=5)
+            raise RuntimeError(
+                f"Frozen exe exited prematurely (rc={rc}): "
+                f"stdout={out.decode('utf-8', 'replace')[:300]!r} "
+                f"stderr={err.decode('utf-8', 'replace')[:300]!r}"
+            )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def build_portable(*, out_dir: Path, work_dir: Path, skip_smoke: bool = False) -> tuple[Path, Path]:
+    version = _read_version()
+    out_dir = out_dir.resolve()
+    work_dir = work_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    pyi_dist = work_dir / "dist"
+    pyi_build = work_dir / "build"
+    pyi_spec = work_dir / "spec"
+    for d in (pyi_dist, pyi_build, pyi_spec):
+        if d.exists():
+            shutil.rmtree(d)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--windowed",
+        "--name",
+        "NATSLIVE",
+        "--distpath",
+        str(pyi_dist),
+        "--workpath",
+        str(pyi_build),
+        "--specpath",
+        str(pyi_spec),
+        "--add-data",
+        f"{REPO_ROOT / 'desktop' / 'assets'}{os.pathsep}desktop/assets",
+        "--hidden-import",
+        "PySide6.QtSvg",
+        "--hidden-import",
+        "PySide6.QtNetwork",
+    ]
+    for mod in _EXCLUDED_MODULES:
+        cmd.extend(["--exclude-module", mod])
+    cmd.append(str(REPO_ROOT / "NATSLIVE.pyw"))
+
+    subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+
+    bundle_dir = pyi_dist / "NATSLIVE"
+    for doc_name in ("README.md", "LICENSE", "NOTICE", "CHANGELOG.md"):
+        src = REPO_ROOT / doc_name
+        if src.is_file():
+            shutil.copy2(src, bundle_dir / doc_name)
+
+    tools_dir = bundle_dir / "tools"
+    tools_dir.mkdir(exist_ok=True)
+    (tools_dir / "README.txt").write_text(_TOOLS_README, encoding="utf-8")
+    (bundle_dir / "NATSLIVE-Preview.cmd").write_text(_PREVIEW_CMD, encoding="utf-8", newline="")
+
+    _verify_bundle(bundle_dir, run_smoke=not skip_smoke)
+
+    folder_name = f"NATSLIVE-Recorder-v{version}-win64"
+    zip_path = out_dir / f"NATSLIVE-Recorder-v{version}-win64-portable.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file_path in sorted(bundle_dir.rglob("*")):
+            if file_path.is_file():
+                arcname = f"{folder_name}/{file_path.relative_to(bundle_dir).as_posix()}"
+                zf.write(file_path, arcname)
+
+    digest = _sha256_file(zip_path)
+    sums_path = out_dir / f"NATSLIVE-Recorder-v{version}-win64-portable.sha256.txt"
+    sums_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+    return zip_path, sums_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build Windows portable ZIP for NATSLIVE Recorder.")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "dist")
+    parser.add_argument("--work-dir", type=Path, default=REPO_ROOT / "build" / "portable")
+    parser.add_argument("--skip-smoke", action="store_true")
+    args = parser.parse_args(argv)
+    zip_path, sums_path = build_portable(
+        out_dir=args.out_dir,
+        work_dir=args.work_dir,
+        skip_smoke=args.skip_smoke,
+    )
+    size_mb = zip_path.stat().st_size / (1024 * 1024)
+    print(f"BUILT: {zip_path} ({size_mb:.1f} MiB)")
+    print(f"SHA256: {sums_path.read_text(encoding='utf-8').strip()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

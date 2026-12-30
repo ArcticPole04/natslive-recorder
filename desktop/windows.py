@@ -13,6 +13,8 @@ NAME = "NATSLIVE Recorder Desktop"
 
 
 def startup_command() -> str:
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([str(Path(sys.executable).resolve()), "--tray"])
     exe = Path(sys.executable).with_name("pythonw.exe")
     return subprocess.list2cmdline(
         [str(exe), "-B", str(ROOT / "NATSLIVE.pyw"), "--tray"]
@@ -34,8 +36,12 @@ def set_startup(enabled: bool) -> None:
 
     if enabled == startup():
         return
-    if enabled and not Path(sys.executable).with_name("pythonw.exe").is_file():
-        raise FileNotFoundError("未找到 pythonw.exe")
+    if enabled:
+        if getattr(sys, "frozen", False):
+            if not Path(sys.executable).resolve().is_file():
+                raise FileNotFoundError("未找到程序可执行文件")
+        elif not Path(sys.executable).with_name("pythonw.exe").is_file():
+            raise FileNotFoundError("未找到 pythonw.exe")
     with winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER,
         RUN_KEY,

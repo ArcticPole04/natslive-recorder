@@ -593,7 +593,7 @@ def find_ffmpeg_tools(
     if (ffmpeg_bin is None or ffprobe_bin is None) and repo_root is not None:
         tools_dir = Path(repo_root) / "tools"
         if tools_dir.is_dir():
-            for bin_dir in sorted(tools_dir.glob("ffmpeg*/bin")):
+            for bin_dir in (tools_dir, *sorted(tools_dir.glob("ffmpeg*/bin"))):
                 _record(
                     _find_exe_in_dir(bin_dir, "ffmpeg"),
                     _find_exe_in_dir(bin_dir, "ffprobe"),
