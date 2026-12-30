@@ -349,6 +349,49 @@ class TestAcceptanceHarnessContract(unittest.TestCase):
             remaining = sorted(p.name for p in tr.glob("*.qm"))
             self.assertEqual(remaining, sorted(keep))
 
+    def test_portable_builder_prunes_redundant_binaries_and_keeps_core_runtime(self) -> None:
+        from scripts import build_portable as bp
+
+        with tempfile.TemporaryDirectory(prefix="natslive_bin_prune_") as td:
+            bundle = Path(td) / "NATSLIVE"
+            internal = bundle / "_internal"
+            keep_rels = (
+                "libcrypto-3.dll",
+                "libssl-3.dll",
+                "PySide6/MSVCP140.dll",
+                "PySide6/plugins/platforms/qwindows.dll",
+                "PySide6/plugins/platforms/qoffscreen.dll",
+                "PySide6/plugins/styles/qmodernwindowsstyle.dll",
+                "PySide6/plugins/imageformats/qsvg.dll",
+                "PySide6/plugins/imageformats/qico.dll",
+                "PySide6/plugins/iconengines/qsvgicon.dll",
+                "PySide6/plugins/tls/qschannelbackend.dll",
+            )
+            drop_rels = (
+                "PySide6/opengl32sw.dll",
+                "libcrypto-3-x64.dll",
+                "libssl-3-x64.dll",
+                "PySide6/plugins/tls/qopensslbackend.dll",
+                "PySide6/plugins/platforms/qdirect2d.dll",
+                "PySide6/plugins/platforms/qminimal.dll",
+                "PySide6/plugins/generic/qtuiotouchplugin.dll",
+                "PySide6/plugins/imageformats/qtiff.dll",
+                "PySide6/plugins/imageformats/qjpeg.dll",
+                "PySide6/plugins/imageformats/qwebp.dll",
+            )
+            for rel in (*keep_rels, *drop_rels):
+                p = internal / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"MZ")
+
+            removed = bp.prune_redundant_binaries(bundle)
+            self.assertEqual(removed, len(drop_rels))
+            for rel in drop_rels:
+                self.assertFalse((internal / rel).exists(), rel)
+            for rel in keep_rels:
+                self.assertTrue((internal / rel).is_file(), rel)
+            self.assertFalse((internal / "PySide6" / "plugins" / "generic").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

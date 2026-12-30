@@ -304,6 +304,39 @@ def scan_bundle_for_host_leaks(
 
 _KEEP_QT_TRANSLATION_SUFFIXES: tuple[str, ...] = ("_zh_cn.qm", "_zh_tw.qm", "_en.qm", "_ja.qm")
 
+# Binaries/plugins verified unused by our pure QWidget + Fusion + SVG + CPython-urllib3 app.
+# - opengl32sw.dll: software OpenGL fallback unused without QtOpenGL/QtQuick.
+# - libcrypto-3-x64.dll / libssl-3-x64.dll / qopensslbackend.dll: duplicate OpenSSL stack pulled
+#   solely by Qt's OpenSSL TLS plugin (CPython uses libcrypto-3.dll/libssl-3.dll and QtNetwork
+#   retains native Windows qschannelbackend.dll).
+# - qdirect2d/qminimal/qtuiotouchplugin & raster imageformat plugins beyond qsvg/qico (PNG is
+#   built into Qt6Gui.dll).
+_REDUNDANT_BUNDLE_FILES: tuple[str, ...] = (
+    "PySide6/opengl32sw.dll",
+    "libcrypto-3-x64.dll",
+    "libssl-3-x64.dll",
+    "PySide6/plugins/tls/qopensslbackend.dll",
+    "PySide6/plugins/platforms/qdirect2d.dll",
+    "PySide6/plugins/platforms/qminimal.dll",
+    "PySide6/plugins/generic/qtuiotouchplugin.dll",
+    "PySide6/plugins/imageformats/qtiff.dll",
+    "PySide6/plugins/imageformats/qjpeg.dll",
+    "PySide6/plugins/imageformats/qwebp.dll",
+    "PySide6/plugins/imageformats/qgif.dll",
+    "PySide6/plugins/imageformats/qicns.dll",
+    "PySide6/plugins/imageformats/qtga.dll",
+    "PySide6/plugins/imageformats/qwbmp.dll",
+)
+
+_REQUIRED_RUNTIME_FILES: tuple[str, ...] = (
+    "libcrypto-3.dll",
+    "libssl-3.dll",
+    "PySide6/plugins/platforms/qwindows.dll",
+    "PySide6/plugins/platforms/qoffscreen.dll",
+    "PySide6/plugins/imageformats/qsvg.dll",
+    "PySide6/plugins/iconengines/qsvgicon.dll",
+)
+
 
 def prune_qt_translations(bundle_dir: Path) -> int:
     """Remove unused Qt .qm locale files, retaining only Chinese (zh_CN/zh_TW), English, and Japanese."""
@@ -318,15 +351,32 @@ def prune_qt_translations(bundle_dir: Path) -> int:
     return removed
 
 
+def prune_redundant_binaries(bundle_dir: Path) -> int:
+    """Remove verified-unused Qt plugins, software OpenGL fallback, and duplicate Qt OpenSSL DLLs."""
+    internal = bundle_dir / "_internal"
+    if not internal.is_dir():
+        return 0
+    removed = 0
+    for rel in _REDUNDANT_BUNDLE_FILES:
+        target = internal / rel
+        if target.is_file():
+            target.unlink(missing_ok=True)
+            removed += 1
+    generic_dir = internal / "PySide6" / "plugins" / "generic"
+    if generic_dir.is_dir() and not any(generic_dir.iterdir()):
+        generic_dir.rmdir()
+    return removed
+
+
 def _verify_bundle(bundle_dir: Path, *, run_smoke: bool) -> None:
     exe = bundle_dir / "NATSLIVE.exe"
     if not exe.is_file():
         raise RuntimeError(f"Expected executable missing: {exe}")
     internal = bundle_dir / "_internal"
-    for rel in _REQUIRED_BUNDLE_ASSETS:
+    for rel in (*_REQUIRED_BUNDLE_ASSETS, *_REQUIRED_RUNTIME_FILES):
         cand = internal / rel
         if not cand.is_file():
-            raise RuntimeError(f"Bundled asset missing: {cand}")
+            raise RuntimeError(f"Bundled runtime/asset missing: {cand}")
     leaks = scan_bundle_for_host_leaks(bundle_dir)
     if leaks:
         preview = "; ".join(leaks[:10])
@@ -420,6 +470,7 @@ def build_portable(*, out_dir: Path, work_dir: Path, skip_smoke: bool = False) -
     (bundle_dir / "NATSLIVE-Preview.cmd").write_text(_PREVIEW_CMD, encoding="utf-8", newline="")
 
     prune_qt_translations(bundle_dir)
+    prune_redundant_binaries(bundle_dir)
     _verify_bundle(bundle_dir, run_smoke=not skip_smoke)
 
     folder_name = f"NATSLIVE-Recorder-v{version}-win64"
