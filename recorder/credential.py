@@ -163,7 +163,6 @@ class TokenManager:
         self._refresh_count = 0
         self.log = logger or build_logger("recorder.credential")
 
-    # ---- loading / saving -------------------------------------------------
     @classmethod
     def from_file(cls, path: str | Path, securetoken_url: str,
                   refresh_margin_s: int = 600, transport: Transport | None = None,
@@ -226,7 +225,6 @@ class TokenManager:
         })
         write_json_atomic(self._save_path, raw, restrict_acl=True)
 
-    # ---- token state ------------------------------------------------------
     def _valid(self, now: float | None = None) -> bool:
         now = self._clock() if now is None else now
         return bool(self._state.id_token) and (self._state.id_token_exp - now) > self._margin
@@ -298,7 +296,6 @@ class TokenManager:
             stale = self._state.id_token if stale_token is None else stale_token
         return self.get_valid_id_token(stale_token=stale)
 
-    # ---- refresh ----------------------------------------------------------
     def _do_refresh(self) -> TokenState:
         url = self._url
         sep = "&" if "?" in url else "?"
@@ -358,8 +355,6 @@ class TokenManager:
             raise CredentialError(CredentialErrorKind.TRANSIENT, f"HTTP {status}")
         raise CredentialError(CredentialErrorKind.INVALID_STATE, f"HTTP {status} {err}")
 
-
-# ---- local self-service auth setup & inspection (F-01) --------------------
 
 def _validate_secret_field(value: Any, field_name: str) -> str:
     if not isinstance(value, str):

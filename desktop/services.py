@@ -759,7 +759,6 @@ class DesktopBackend:
             result.append(Path(entry))
         return result
 
-    # ── Preview seeding ───────────────────────────────────────────────────
 
     def seed_preview(self, now: int | None = None) -> None:
         """Seed isolated offline AppDB with illustrative episodes for --preview."""
@@ -879,7 +878,6 @@ class DesktopBackend:
             "当前展示为隔离的演示数据，不会访问真实账号、网络或输出目录。",
         )
 
-    # ── Background schedule sync & scheduler driving ──────────────────────
 
     def refresh_schedule_async(self, *, enrich_public: bool = True) -> bool:
         """Kick off a single-flight background schedule sync. Returns False if skipped."""
@@ -1042,7 +1040,6 @@ class DesktopBackend:
         self.db.close()
         close_file_logging(owner=self)
 
-    # ── Paths, snapshot & human-readable library ──────────────────────────
 
     def output_dir(self) -> Path:
         if self.offline or self.orchestrator is None:
@@ -1580,7 +1577,6 @@ class DesktopBackend:
             "status": "RECYCLED",
         }
 
-    # ── Business operations pass-through ──────────────────────────────────
 
     def get_episode(self, eid: str) -> dict[str, Any] | None:
         return self.db.get_episode(eid)

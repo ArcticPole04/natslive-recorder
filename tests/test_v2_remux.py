@@ -169,7 +169,6 @@ class RemuxToolsDiscoveryTests(unittest.TestCase):
             self.assertEqual(tools.ffprobe, path_ffprobe)
             self.assertTrue(tools.available)
 
-            # Also verify filling from tools/ before PATH
             repo_root = tmp_dir / "repo"
             tools_bin = repo_root / "tools" / "ffmpeg-7.0" / "bin"
             tools_bin.mkdir(parents=True)
@@ -225,7 +224,6 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
             tmp_dir = Path(tmp)
             out_dir = tmp_dir / "out"
 
-            # Default MP4 single-pass remux
             staging_mp4 = tmp_dir / "staging_mp4.ts"
             _generate_synthetic_ts(self.tools, staging_mp4, size="640x360", fps=30, duration=2)
             target_mp4 = out_dir / "episode.mp4"
@@ -281,7 +279,6 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
                 self.assertEqual(res_mp4.metrics.width, 640)
                 self.assertEqual(res_mp4.metrics.height, 360)
 
-            # Advanced zero-copy TS delivery
             staging_ts = tmp_dir / "staging_ts.ts"
             _generate_synthetic_ts(self.tools, staging_ts, size="640x360", fps=30, duration=2)
             target_ts = out_dir / "episode_raw.mp4"  # extension coerced to .ts
@@ -394,7 +391,6 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
             sub_dir = tmp_dir / "sub"
             sub_dir.mkdir()
 
-            # Direct same path for TS delivery
             ts_file = tmp_dir / "same.ts"
             _generate_synthetic_ts(self.tools, ts_file, size="640x360", fps=30, duration=2)
             res_ts = deliver_recording(ts_file, ts_file, container="ts", tools=self.tools, delete_staging=True)
@@ -402,7 +398,6 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
             self.assertTrue(ts_file.is_file())
             self.assertGreater(ts_file.stat().st_size, 0)
 
-            # Alias path (sub/../st.mp4) for MP4 delivery
             mp4_file = tmp_dir / "st.mp4"
             _generate_synthetic_ts(self.tools, mp4_file, size="640x360", fps=30, duration=2)
             mp4_bytes = _remux_ts_to_mp4_bytes(self.tools, mp4_file)
@@ -528,7 +523,6 @@ class RemuxProbeAndDeliverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             out_dir = tmp_dir / "out"
-            # Pre-create a directory named episode.ts/
             conflict_dir = out_dir / "episode.ts"
             conflict_dir.mkdir(parents=True)
 
@@ -583,7 +577,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
     def test_grade_recording_complete_usable_and_failed(self):
         ok_delivery = DeliveryResult(ok=True, file_path=Path("a.mp4"), container="mp4")
 
-        # COMPLETE
         v_complete = grade_recording(
             self._make_hls(),
             ok_delivery,
@@ -594,7 +587,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertEqual(v_complete.reasons, ())
         self.assertEqual(v_complete.summary, "完整")
 
-        # FAILED (delivery failed)
         v_fail_delivery = grade_recording(
             self._make_hls(),
             DeliveryResult(ok=False, error="EMPTY_STAGING"),
@@ -602,11 +594,9 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertEqual(v_fail_delivery.grade, "FAILED")
         self.assertIn("EMPTY_STAGING", v_fail_delivery.reasons)
 
-        # FAILED (zero bytes)
         v_fail_bytes = grade_recording(self._make_hls(bytes_written=0), ok_delivery)
         self.assertEqual(v_fail_bytes.grade, "FAILED")
 
-        # USABLE (multiple blemishes)
         fallback_delivery = DeliveryResult(ok=True, file_path=Path("a.ts"), container="ts", fallback_to_ts=True)
         v_usable = grade_recording(
             self._make_hls(
@@ -676,7 +666,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
             bitrate_bps=6_000_000,
         )
 
-        # Same or better quality
         same_vod = MediaMetrics(
             has_video=True,
             has_audio=True,
@@ -690,7 +679,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertFalse(res_same.degraded)
         self.assertEqual(res_same.reasons, ())
 
-        # Resolution drop: 1080p -> 720p
         vod_720 = MediaMetrics(
             has_video=True,
             has_audio=True,
@@ -706,7 +694,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertIn("1080p", res_res.summary)
         self.assertIn("720p", res_res.summary)
 
-        # FPS drop: 60fps -> 30fps
         vod_30fps = MediaMetrics(
             has_video=True,
             has_audio=True,
@@ -720,7 +707,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertTrue(res_fps.degraded)
         self.assertIn("FPS_DROP", res_fps.reasons)
 
-        # Bitrate drop: 6.0 Mbps -> 3.5 Mbps (< 70%)
         vod_low_br = MediaMetrics(
             has_video=True,
             has_audio=True,
@@ -842,7 +828,6 @@ class GradeAndQualityGuardTests(unittest.TestCase):
         self.assertIn("404", row["reason_label"])
         self.assertIn("seg_00182.ts", desc["technical_text"])
 
-        # Contiguous gaps merge into a single span
         merged = merge_contiguous_gaps([
             {"seq": 10, "duration_s": 4.0, "reason": "FETCH_FAILED", "playlist_index": 11, "media_offset_s": 40.0, "segment_uri": "seg_10.ts"},
             {"seq": 11, "duration_s": 4.0, "reason": "FETCH_FAILED", "playlist_index": 12, "media_offset_s": 44.0, "segment_uri": "seg_11.ts"},

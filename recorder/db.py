@@ -727,7 +727,6 @@ class AppDB:
                     except sqlite3.Error:
                         pass
 
-    # ── Settings ──────────────────────────────────────────────────────────
 
     def get_setting(self, key: str, default: object = None) -> object:
         with self.connection() as db:
@@ -787,7 +786,6 @@ class AppDB:
                     )
         return self.get_all_settings()
 
-    # ── Programs & stable series folder mapping ───────────────────────────
 
     def _upsert_program_in_tx(
         self,
@@ -951,7 +949,6 @@ class AppDB:
                 return prog["custom_folder_name"] or prog["folder_name"]
         return DEFAULT_UNCLASSIFIED_SERIES
 
-    # ── Episodes ──────────────────────────────────────────────────────────
 
     def upsert_episodes(self, episodes: Iterable[object]) -> int:
         rows: list[tuple] = []
@@ -1128,7 +1125,6 @@ class AppDB:
                 ).fetchall()
         return [_row_to_episode(r) for r in rows]
 
-    # ── Jobs ──────────────────────────────────────────────────────────────
 
     def upsert_job(
         self,
@@ -1292,7 +1288,6 @@ class AppDB:
             )
             return cur.rowcount == 1
 
-    # ── Artifacts ─────────────────────────────────────────────────────────
 
     def record_artifact(
         self,
@@ -1415,7 +1410,6 @@ class AppDB:
             )
             return cur.rowcount == 1
 
-    # ── Notices ───────────────────────────────────────────────────────────
 
     def add_notice(
         self,
@@ -1462,7 +1456,6 @@ class AppDB:
             cur = db.execute("UPDATE notices SET read=1 WHERE read=0")
             return cur.rowcount
 
-    # ── Crash recovery ────────────────────────────────────────────────────
 
     def recover_crashed_jobs(
         self,
@@ -1555,7 +1548,6 @@ class AppDB:
             "cleaned_staging": cleaned_staging,
         }
 
-    # ── Non-destructive V1 migration ────────────────────────────────────
 
     def migrate_from_v1(self, v1_root: str | Path) -> dict[str, Any]:
         if self.get_setting("v1_migrated") is True:

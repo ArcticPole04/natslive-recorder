@@ -346,7 +346,6 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual(violations, [], f"Desktop must not access private recorder module attrs: {violations}")
 
     def test_scanner_catches_multilevel_relative_and_package_private_imports(self):
-        # 1. Multi-level relative import from recorder.foo -> desktop.window must be caught.
         edges_rev = {
             "recorder.foo": _collect_imports_from_source(
                 "from ..desktop.window import Window\nfrom ..desktop import app\n",
@@ -360,14 +359,12 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             ["recorder.foo:1 -> desktop.window", "recorder.foo:2 -> desktop.app"],
         )
 
-        # 2. Subpackage multi-level relative import forms a cycle and is detected.
         edges_cyc = {
             "recorder.sub.a": _collect_imports_from_source("from ..b import x\n", ("recorder", "sub")),
             "recorder.b": _collect_imports_from_source("from .sub.a import y\n", ("recorder",)),
         }
         self.assertEqual(_find_cycles(edges_cyc), [["recorder.b", "recorder.sub.a", "recorder.b"]])
 
-        # 3. Package-root private import and bare private module import are both caught.
         edges_priv = {
             "desktop.foo": _collect_imports_from_source(
                 "from recorder import _private_fn\nimport recorder._secret\nfrom . import _helper\n",
@@ -377,7 +374,6 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         priv_hits = _find_private_imports(edges_priv)
         self.assertEqual(len(priv_hits), 3, priv_hits)
 
-        # 4. Chained attribute access on recorder modules is caught.
         chained_src = (
             "import recorder.commands\n"
             "import recorder as rec\n"
@@ -392,7 +388,6 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertTrue(any("recorder.cli._media_root" in h for h in priv_chained), priv_chained)
         self.assertTrue(any("recorder.commands.main" in h for h in cli_chained), cli_chained)
 
-        # 5. Direct backend.db attribute access in UI code is caught.
         db_src = (
             "a = self.backend.db.list_jobs()\n"
             "b = win.backend.db\n"

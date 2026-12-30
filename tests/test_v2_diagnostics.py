@@ -215,7 +215,6 @@ class DiagnosticsTests(unittest.TestCase):
             manager = AuthManager(data_dir=data_dir)
             tools = self._ready_tools(root)
 
-            # 1. probe_write=False never touches the filesystem
             with (
                 patch.object(
                     manager,
@@ -237,7 +236,6 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(list(out_dir.iterdir()), [])
             self.assertFalse(ro_report.technical["output_write_probed"])
 
-            # 2. PermissionError during probe_write -> fail
             with (
                 patch.object(
                     manager,
@@ -259,7 +257,6 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(perm_report.checks[2].status, "fail")
             self.assertIn("PermissionError", perm_report.checks[2].detail)
 
-            # 3. Low disk (< 2 GB) -> warn / limited
             with (
                 patch.object(
                     manager,
@@ -283,7 +280,6 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(warn_report.summary, "limited")
             self.assertEqual(warn_report.checks[2].status, "warn")
 
-            # 4. Critical low disk (< 0.5 GB) -> fail / blocked
             with (
                 patch.object(
                     manager,
@@ -495,7 +491,6 @@ class DiagnosticsTests(unittest.TestCase):
             manager = AuthManager(data_dir=data_dir)
             tools = self._ready_tools(root)
 
-            # 1. Real WAL write probe succeeds and leaves no stray probe table.
             with (
                 patch.object(
                     manager,
@@ -519,7 +514,6 @@ class DiagnosticsTests(unittest.TestCase):
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertNotIn("_diag_write_probe", tables)
 
-            # 2. recent_sync_error prevents green "ready" and reports warn/limited (redacted).
             with (
                 patch.object(
                     manager,
@@ -543,7 +537,6 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(db_check.status, "warn")
             self.assertNotIn("SECRET1234567890", db_check.detail)
 
-            # 3. Simulated sqlite3.OperationalError during write probe reports fail/blocked.
             class _FailingConn:
                 in_transaction = False
 

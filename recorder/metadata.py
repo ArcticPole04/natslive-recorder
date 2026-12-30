@@ -863,7 +863,6 @@ def extract_public_episode_html(html: str, *, expected_eid: str | None = None) -
     except Exception:
         return PublicPageMeta()
 
-    # Layer A: embedded structured JSON
     next_data, json_ld, ld_matched_eid = _extract_layer_a(parser, target_eid=target_eid)
 
     # Layer C parsed early so Layer B anchors can disambiguate cast vs series and cross-check.

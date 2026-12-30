@@ -80,7 +80,6 @@ class TestWatchHtmlAccessibilityAndResilience(unittest.TestCase):
         import hashlib
         from scripts import check_live_contract as probe
 
-        # CLI --help works cleanly without network
         cp = subprocess.run(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check_live_contract.py"), "--help"],
             cwd=str(REPO_ROOT),
@@ -91,7 +90,6 @@ class TestWatchHtmlAccessibilityAndResilience(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="natslive_probe_unit_") as td:
             data_dir = Path(td)
-            # Missing auth -> exit 1
             self.assertEqual(probe.main(["--data-dir", str(data_dir), "--json"]), 1)
 
             # Present auth -> strictly read-only on --data-dir (bit-identical, zero lock files created)

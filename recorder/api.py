@@ -466,12 +466,10 @@ class SourceClient:
     LIVE_REST_FIELDS = "episode[__default__,live_streamings[__default__,variants]]"
     PROGRAM_FALLBACK_TTL_S = PROGRAM_FALLBACK_TTL_S
 
-    # =========================================================================
     # Official client query strings (extracted from NATSLIVE v26.12.5 APK)
     # CRITICAL: Server uses strict query allowlist since 2026-12-25.
     # Queries must match EXACTLY (character-for-character) to be accepted.
     # Do NOT modify these strings without re-extracting from latest APK.
-    # =========================================================================
 
     # Official TopPage query - returns schedule data (fixed query, not parameterized)
     # Note: first: values are fixed (4, 2, 4, 4 as in official client)
@@ -480,27 +478,22 @@ class SourceClient:
         "query TopPage { viewer { __typename ...userFields } cart { __typename ... on SpecialShopOrder { __typename ...specialShopOrderFields } } shopCart { __typename ...shopCartFields } banners(placement: TOP) { __typename ...bannerFields } categories(orderBy: { orderDirection: ASC categoryOrderField: SORT_NO } ) { edges { node { __typename ...categoryFields } } } onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields previewStreamingUrl } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , first: 2) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } convertingArchiveEpisodes: episodes(archiveKind: CONVERTING, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } freeArchiveEpisodes: episodes(archiveKind: FREE, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } liveCafeLotteries(lotteryKind: NORMAL, lotteryStatus: OPEN, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } ) { edges { node { id lotteryUniqueId url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } liveCafeEvent { __typename ...liveCafeEventFields } } } } closedLiveCafeLotteries: liveCafeLotteries(lotteryKind: NORMAL, lotteryStatus: CLOSED, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } , first: 15) { edges { node { id lotteryUniqueId url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } liveCafeEvent { __typename ...liveCafeEventFields } } } } }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }  fragment specialShopOrderFields on SpecialShopOrder { id totalPrice totalQuantity subtotalPrice postage }  fragment shopCartFields on ShopCart { cartUrl totalPrice totalQuantity subtotalPrice postage }  fragment bannerFields on Banner { id urlForIos urlForAndroid publishAt expireAt placement requireLoginSession imageUrl(geometry: { width: 800 } , format: JPG) }  fragment categoryFields on Category { id name sortNo }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment liveCafeEventFields on LiveCafeEvent { name enableDepositPayment }"
     )
 
-    # Official ArchiveDetail query - returns archive streaming URLs
     ARCHIVE_DETAIL_QUERY = (
         "query ArchiveDetail($episodeId: ID!) { viewer { __typename ...userFields } node(id: $episodeId) { __typename ... on Episode { __typename ...episodeFields hasArchive hasSpecialTime hasStudioView hasSpecialVideo hasPlatinumVideo hasRecipeCardProduct isGmStampEnabled socialShareText canClip viewerCanClip archiveStartOffset archiveCommentsUrl archiveStreamings { __typename ...archiveStreamingFields maxWidth maxHeight variantStreams { __typename ...variantStreamFields } } recipes { __typename ...recipeFields imageUrl(geometry: { width: 1280 } , format: JPG) serving tips ingredients { __typename ...ingredientFields } steps { __typename ...stepFields } specialShopProducts { __typename ...specialShopProductFields } } specialVideos { __typename ...specialVideoFields maxWidth maxHeight variantStreams { __typename ...variantStreamFields } } } } }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }  fragment variantStreamFields on VariantStream { name bandwidth }  fragment recipeFields on Recipe { id name description }  fragment ingredientFields on Ingredient { id name position quantity }  fragment stepFields on Step { id position text }  fragment baseSpecialShopProductFields on SpecialShopProduct { id name summary description postage price publicationStatus gmBenefits gmBenefitsDescription storageType shipping warning }  fragment specialShopProductFields on SpecialShopProduct { __typename ...baseSpecialShopProductFields images { id imageUrl(geometry: {  } , format: JPG) } openedAt closedAt }  fragment specialVideoFields on SpecialVideo { id streamingUrl thumbnailUrl publishesAt }"
     )
 
-    # Official EpisodeDetail query - returns episode info with live/archive streams
     EPISODE_DETAIL_QUERY = (
         "query EpisodeDetail($episodeId: ID!) { viewer { __typename ...userFields } node(id: $episodeId) { __typename ... on Episode { __typename ...episodeFields socialShareText hasArchive hasSpecialTime hasStudioView hasSpecialVideo hasPlatinumVideo hasSpecialShopProduct isGmStampEnabled viewerHasSubscribed socialShareText guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields episodes(orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , liveStatus: ENDED, first: 2) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } } } pageInfo { endCursor hasNextPage } } } liveStreamings { __typename ...liveStreamingFields } archiveStreamings { __typename ...archiveStreamingFields } recipes { __typename ...recipeFields imageUrl(geometry: { width: 1280 } , format: JPG) serving tips ingredients { __typename ...ingredientFields } steps { __typename ...stepFields } specialShopProducts { __typename ...specialShopProductFields } } specialVideos { __typename ...specialVideoFields } } } }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment archiveStreamingFields on ArchiveStreaming { id streamingType streamingUrl }  fragment recipeFields on Recipe { id name description }  fragment ingredientFields on Ingredient { id name position quantity }  fragment stepFields on Step { id position text }  fragment baseSpecialShopProductFields on SpecialShopProduct { id name summary description postage price publicationStatus gmBenefits gmBenefitsDescription storageType shipping warning }  fragment specialShopProductFields on SpecialShopProduct { __typename ...baseSpecialShopProductFields images { id imageUrl(geometry: {  } , format: JPG) } openedAt closedAt }  fragment specialVideoFields on SpecialVideo { id streamingUrl thumbnailUrl publishesAt }"
     )
 
-    # Official ScheduledEpisodes query - paginated full upcoming schedule + all on-air episodes
     SCHEDULED_EPISODES_QUERY = (
         "query ScheduledEpisodes($cursor: String, $includeOnAirEpisodes: Boolean!) { onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: ASC episodeOrderField: STARTED_AT } ) @include(if: $includeOnAirEpisodes) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , after: $cursor) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { endCursor hasNextPage } } }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }"
     )
 
-    # Official FavoriteEpisodeList query - viewer's subscribed on-air/scheduled/ended episodes
     FAVORITE_EPISODE_LIST_QUERY = (
         "query FavoriteEpisodeList($cursor: String, $includeOnAirEpisodes: Boolean!, $includeScheduledEpisodes: Boolean!) { onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , viewerHasSubscribed: true) @include(if: $includeOnAirEpisodes) { edges { node { __typename ...episodeFields hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , viewerHasSubscribed: true) @include(if: $includeScheduledEpisodes) { edges { node { __typename ...episodeFields hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } endedEpisodes: episodes(liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTS_AT } , viewerHasSubscribed: true, after: $cursor) { edges { node { __typename ...episodeFields hasArchive hasSpecialTime guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { endCursor hasNextPage } } viewer { __typename ...userFields } }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }"
     )
 
-    # Official Category query - per-category converting/free/gold archives + scheduled episodes
     CATEGORY_QUERY = (
         "query Category($categoryId: ID!) { node(id: $categoryId) { __typename ... on Category { __typename ...categoryFields convertingArchiveEpisodes: episodes(archiveKind: CONVERTING, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } freeArchiveEpisodes: episodes(archiveKind: FREE, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } goldArchiveEpisodes: episodes(archiveKind: GOLD, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 10) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } specialVideos(orderBy: { orderDirection: DESC specialVideoOrderField: PUBLISHES_AT } , first: 30) { edges { node { __typename ...specialVideoFields episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } } specialShopProducts(orderBy: { orderDirection: DESC specialShopProductOrderField: OPENED_AT } , publicationStatus: OPEN, stockStatus: IN_STOCK_AND_NOT_CLOSED, first: 3) { edges { node { __typename ...specialShopProductFields episode { __typename ...episodeFields teachers { __typename ...teacherFields } } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } ) { edges { cursor node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } pageInfo { hasNextPage } } planningEpisodes: episodes(liveStatus: PLANNING, orderBy: { orderDirection: DESC episodeOrderField: ID } ) { edges { cursor node { __typename ...episodeFields planningText teachers { __typename ...teacherFields } program { __typename ...programFields teachers { __typename ...teacherFields } latestRecipes { __typename ...recipeFields imageUrl(geometry: { width: 200 } , format: JPG) } } } } pageInfo { hasNextPage } } endedArchivePrograms: programs(orderBy: { orderDirection: DESC programOrderField: LATEST_ARCHIVED_AT } ) { edges { cursor node { __typename ...programFields teachers { __typename ...teacherFields } latestRecipes { __typename ...recipeFields imageUrl(geometry: { width: 200 } , format: JPG) } } } pageInfo { hasNextPage endCursor } } liveCafeLotteries(first: 3, lotteryKind: NORMAL, lotteryStatus: OPEN, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } ) { edges { node { id url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } } } } }  fragment categoryFields on Category { id name sortNo }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment specialVideoFields on SpecialVideo { id streamingUrl thumbnailUrl publishesAt }  fragment baseSpecialShopProductFields on SpecialShopProduct { id name summary description postage price publicationStatus gmBenefits gmBenefitsDescription storageType shipping warning }  fragment specialShopProductFields on SpecialShopProduct { __typename ...baseSpecialShopProductFields images { id imageUrl(geometry: {  } , format: JPG) } openedAt closedAt }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment recipeFields on Recipe { id name description }"
     )
@@ -509,14 +502,12 @@ class SourceClient:
     MAX_FAVORITE_PAGES = 3
     MAX_CATEGORIES = 10
 
-    # ----- LEGACY ALIASES (for backward compatibility) -----
     # These point to the fixed queries above. The old parameterized templates
     # no longer work with the server's strict allowlist.
     RICH_SCHEDULE_QUERY_TEMPLATE = TOPPAGE_QUERY  # ignore .format() params
     NO_DESC_SCHEDULE_QUERY_TEMPLATE = TOPPAGE_QUERY
     BASIC_SCHEDULE_QUERY_TEMPLATE = TOPPAGE_QUERY
     RICH_EPISODE_LOOKUP_QUERY = EPISODE_DETAIL_QUERY
-    # Legacy aliases - all use official EpisodeDetail query
     NO_DESC_EPISODE_LOOKUP_QUERY = EPISODE_DETAIL_QUERY
     BASIC_EPISODE_LOOKUP_QUERY = EPISODE_DETAIL_QUERY
     EPISODE_STATE_QUERY = EPISODE_DETAIL_QUERY
@@ -665,7 +656,6 @@ class SourceClient:
             )
             if status == 401:
                 raise CredentialError(CredentialErrorKind.NEEDS_REAUTH, "401 after refresh")
-        # Enhanced error observability for 400 responses (operation not allowed, etc.)
         if status == 400:
             self._log_graphql_400(payload, op_name, query)
         return status, payload
@@ -677,12 +667,10 @@ class SourceClient:
         the server rejects queries not matching its allowlist.
         """
         errors = payload.get("errors", [])
-        # Compute a short hash of the query for correlation (without exposing full query)
         query_hash = hashlib.sha256(query.encode()).hexdigest()[:16]
         for err in errors:
             if isinstance(err, dict):
                 msg = err.get("message", "")
-                # Detect "Operation is not allowed" specifically
                 if "not allowed" in msg.lower() or "operation" in msg.lower():
                     self.log.error(
                         "GraphQL 400 (operation rejected): message=%r, "
@@ -1257,7 +1245,6 @@ class SourceClient:
                 top_count_key=count_key,
             )
 
-        # Extract official category IDs and envelope indicators returned by TopPage
         categories_conn = data.get("categories")
         categories_edges = (
             categories_conn.get("edges") if isinstance(categories_conn, dict) else None
@@ -1277,7 +1264,6 @@ class SourceClient:
                         seen_cids.add(cid_clean)
                         category_ids.append(cid_clean)
 
-        # Step 2: Best-effort paginated ScheduledEpisodes (full schedule + all on-air)
         need_scheduled = (
             (scheduled_lim > 2 and top_counts["scheduledEpisodes"] >= 2)
             or (on_air_lim > 4 and top_counts["onAirEpisodes"] >= 4)
@@ -1342,7 +1328,6 @@ class SourceClient:
                 seen_cursors.add(next_cursor)
                 cursor = next_cursor
 
-        # Step 3: Best-effort FavoriteEpisodeList (subscribed live/scheduled/ended)
         favorites_on_air_ran = False
         favorites_sched_ran = False
         favorites_ended_ran = False
@@ -1426,7 +1411,6 @@ class SourceClient:
                 seen_cursors.add(next_cursor)
                 cursor = next_cursor
 
-        # Step 4: Best-effort Category queries (gold/free/converting archives + fallback scheduled)
         categories_ran = False
         categories_sched_ran = False
         category_truncated = len(category_ids) > self.MAX_CATEGORIES
@@ -1479,7 +1463,6 @@ class SourceClient:
                     if cat_sched_ok or cat_plan_ok:
                         categories_sched_ran = True
 
-        # Enforce caller-requested bucket limits consistently on returned episodes
         on_air_all = bucket_order["on_air"]
         scheduled_all = bucket_order["scheduled"]
         ended_all = bucket_order["ended"]

@@ -299,7 +299,6 @@ class Window(chrome.FramelessMainWindow):
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._restore_baseline_status)
 
-        # Live watch server state (used by watch_bridge)
         self._watch_lock = threading.Lock()
         self._watch_snapshot: list = []
         self._recent_watch_streams: dict = {}
@@ -314,7 +313,6 @@ class Window(chrome.FramelessMainWindow):
         self.resize(1240, 780)
         self.setMinimumSize(self._DESIGN_MIN_WIDTH, self._DESIGN_MIN_HEIGHT)
 
-        # System theme listener
         self._theme_cb = lambda _mode: self._on_system_theme_changed()
         theme.on_system_change(self._theme_cb)
 
@@ -370,7 +368,6 @@ class Window(chrome.FramelessMainWindow):
         if not started and not self._rows:
             self.render()
 
-    # ── UI Construction ───────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
         root = W.QWidget()
@@ -380,7 +377,6 @@ class Window(chrome.FramelessMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Integrated frameless AppBar (spans full width at top, acts as draggable caption bar)
         appbar = W.QFrame()
         appbar.setObjectName("appbar")
         ab_lay = W.QHBoxLayout(appbar)
@@ -488,17 +484,14 @@ class Window(chrome.FramelessMainWindow):
         body_lay.setSpacing(8)
         outer.addWidget(body_wrap, 1)
 
-        # MonitorBar
         self.monitor_bar = widgets.MonitorBar()
         self.monitor_bar.card_clicked.connect(self._on_monitor_card_clicked)
         body_lay.addWidget(self.monitor_bar)
 
-        # Persistent actionable error/alert banner (P0-2)
         self.alert_banner = widgets.InlineBanner()
         self.alert_banner.dismissed.connect(self._on_alert_banner_dismissed)
         body_lay.addWidget(self.alert_banner)
 
-        # Toolbar (context-driven per tab, P1-5)
         toolbar = W.QFrame()
         toolbar.setObjectName("toolbar")
         tb_lay = W.QHBoxLayout(toolbar)
@@ -556,7 +549,6 @@ class Window(chrome.FramelessMainWindow):
         tb_lay.addWidget(self.add_btn)
         body_lay.addWidget(toolbar)
 
-        # Main Splitter: Left Table + Right Inspector
         splitter = W.QSplitter(C.Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(10)
@@ -569,7 +561,6 @@ class Window(chrome.FramelessMainWindow):
         left_lay.setContentsMargins(1, 1, 1, 1)
         left_lay.setSpacing(0)
 
-        # Context sub-tab strip for Task Hub (4 buckets) & Library (grade filter)
         self.subtab_bar = W.QFrame()
         self.subtab_bar.setObjectName("subtab_bar")
         stb_lay = W.QHBoxLayout(self.subtab_bar)
@@ -662,7 +653,6 @@ class Window(chrome.FramelessMainWindow):
         left_lay.addWidget(self.left_stack, 1)
         splitter.addWidget(left_sheet)
 
-        # Right Inspector (stacked empty state vs detail content — zero fake skeleton, P2-9)
         right_sheet = W.QFrame()
         right_sheet.setObjectName("sheet")
         right_sheet.setMinimumWidth(340)
@@ -685,7 +675,6 @@ class Window(chrome.FramelessMainWindow):
         ic_lay.setContentsMargins(0, 0, 0, 0)
         ic_lay.setSpacing(0)
 
-        # Sticky inspector header (UX-10 + follow/unfollow moved here per UX-13)
         self.inspector_header = W.QFrame()
         self.inspector_header.setObjectName("inspector_header")
         ih_lay = W.QVBoxLayout(self.inspector_header)
@@ -753,7 +742,6 @@ class Window(chrome.FramelessMainWindow):
         self.desc_empty_lbl.setVisible(False)
         s_lay.addWidget(self.desc_empty_lbl)
 
-        # Task Hub live telemetry & error details card
         self.task_detail_card = W.QFrame()
         self.task_detail_card.setObjectName("card")
         td_lay = W.QVBoxLayout(self.task_detail_card)
@@ -789,7 +777,6 @@ class Window(chrome.FramelessMainWindow):
         self.task_detail_card.setVisible(False)
         s_lay.addWidget(self.task_detail_card)
 
-        # Library continuity & TS manifest gap correspondence drawer (FB-BUG-03)
         self.continuity_panel_wrap = W.QWidget()
         cp_lay = W.QVBoxLayout(self.continuity_panel_wrap)
         cp_lay.setContentsMargins(0, 0, 0, 0)
@@ -821,7 +808,6 @@ class Window(chrome.FramelessMainWindow):
         self.continuity_panel_wrap.setVisible(False)
         s_lay.addWidget(self.continuity_panel_wrap)
 
-        # Booking configuration block
         self.booking_group = W.QWidget()
         bg_lay = W.QVBoxLayout(self.booking_group)
         bg_lay.setContentsMargins(0, 0, 0, 0)
@@ -863,7 +849,6 @@ class Window(chrome.FramelessMainWindow):
         self.auto_replay_chk.setChecked(True)
         bg_lay.addWidget(self.auto_replay_chk)
 
-        # Default-collapsed advanced single-episode overrides
         self.adv_toggle = W.QPushButton("单场高级覆盖 ▸")
         self.adv_toggle.setObjectName("advanced_toggle")
         self.adv_toggle.setCursor(C.Qt.PointingHandCursor)
@@ -892,7 +877,6 @@ class Window(chrome.FramelessMainWindow):
         bg_lay.addWidget(self.adv_panel)
         s_lay.addWidget(self.booking_group)
 
-        # Artifact summary block
         self.artifact_box = W.QFrame()
         self.artifact_box.setObjectName("card")
         ab_inner = W.QVBoxLayout(self.artifact_box)
@@ -908,7 +892,6 @@ class Window(chrome.FramelessMainWindow):
         scroll.setWidget(side)
         ic_lay.addWidget(scroll, 1)
 
-        # Sticky inspector footer actions
         actions = W.QFrame()
         actions.setObjectName("inspector_actions")
         self.inspector_actions = actions
@@ -1000,7 +983,6 @@ class Window(chrome.FramelessMainWindow):
         splitter.setSizes([720, 380])
         body_lay.addWidget(splitter, 1)
 
-        # StatusBar
         status_bar = W.QFrame()
         status_bar.setObjectName("statusbar")
         st_lay = W.QHBoxLayout(status_bar)
@@ -1079,7 +1061,6 @@ class Window(chrome.FramelessMainWindow):
             self._sort_desc[self.tab] = not self._sort_desc.get(self.tab, False)
             self.render()
 
-    # ── Theme & Icons ─────────────────────────────────────────────────────
 
     def _on_system_theme_changed(self) -> None:
         pref = str(self.backend.get_setting("ui_theme") or "system")
@@ -1139,7 +1120,6 @@ class Window(chrome.FramelessMainWindow):
         pref_label = {"system": "跟随系统", "dark": "深色", "light": "浅色"}[next_pref]
         self.set_status(f"已切换为{pref_label}主题", level="info")
 
-    # ── Navigation & Filtering ────────────────────────────────────────────
 
     def set_tab(self, tab_key: str) -> None:
         if tab_key not in self.tab_buttons:
@@ -1316,7 +1296,6 @@ class Window(chrome.FramelessMainWindow):
         else:
             self.set_status("剪贴板不可用", level="warning")
 
-    # ── Rendering ─────────────────────────────────────────────────────────
 
     def render(self, *, active_streams: list[object] | None = None) -> None:
         if active_streams is not None:
@@ -1335,7 +1314,6 @@ class Window(chrome.FramelessMainWindow):
             if str(f).strip()
         }
 
-        # Tab badge for unread notices
         self.tab_buttons["notices"].setText(f"通知 ({unread})" if unread > 0 else "通知")
 
         # Auth pill (hidden in offline preview to avoid duplicating left badge, P2-11)
@@ -1356,7 +1334,6 @@ class Window(chrome.FramelessMainWindow):
             self.auth_btn.setToolTip("点击接入 NATSLIVE 账号凭据")
             self.auth_btn.setEnabled(True)
 
-        # In-flight sync state & top-level actionable alert banner (P0-2)
         self._is_syncing = bool(snap.get("syncing"))
         self._last_sync_at = snap.get("last_sync_at")
         sync_err_raw = str(snap.get("sync_error") or "").strip()
@@ -1397,7 +1374,6 @@ class Window(chrome.FramelessMainWindow):
         if not self._status_timer.isActive():
             self._restore_baseline_status()
 
-        # Single source of truth for Task Hub & MonitorBar (FB-BUG-04 + FB-FEAT-05)
         active_streams = list(snap.get("active_streams") or ())
         all_tasks = self.backend.list_task_items(
             jobs=jobs, episodes=episodes, active_streams=active_streams
@@ -1478,7 +1454,6 @@ class Window(chrome.FramelessMainWindow):
             errors=error_count,
             disk_text=disk_text,
         )
-        # Diagnostics alert indicator when runtime errors or sync errors exist (P0-4)
         if not self.offline:
             has_alert = error_count > 0 or bool(sync_err_raw)
             self.diag_btn.setProperty("alert", "true" if has_alert else "false")
@@ -1488,7 +1463,6 @@ class Window(chrome.FramelessMainWindow):
                 "环境自检（发现异常，点击排查）" if has_alert else "环境自检"
             )
 
-        # Index jobs & artifacts by eid
         jobs_by_eid: dict[str, list[dict]] = {}
         for j in jobs:
             jobs_by_eid.setdefault(str(j.get("eid") or ""), []).append(j)
@@ -1496,7 +1470,6 @@ class Window(chrome.FramelessMainWindow):
         for a in artifacts:
             arts_by_eid.setdefault(str(a.get("eid") or ""), []).append(a)
 
-        # Context-driven toolbar & sub-tab bar convergence
         is_ep_tab = self.tab in ("schedule", "past")
         is_task_tab = self.tab == "booked"
         self.subtab_bar.setVisible(is_task_tab or self.tab == "library")
@@ -2432,7 +2405,6 @@ class Window(chrome.FramelessMainWindow):
                 )
             self.task_metrics_lbl.setText("\n".join(metrics_lines))
 
-            # Task footer buttons
             eid = str(task.get("eid") or "")
             live_streams = (
                 watch_bridge.episode_live_watch_streams(
@@ -2705,7 +2677,6 @@ class Window(chrome.FramelessMainWindow):
             self.desc_empty_lbl.setText("暂无官方简介")
             self.desc_empty_lbl.setVisible(True)
 
-        # Populate booking controls from existing active jobs if any
         active_jobs = [
             j for j in ep_jobs if j.get("state") in ("BOOKED", "RUNNING", "HEALING_WAIT", "INTERRUPTED")
         ]
@@ -2831,11 +2802,9 @@ class Window(chrome.FramelessMainWindow):
             self._sync_booking_action_labels(ep=ep, active_jobs=active_jobs, locked_jobs=locked_jobs, fully_locked=fully_locked)
             self.book_btn.setVisible(True)
 
-        # Live watch button
         live_streams = watch_bridge.episode_live_watch_streams(self, self.key, views=ctx_streams)
         self.watch_btn.setVisible(bool(live_streams))
 
-        # Direct open buttons for finished artifacts
         primary_art = self._best_artifact_for_episode(ep_arts)
         self.open_folder_btn.setText("打开所在文件夹")
         if primary_art is not None:
@@ -2873,7 +2842,6 @@ class Window(chrome.FramelessMainWindow):
             ),
         )[0]
 
-    # ── Actions ───────────────────────────────────────────────────────────
 
     def _resolve_booking_mode(self, ep: dict) -> str:
         selected_mode = str(self.mode_box.currentData() or "auto")
@@ -3329,7 +3297,6 @@ class Window(chrome.FramelessMainWindow):
     def _open_add_episode_dialog(self, _checked: bool = False) -> None:
         dialogs.add_episode_dialog(self, self)
 
-    # ── Heartbeat & Lifecycle ─────────────────────────────────────────────
 
     def pulse(self) -> None:
         events = self.backend.drain_events()
@@ -3340,7 +3307,6 @@ class Window(chrome.FramelessMainWindow):
         active_views = self.backend.active_streams()
         watch_bridge.refresh_watch_snapshot(self, views=active_views)
 
-        # Update Windows power hold state
         if self.power is not None:
             stay_awake = bool(self.backend.get_setting("stay_awake"))
             try:

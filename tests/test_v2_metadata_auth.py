@@ -587,7 +587,6 @@ class NamingSeriesTests(unittest.TestCase):
             )
             self.assertTrue(p_sub.name.endswith("_副机位.mp4"))
 
-            # Collision resolution -> _2
             p_sub.parent.mkdir(parents=True, exist_ok=True)
             p_sub.write_bytes(b"data")
             p_sub_2 = build_series_output_path(
@@ -608,7 +607,6 @@ class NamingSeriesTests(unittest.TestCase):
             p_safe = build_series_output_path(root, "../../escape", ts, "ep1")
             self.assertTrue(p_safe.resolve().is_relative_to(root.resolve()))
 
-            # Out-of-range start_ts raises ValueError
             with self.assertRaises(ValueError):
                 build_series_output_path(root, "番組A", 1e18, "ep_overflow")
 

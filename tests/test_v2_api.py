@@ -267,7 +267,7 @@ class FetchScheduleTests(unittest.TestCase):
                     "onAirEpisodes": {"edges": []},
                     "scheduledEpisodes": {"edges": []},
                     "convertingArchiveEpisodes": {"edges": []},
-                    "freeArchiveEpisodes": {"edges": "not-a-list"},  # Invalid
+                    "freeArchiveEpisodes": {"edges": "not-a-list"},
                 }
             }, {}
 
@@ -315,7 +315,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertIn("program { id title description }", queries_seen[0])
         self.assertNotIn("program { id title description }", queries_seen[1])
 
-        # Second call skips rich query entirely
         eps2, _ = client.fetch_schedule()
         self.assertEqual(len(eps2), 1)
         self.assertEqual(len(queries_seen), 3)
@@ -376,13 +375,11 @@ class FetchScheduleTests(unittest.TestCase):
             self.assertEqual(len(eps1), 1)
             self.assertEqual(len(queries_seen), 2)
 
-            # Within TTL: skips rich query
             fake_now[0] = 1200.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 3)
             self.assertNotIn("program { id title description }", queries_seen[2])
 
-            # After TTL (600s): retries rich query
             fake_now[0] = 1601.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 5)
@@ -469,7 +466,6 @@ class FetchScheduleTests(unittest.TestCase):
             self.assertEqual(eps1[0].cast, "薮島朱音")
             self.assertEqual(eps1[0].description, "")
 
-            # Within TTL: goes straight to no-desc program-preserving query (1 request)
             fake_now[0] = 2200.0
             eps2, _ = client.fetch_schedule()
             self.assertEqual(len(queries_seen), 3)
@@ -477,7 +473,6 @@ class FetchScheduleTests(unittest.TestCase):
             self.assertIn("program { id title }", queries_seen[2])
             self.assertEqual(eps2[0].series, "ピリッとやぶちゃん飯")
 
-            # After TTL: retries full query with description
             fake_now[0] = 2601.0
             client.fetch_schedule()
             self.assertEqual(len(queries_seen), 5)
@@ -840,7 +835,6 @@ class FetchScheduleTests(unittest.TestCase):
                 "Category",
             ],
         )
-        # Verify exact official query constants are sent verbatim
         self.assertEqual(calls[0][2], SourceClient.TOPPAGE_QUERY)
         self.assertEqual(calls[1][2], SourceClient.SCHEDULED_EPISODES_QUERY)
         self.assertEqual(calls[3][2], SourceClient.FAVORITE_EPISODE_LIST_QUERY)
@@ -1124,7 +1118,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertEqual(meta["scheduled_count"], 0)
 
     def test_fetch_schedule_enforces_limits_zero_negative_and_category_early_stop(self):
-        # 1. Empty TopPage with (0, 0, 0): zero items, all truncated flags MUST be False
         def fake_empty(method, url, headers, body, timeout):
             return 200, {
                 "data": {
@@ -1144,7 +1137,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertFalse(meta0["scheduled_truncated"])
         self.assertFalse(meta0["ended_truncated"])
 
-        # 2. Non-empty TopPage with negative/zero limits clips output and sets truncated=True
         cat_calls = 0
 
         def fake_rich_with_12_cats(method, url, headers, body, timeout):
@@ -1230,7 +1222,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertEqual(len(eps1), 2)  # 1 on_air + 0 scheduled + 1 ended
 
     def test_fetch_schedule_triggers_without_categories_and_with_ended_limit_zero(self):
-        # Case A: viewer present, NO categories -> ScheduledEpisodes & FavoriteEpisodeList still run
         ops_a: list[str | None] = []
 
         def fake_no_cats(method, url, headers, body, timeout):
@@ -1299,7 +1290,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertEqual(meta_a["on_air_count"], 1)
         self.assertEqual(meta_a["scheduled_count"], 2)
 
-        # Case B: viewer present, categories present, ended_limit=0 -> FavoriteEpisodeList still collects live/sched
         ops_b: list[tuple[str | None, dict]] = []
 
         def fake_ended_zero(method, url, headers, body, timeout):
@@ -1371,7 +1361,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertFalse(meta_b["ended_truncated"])
 
     def test_fetch_schedule_marks_truncated_on_abnormal_cursor_and_malformed_data(self):
-        # 1. Whitespace cursor "   " must NOT be sent as next cursor and must set truncated=True
         sent_cursors: list[object] = []
 
         def fake_blank_cursor(method, url, headers, body, timeout):
@@ -1422,7 +1411,6 @@ class FetchScheduleTests(unittest.TestCase):
         self.assertTrue(meta["scheduled_truncated"])
         self.assertTrue(meta["ended_truncated"])
 
-        # 2. Malformed ScheduledEpisodes {"data": {}} must set scheduled_truncated=True
         def fake_malformed_sched(method, url, headers, body, timeout):
             payload = json.loads((body or b"{}").decode("utf-8"))
             op = payload.get("operationName")
@@ -1442,7 +1430,6 @@ class FetchScheduleTests(unittest.TestCase):
         _, meta_bad = _make_client(fake_malformed_sched).fetch_schedule()
         self.assertTrue(meta_bad["scheduled_truncated"])
 
-        # 3. Missing/non-bool pageInfo.hasNextPage on non-empty pages must set truncated=True
         for bad_page_info in (None, {}, {"hasNextPage": None}, {"hasNextPage": "true"}, {"hasNextPage": 1}):
             def fake_bad_pageinfo(method, url, headers, body, timeout, _pi=bad_page_info):
                 payload = json.loads((body or b"{}").decode("utf-8"))
@@ -1504,7 +1491,6 @@ class FetchScheduleTests(unittest.TestCase):
             self.assertTrue(meta_pi["scheduled_truncated"], f"failed for pageInfo={bad_page_info!r}")
             self.assertTrue(meta_pi["ended_truncated"], f"failed for pageInfo={bad_page_info!r}")
 
-        # 4. Malformed Category archive connections must NOT clear ended_truncated
         for bad_cat_node in (
             {"id": "C1", "goldArchiveEpisodes": {"edges": "bad"}},
             {"id": "C1", "convertingArchiveEpisodes": {"edges": []}, "freeArchiveEpisodes": None, "goldArchiveEpisodes": {"edges": []}},
@@ -2083,7 +2069,6 @@ class AuthAndTransportTests(unittest.TestCase):
             mock_pool.reset_mock()
             mock_proxy.reset_mock()
 
-            # Not bypassed -> must use ProxyManager
             with (
                 patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
                 patch.dict(os.environ, {"NO_PROXY": "", "no_proxy": ""}, clear=False),
@@ -2115,7 +2100,6 @@ class AuthAndTransportTests(unittest.TestCase):
         pool = MagicMock()
         pool.request.side_effect = lambda *a, **kw: make_resp()
 
-        # 1. Schemeless proxy normalized to http://
         with (
             patch("recorder.api.urllib3.ProxyManager", return_value=pool) as mock_proxy,
             patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
@@ -2126,7 +2110,6 @@ class AuthAndTransportTests(unittest.TestCase):
                 transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
             mock_proxy.assert_called_once_with("http://127.0.0.1:7890")
 
-        # 2. Credentialed proxy emits Proxy-Authorization and sanitized URL
         with (
             patch("recorder.api.urllib3.ProxyManager", return_value=pool) as mock_proxy,
             patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
@@ -2141,7 +2124,6 @@ class AuthAndTransportTests(unittest.TestCase):
             expected_headers = urllib3.make_headers(proxy_basic_auth="alice:p@ss")
             mock_proxy.assert_called_once_with("http://127.0.0.1:7890", proxy_headers=expected_headers)
 
-        # 3. Unsupported socks5:// scheme raises ProxyConfigError immediately with zero retries
         attempts = 0
         with (
             patch("recorder.api.urllib.request.proxy_bypass", return_value=False),
@@ -2164,7 +2146,6 @@ class AuthAndTransportTests(unittest.TestCase):
                     client.fetch_schedule()
                 self.assertEqual(attempts, 1)
 
-        # 4. NO_PROXY=host:port matches exact port
         direct_pool = MagicMock()
         direct_pool.request.side_effect = lambda *a, **kw: make_resp()
         proxy_pool = MagicMock()
@@ -2346,24 +2327,20 @@ class AuthAndTransportTests(unittest.TestCase):
             patch.dict(os.environ, {"NO_PROXY": "*"}, clear=False),
         ):
             with Urllib3Transport(proxy_provider=lambda: (cur_proxy[0], cur_proxy[1])) as transport:
-                # 1. mode="none" forces direct connection even when system proxy is set
                 transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
                 mock_pool.assert_called_once()
                 mock_proxy.assert_not_called()
 
-                # 2. mode="custom" uses explicit proxy EVEN when NO_PROXY=* is active in env
                 cur_proxy[0] = "custom"
                 cur_proxy[1] = "http://alice:s%40cret@127.0.0.1:7890"
                 transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
                 expected_hdrs = urllib3.make_headers(proxy_basic_auth="alice:s@cret")
                 mock_proxy.assert_called_once_with("http://127.0.0.1:7890", proxy_headers=expected_hdrs)
 
-                # 3. mode="custom" with socks5 raises ProxyConfigError immediately
                 cur_proxy[1] = "socks5://127.0.0.1:1080"
                 with self.assertRaisesRegex(ProxyConfigError, "UNSUPPORTED_PROXY_SCHEME"):
                     transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
 
-                # 4. mode="system" respects NO_PROXY=* -> reuses direct pool
                 cur_proxy[0] = "system"
                 cur_proxy[1] = ""
                 transport.request_json("GET", "https://api.natslive.jp/api/v2/test", {})
@@ -2637,7 +2614,6 @@ class AuthAndTransportTests(unittest.TestCase):
         self.assertEqual(by_eid["41006"].live_status, "PLANNING")
         self.assertIsNone(by_eid["41006"].start_ts)
 
-        # Gold viewer unlocks goldArchiveEpisodes
         viewer_gold[0] = True
         eps_gold, _ = client.fetch_schedule()
         by_eid_gold = {e.eid: e for e in eps_gold}

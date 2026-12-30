@@ -740,7 +740,6 @@ def _run_web_playwright_pillar(
                     media_root, "c" * 32, "19001", "19001", "main", "主镜头", seg_bytes, add_segments=False
                 )
                 current_streams[:] = [s_wait]
-                # Explicitly verify live.m3u8 HTTP 503 + Retry-After: 1 contract
                 st_503, hdrs_503, _ = _raw_http_request(srv.port, f"/{srv.token}/streams/19001/live.m3u8")
                 _require(st_503 == 503, f"Expected HTTP 503 on empty active stream, got {st_503}")
                 _require(hdrs_503.get("retry-after") == "1", f"Missing Retry-After: 1 header: {hdrs_503}")
@@ -974,7 +973,6 @@ def _run_web_playwright_pillar(
             )
 
             def _s_disconnect_and_recovery() -> tuple[str, dict[str, Any], list[str]]:
-                # Phase A: Transient HTTP 503 outage -> verify alert, locked controls, no HLS re-creation
                 gate.fail_status = 503
                 deadline = time.monotonic() + 8.0
                 disc: dict[str, Any] = {}
@@ -1026,7 +1024,6 @@ def _run_web_playwright_pillar(
                     client, pw_raw_dir, pw_evidence_dir / "aria_disconnected.yml", secrets
                 )
 
-                # Phase B: Clear transient outage -> verify automatic reconnection & live playback recovery
                 gate.fail_status = None
                 deadline = time.monotonic() + 10.0
                 recov: dict[str, Any] = {}
@@ -1051,7 +1048,6 @@ def _run_web_playwright_pillar(
                     f"Automatic reconnection after outage failed: {recov}",
                 )
 
-                # Phase C: Hard server stop -> verify TCP disconnect also transitions cleanly to alert
                 srv.stop()
                 gate.stop()
                 deadline = time.monotonic() + 8.0
@@ -1507,7 +1503,6 @@ def _run_cli_pillar(results: list[ScenarioResult], out_dir: Path) -> None:
             ]
             verified_cases: list[dict[str, Any]] = []
             for label, bad_url, secret in cases:
-                # 1) Direct proxy resolver check
                 try:
                     resolve_proxy_for_url("https://api.example.com/", proxy_mode="custom", proxy_url=bad_url)
                     raise AcceptanceAssertionError(f"Expected ProxyConfigError for {label}")
@@ -1515,7 +1510,6 @@ def _run_cli_pillar(results: list[ScenarioResult], out_dir: Path) -> None:
                     red = redact_error(exc)
                     _require(secret not in red and secret not in str(exc), f"Secret leaked in resolver ({label}): {red}")
 
-                # 2) Real CLI subprocesses (doctor --read-only --bundle + record) against DB with raw invalid proxy
                 sub_dir = root / f"proxy_cli_{label}"
                 sub_dir.mkdir()
                 sub_db = AppDB(sub_dir)

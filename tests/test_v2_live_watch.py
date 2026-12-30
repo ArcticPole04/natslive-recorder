@@ -258,7 +258,6 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
         self.assertIn(f"seg/{expected_gen}/v2/0.ts", m3u8_first)
         self.assertNotIn("#EXT-X-ENDLIST", m3u8_first)
 
-        # Verify /streams.json exposes this stream without leaking filesystem paths
         st, _, payload_raw = _http_raw(srv.port, f"/{srv.token}/streams.json")
         self.assertEqual(st, 200)
         data = json.loads(payload_raw.decode("utf-8"))
@@ -278,7 +277,6 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
             self.assertNotIn(self.staging_name, low)
             self.assertNotIn(".natslive_staging", low)
 
-        # Advance playlist with seg1 + seg2 + #EXT-X-ENDLIST so recorder finishes cleanly
         origin.set_playlist(
             "\n".join(
                 [
@@ -313,7 +311,6 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
         self.assertIn(f"#EXT-X-DISCONTINUITY\n#EXTINF:2.000,\nseg/{expected_gen}/v2/2.ts", m3u8_final)
         self.assertIn("#EXT-X-ENDLIST", m3u8_final)
 
-        # Verify each segment matches original bytes 100%
         for idx, expected_bytes in enumerate((seg0, seg1, seg2)):
             st, hdrs, got = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/seg/{expected_gen}/v2/{idx}.ts")
             self.assertEqual(st, 200)
@@ -321,13 +318,11 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
             self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.assertEqual(got, expected_bytes)
 
-        # Wrong run_gen and wrong attempt must return 404
         st_bad_gen, _, _ = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/seg/{'0' * 12}/v2/0.ts")
         self.assertEqual(st_bad_gen, 404)
         st_bad_att, _, _ = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/seg/{expected_gen}/a000/0.ts")
         self.assertEqual(st_bad_att, 404)
 
-        # Verify continuous /live.ts?from=start delivers exact concatenation
         with urllib.request.urlopen(srv.ts_url(sid, from_mode="start"), timeout=5) as resp:
             streamed = resp.read()
         self.assertEqual(streamed, seg0 + seg1 + seg2)
@@ -366,21 +361,18 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
         self.staging_file.write_bytes(valid_bytes)
         self.assertEqual(_safe_staging_file(self.media, self.staging_file), self.staging_file.resolve())
 
-        # 1. File outside .natslive_staging
         outside_dir = self.media / "other"
         outside_dir.mkdir(exist_ok=True)
         outside_file = outside_dir / self.staging_name
         outside_file.write_bytes(valid_bytes)
         self.assertIsNone(_safe_staging_file(self.media, outside_file))
 
-        # 2. Invalid filenames (evil.ts, traversal, uppercase hex, short hex)
         for bad_name in ("evil.ts", "F" * 32 + ".ts", "a" * 31 + ".ts", "a" * 32 + ".mp4"):
             bad_path = self.staging_dir / bad_name
             bad_path.write_bytes(valid_bytes)
             self.assertIsNone(_safe_staging_file(self.media, bad_path), msg=bad_name)
         self.assertIsNone(_safe_staging_file(self.media, self.staging_dir / ".." / "other" / self.staging_name))
 
-        # 3. HTTP server omits invalid staging streams from /streams.json and returns 404
         seg_index = LiveSegmentIndex()
         seg_index.append(WrittenSegment(seq=0, byte_offset=0, byte_len=len(valid_bytes), duration=2.0))
         srv = self._start_server(
@@ -398,7 +390,6 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
             st_ts, _, _ = _http_raw(srv.port, f"/{srv.token}/streams/{bad_sid}/live.ts")
             self.assertEqual(st_ts, 404)
 
-        # 4. Windows junction / symlink at .natslive_staging must be rejected
         junc_media = self.root / "junc_media"
         junc_media.mkdir(exist_ok=True)
         real_target = self.root / "real_staging_target"
@@ -444,19 +435,16 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
         idx_b = LiveSegmentIndex()
         idx_b.append(WrittenSegment(seq=0, byte_offset=0, byte_len=len(seg0), duration=2.0))
 
-        # Different explicit run_token -> different run_gen
         gen_tok_1 = _staging_run_gen(resolved, run_token="run-1", segment_index=idx_a)
         gen_tok_2 = _staging_run_gen(resolved, run_token="run-2", segment_index=idx_a)
         self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{12}", gen_tok_1))
         self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{12}", gen_tok_2))
         self.assertNotEqual(gen_tok_1, gen_tok_2)
 
-        # No run_token, new LiveSegmentIndex instance -> different run_gen
         gen_idx_a = _staging_run_gen(resolved, segment_index=idx_a)
         gen_idx_b = _staging_run_gen(resolved, segment_index=idx_b)
         self.assertNotEqual(gen_idx_a, gen_idx_b)
 
-        # Server reflects run_token in /streams.json and playlist, and serves Cache-Control: no-store
         sid = stream_slug("18350")
         srv = self._start_server(lambda: [self._make_v2_stream(idx_a, stream_id=sid, run_token="run-1")])
 

@@ -483,7 +483,6 @@ def parse_m3u8(text: str, base_uri: str) -> MasterPlaylist | MediaPlaylist:
             separate_av_groups=frozenset(separate_av_groups),
         )
 
-    # Media playlist
     media_sequence = 0
     discontinuity_sequence = 0
     target_duration_s: float | None = None
@@ -552,7 +551,6 @@ def parse_m3u8(text: str, base_uri: str) -> MasterPlaylist | MediaPlaylist:
             continue
         if line.startswith("#"):
             continue
-        # Segment URI
         abs_uri = validate_media_uri(urljoin(validated_base, line))
         if _is_m4s_uri(abs_uri):
             raise UnsupportedStreamError("UNSUPPORTED_LAYOUT")
@@ -1745,7 +1743,6 @@ def record_hls(
                     result.stop_reason = "STALL_TIMEOUT"
                     break
 
-            # Poll live playlist when due
             if cfg.mode == "live" and not is_endlist and now >= next_poll_mono:
                 try:
                     pl_resp = client.get(

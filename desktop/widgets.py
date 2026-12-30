@@ -217,7 +217,6 @@ def _paint_row_bg(
         bg = G.QColor(theme.token(m, "bg-layer"))
     painter.save()
     painter.fillRect(option.rect, bg)
-    # 1px subtle bottom divider
     painter.setPen(G.QColor(theme.token(m, "stroke-subtle")))
     y = option.rect.bottom()
     painter.drawLine(option.rect.left(), y, option.rect.right(), y)
@@ -237,7 +236,6 @@ def _paint_row_bg(
         painter.setPen(C.Qt.NoPen)
         painter.setBrush(G.QColor(theme.token(m, "brand")))
         painter.drawRoundedRect(bar_rect, 1.5, 1.5)
-    # Uniform device-pixel-aligned 2px row focus frame when navigating table via keyboard (:focus-visible)
     if draw_kb_focus:
         r = option.rect
         fc = G.QColor(theme.token(m, "brand"))

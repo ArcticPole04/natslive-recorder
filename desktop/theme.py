@@ -39,7 +39,6 @@ SPACE = {
 
 TOKENS: dict[str, dict[str, str]] = {
     "light": {
-        # Surfaces & strokes
         "bg-canvas": "#F3F5F7",
         "bg-layer": "#FFFFFF",
         "bg-layer-alt": "#FAFBFC",
@@ -50,7 +49,6 @@ TOKENS: dict[str, dict[str, str]] = {
         "stroke-subtle": "#EDF0F2",
         "stroke-default": "#E0E5E9",
         "stroke-strong": "#C6CFD6",
-        # Text
         "text-primary": "#111B22",
         "text-secondary": "#42525E",
         "text-tertiary": "#4E5D68",
@@ -58,12 +56,10 @@ TOKENS: dict[str, dict[str, str]] = {
         "text-on-brand": "#FFFFFF",
         # Switch: thumb stays light in both states; the track carries the state.
         "switch-thumb": "#FFFFFF",
-        # Brand
         "brand": "#0F6B63",
         "brand-hover": "#0B544E",
         "brand-pressed": "#08443F",
         "brand-tint": "#E6F2F0",
-        # Status
         "st-live": "#0F6B63",
         "st-live-tint": "#E6F2F0",
         "st-live-dot": "#C4314B",
@@ -79,7 +75,6 @@ TOKENS: dict[str, dict[str, str]] = {
         "st-neutral-tint": "#F1F3F5",
     },
     "dark": {
-        # Surfaces & strokes
         "bg-canvas": "#14181C",
         "bg-layer": "#1B2126",
         "bg-layer-alt": "#212930",
@@ -90,7 +85,6 @@ TOKENS: dict[str, dict[str, str]] = {
         "stroke-subtle": "#252E36",
         "stroke-default": "#2F3A43",
         "stroke-strong": "#43505B",
-        # Text
         "text-primary": "#EDF2F6",
         "text-secondary": "#B6C5D0",
         "text-tertiary": "#A4B4C0",
@@ -98,12 +92,10 @@ TOKENS: dict[str, dict[str, str]] = {
         "text-on-brand": "#04211F",
         # Switch: thumb stays light in both states; the track carries the state.
         "switch-thumb": "#FFFFFF",
-        # Brand
         "brand": "#3CC9BC",
         "brand-hover": "#55D6CA",
         "brand-pressed": "#2FB3A7",
         "brand-tint": "#153A37",
-        # Status
         "st-live": "#3CC9BC",
         "st-live-tint": "#153A37",
         "st-live-dot": "#FF7B8B",

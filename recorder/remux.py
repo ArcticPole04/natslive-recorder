@@ -416,7 +416,6 @@ def describe_continuity(source: dict[str, object]) -> dict[str, object]:
     if gaps_truncated > 0:
         tech_lines.append(f"（另有 {gaps_truncated} 条缺失记录已省略）")
 
-    # Compose user-friendly plain-Chinese summary
     summary_parts: list[str] = []
     if seg_missing > 0:
         if gap_rows:
@@ -894,7 +893,6 @@ def deliver_recording(
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    # Path A: Zero-copy TS delivery
     if ext == "ts":
         final_ts = target.with_suffix(".ts")
         if not _is_same_path(staging, final_ts):
@@ -916,7 +914,6 @@ def deliver_recording(
 
     same_path = _is_same_path(staging, target)
 
-    # Path B: Single-pass MP4 remux with lossless TS fallback
     if not resolved_tools.ffmpeg:
         fallback_ts = _pick_fallback_ts_path(target)
         try:

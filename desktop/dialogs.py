@@ -282,9 +282,6 @@ def _make_check_card(item: dict[str, object]) -> W.QFrame:
     return card
 
 
-# ── 1. Settings Dialog (4 tabs) ───────────────────────────────────────────
-
-
 def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -329,7 +326,6 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
         nav_buttons.append(btn)
         btn.clicked.connect(lambda _checked=False, i=idx: _select_page(i))
 
-    # Page 0: 常规
     page_general = W.QWidget()
     g_lay = W.QVBoxLayout(page_general)
     g_lay.setContentsMargins(24, 20, 24, 20)
@@ -457,7 +453,6 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     g_lay.addStretch()
     _add_page("常规", page_general)
 
-    # Page 1: 录制
     page_record = W.QWidget()
     r_lay = W.QVBoxLayout(page_record)
     r_lay.setContentsMargins(24, 20, 24, 20)
@@ -562,7 +557,6 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     r_lay.addStretch()
     _add_page("录制", page_record)
 
-    # Page 2: 高级
     page_adv = W.QWidget()
     a_lay = W.QVBoxLayout(page_adv)
     a_lay.setContentsMargins(24, 20, 24, 20)
@@ -649,7 +643,6 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     a_lay.addStretch()
     _add_page("高级", page_adv)
 
-    # Page 3: 关注
     page_follows = W.QWidget()
     f_lay = W.QVBoxLayout(page_follows)
     f_lay.setContentsMargins(24, 20, 24, 20)
@@ -809,7 +802,6 @@ def build_settings_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     ffmpeg_edit.returnPressed.connect(_save)
     footer_lay.addWidget(save_btn)
 
-    # Expose key widgets for tests and callers
     dlg.nav_buttons = nav_buttons  # type: ignore[attr-defined]
     dlg.pages = pages  # type: ignore[attr-defined]
     dlg.out_dir_edit = out_dir_edit  # type: ignore[attr-defined]
@@ -840,9 +832,6 @@ def settings_dialog(win, parent=None) -> bool:
     parent_w = _safe_parent(parent)
     dlg = build_settings_dialog(win, parent_w)
     return _exec_dialog(dlg)
-
-
-# ── 2. Library & Safe Recycle Dialog ──────────────────────────────────────
 
 
 def build_library_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
@@ -1057,9 +1046,6 @@ def library_dialog(win, parent=None) -> bool:
     return _exec_dialog(dlg)
 
 
-# ── 3. Diagnostics Dialog (cards + collapsed tech drawer) ─────────────────
-
-
 def build_diagnostics_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
     dlg = chrome.FramelessDialog(_safe_parent(parent), resizable=True)
     dlg.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -1271,9 +1257,6 @@ def diagnostics_dialog(win, parent=None) -> bool:
         return False
     dlg = build_diagnostics_dialog(win, parent_w)
     return _exec_dialog(dlg)
-
-
-# ── 4. Auth Setup Dialog ──────────────────────────────────────────────────
 
 
 def build_auth_setup_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:
@@ -1619,9 +1602,6 @@ def auth_setup_dialog(win, parent=None) -> bool:
         return False
     dlg = build_auth_setup_dialog(win, parent_w)
     return _exec_dialog(dlg)
-
-
-# ── 5. Add Episode Dialog ─────────────────────────────────────────────────
 
 
 def build_add_episode_dialog(win, parent: W.QWidget | None = None) -> W.QDialog:

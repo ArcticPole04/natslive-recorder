@@ -173,7 +173,6 @@ class HlsParserAndSecurityTests(unittest.TestCase):
                 with self.assertRaisesRegex(UnsupportedStreamError, expected_code):
                     parse_m3u8(body, base)
 
-        # METHOD=NONE key is allowed
         ok = parse_m3u8(
             "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n0.ts\n#EXT-X-ENDLIST\n",
             base,
@@ -221,7 +220,6 @@ class HlsParserAndSecurityTests(unittest.TestCase):
             with self.assertRaisesRegex(HlsError, "TOO_MANY_REDIRECTS"):
                 client.get(f"{srv.base_url}/loop/0")
 
-        # After close, client rejects new requests.
         with self.assertRaisesRegex(RuntimeError, "TRANSPORT_CLOSED"):
             client.get("http://127.0.0.1/final")
 
@@ -308,7 +306,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
         segments = {i: _make_ts_payload(i, 188 * 8) for i in range(5)}
 
         def build_pl(step: int) -> bytes:
-            # Step 0: [0,1]; Step 1: [1,2,3]; Step 2+: [2,3,4] + ENDLIST
             if step == 0:
                 start, end, ended = 0, 2, False
             elif step == 1:
@@ -500,7 +497,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             _send_bytes(req, 200, playlist.encode(), "application/vnd.apple.mpegurl")
 
         with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
-            # 1. cancel_event
             ev = threading.Event()
             threading.Timer(0.1, ev.set).start()
             t0 = time.monotonic()
@@ -514,7 +510,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertEqual(res_c.stop_reason, "CANCELLED")
             self.assertLess(time.monotonic() - t0, 1.0)
 
-            # 2. stall_timeout_s
             res_s = record_hls(
                 f"{srv.base_url}/live.m3u8",
                 Path(td) / "stall.ts",
@@ -523,7 +518,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertFalse(res_s.ended_cleanly)
             self.assertEqual(res_s.stop_reason, "STALL_TIMEOUT")
 
-            # 3. max_runtime_s
             res_m = record_hls(
                 f"{srv.base_url}/live.m3u8",
                 Path(td) / "maxrt.ts",
@@ -906,7 +900,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
                 if info["segments_written"] >= 2:
                     seg3_gate.set()
 
-            # Run 1: downloads seg 0 & 1, then cancels
             res1 = record_hls(
                 f"{srv.base_url}/vod.m3u8",
                 staging,
@@ -928,7 +921,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             with staging.open("ab") as fh:
                 fh.write(b"UNCOMMITTED_TAIL_BYTES")
 
-            # Run 2: new signed URLs (?token=sig2), high concurrency -> must resume from saved_segs!
             requested_seqs.clear()
             run_token[0] = "sig2"
             res2 = record_hls(
@@ -947,7 +939,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertEqual(sorted(requested_seqs), list(range(saved_segs, seg_count)))
             self.assertEqual(staging.read_bytes(), expected_full)
 
-            # Run 3: checkpoint is now at 100% (next_write_seq == seg_count) -> 0 segment downloads!
             requested_seqs.clear()
             res3 = record_hls(
                 f"{srv.base_url}/vod.m3u8",
@@ -960,7 +951,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertEqual(requested_seqs, [])
             self.assertEqual(staging.read_bytes(), expected_full)
 
-            # Run 4: corrupted tail bytes in .ts -> must reject checkpoint and re-download fresh
             corrupt = bytearray(staging.read_bytes())
             corrupt[-1] ^= 0xFF
             staging.write_bytes(bytes(corrupt))
@@ -1020,7 +1010,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertTrue(res1.cancelled)
             self.assertGreaterEqual(res1.segments_written, 1)
 
-            # Run 2: seq 2 (which failed out-of-order ahead of next_write_seq) is retried cleanly!
             run_no[0] = 2
             res2 = record_hls(
                 f"{srv.base_url}/vod.m3u8",
@@ -1054,7 +1043,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
                 _send_bytes(req, 404, b"")
 
         with _LoopbackServer(handler) as srv, tempfile.TemporaryDirectory() as td:
-            # 1. StorageError during best-effort checkpoint write must NOT crash recording
             st1 = Path(td) / "storage_err.ts"
             rp1 = Path(td) / "storage_err.resume.json"
             with mock.patch("recorder.hls.write_json_atomic", side_effect=StorageError("DISK_FULL", rp1)):
@@ -1068,7 +1056,6 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertEqual(st1.read_bytes(), b"".join(payloads))
             self.assertFalse(rp1.exists())
 
-            # 2. Pre-cancelled 0-byte fresh run must clean up empty .ts file
             st2 = Path(td) / "zero_cancel.ts"
             rp2 = Path(td) / "zero_cancel.resume.json"
             pre_cancel = threading.Event()

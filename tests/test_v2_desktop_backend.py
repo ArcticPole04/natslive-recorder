@@ -428,7 +428,6 @@ class DesktopBackendTests(unittest.TestCase):
             self.assertTrue(sync_started.wait(timeout=2.0))
 
             backend.shutdown()
-            # Idempotent repeated shutdown.
             backend.shutdown()
 
             self.assertEqual(events[0], "source.close")
@@ -504,7 +503,6 @@ class DesktopBackendTests(unittest.TestCase):
             finally:
                 backend.shutdown()
 
-            # Verify CLI prog name matches `recorder.cli`.
             help_text = build_parser().format_help()
             self.assertIn("usage: recorder.cli", help_text)
 
@@ -762,10 +760,8 @@ class DesktopBackendTests(unittest.TestCase):
             data_dir = Path(tmp) / "data"
             backend = DesktopBackend(data_dir, offline=True, clock=lambda: now)
             try:
-                # 1. No active jobs -> (False, None)
                 self.assertEqual(backend.power_schedule_state(), (False, None))
 
-                # 2. Far future (26 days away) -> keep_awake=False, wake_ts=start-180
                 far_ts = int(now + 26 * 86400)
                 backend.db.upsert_episodes([
                     {"eid": "9001", "gid": "g1", "title": "Far Future", "start_ts": far_ts, "is_live": False},
@@ -777,13 +773,11 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertFalse(keep)
                 self.assertEqual(wake, far_ts - 180)
 
-                # 3. Imminent (10 minutes away) -> keep_awake=True
                 j_soon = backend.db.upsert_job("9002", camera="main", mode="live", state="BOOKED")
                 keep, wake = backend.power_schedule_state(imminent_window_s=900, wake_lead_s=180)
                 self.assertTrue(keep)
                 self.assertEqual(wake, far_ts - 180)
 
-                # 4. Cancel imminent, add RUNNING -> keep_awake=True
                 backend.cancel_job(j_soon["job_id"])
                 backend.cancel_job(j_far["job_id"])
                 backend.db.upsert_job("9003", camera="main", mode="live", state="RUNNING")
@@ -887,7 +881,6 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertTrue(by_id[j_fail["job_id"]]["can_dismiss"])
                 self.assertTrue(by_id[j_retryable["job_id"]]["can_retry"])
 
-                # Terminal error humanization & retryability matrix
                 for code, want_retryable, needle in (
                     ("ARCHIVE_UNAVAILABLE", False, "无可用回放"),
                     ("ARCHIVE_MEMBERSHIP_REQUIRED", True, "Gold"),
@@ -906,7 +899,6 @@ class DesktopBackendTests(unittest.TestCase):
                     j_retryable["job_id"], ("FAILED",), "FAILED", last_error="ConnectionResetError: peer reset"
                 )
 
-                # Offline retry & dismiss (including whitespace-padded job_id)
                 retried = backend.retry_job(j_retryable["job_id"])
                 self.assertEqual(retried["state"], "BOOKED")
                 backend.db.transition_job(j_retryable["job_id"], ("BOOKED",), "FAILED", last_error="NO_CAMERA")

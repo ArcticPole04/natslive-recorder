@@ -99,7 +99,6 @@ class AppDBTests(unittest.TestCase):
             db = AppDB(Path(tmp) / "data")
             self.assertEqual(db.get_all_settings(), DEFAULT_SETTINGS)
 
-            # Valid batch update
             updated = db.set_settings({
                 "container": "TS",
                 "quality": "1080p",
@@ -115,7 +114,6 @@ class AppDBTests(unittest.TestCase):
             self.assertEqual(updated["segment_threads"], 6)
             self.assertEqual(updated["follows"], ["101", "102"])
 
-            # Invalid cases including bool-as-int
             bad_cases = [
                 ("unknown_key", "x"),
                 ("segment_threads", True),
@@ -329,7 +327,6 @@ class AppDBTests(unittest.TestCase):
             active = db.list_artifacts(eid="3001", active_only=True)
             self.assertEqual([a["artifact_id"] for a in active], [a2])
 
-            # Notices CRUD
             nid = db.add_notice("info", "Healed", "VOD replaced live", job_id=job["job_id"])
             self.assertGreater(nid, 0)
             self.assertEqual(len(db.list_notices(unread_only=True)), 1)
@@ -347,7 +344,6 @@ class AppDBTests(unittest.TestCase):
             j_pre_heal = db.upsert_job("4005", camera="main", mode="live", state="HEALING_WAIT")
             j_done = db.upsert_job("4006", camera="main", mode="live", state="DONE")
 
-            # Reject invalid staging directory names
             wrong_dir = root / "output"
             wrong_dir.mkdir()
             ep_file = wrong_dir / "episode.mp4"
@@ -360,7 +356,6 @@ class AppDBTests(unittest.TestCase):
 
             staging = root / ".natslive_staging"
             staging.mkdir()
-            # Reject symlink staging_dir
             sym_staging_parent = root / "sym_parent"
             sym_staging_parent.mkdir()
             sym_staging = sym_staging_parent / ".natslive_staging"
@@ -372,7 +367,6 @@ class AppDBTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "INVALID_STAGING_DIR"):
                     db.recover_crashed_jobs(sym_staging)
 
-            # Staging files
             orphan_hex = "a" * 32
             orphan_file = staging / f"{orphan_hex}.part.ts"
             orphan_file.write_bytes(b"stale")
@@ -471,18 +465,15 @@ class AppDBTests(unittest.TestCase):
             self.assertNotIn("max_concurrent", summary["settings_migrated"])
             self.assertNotIn("max_runtime_s", summary["settings_migrated"])
 
-            # Verify migrated auth.json & ACL hardening
             dst_auth = db.data_dir / "auth.json"
             self.assertTrue(dst_auth.is_file())
             self.assertEqual(json.loads(dst_auth.read_text(encoding="utf-8")), auth_payload)
             has_broad, broad = inspect_path_acl_broad_access(dst_auth)
             self.assertFalse(has_broad, f"migrated auth.json has broad ACL: {broad}")
 
-            # Verify V1 source files are untouched
             self.assertEqual(src_auth.read_bytes(), orig_auth_bytes)
             self.assertEqual(src_plan.read_bytes(), orig_plan_bytes)
 
-            # Verify migrated settings
             settings = db.get_all_settings()
             self.assertEqual(settings["follows"], ["501", "502"])
             self.assertTrue(settings["stay_awake"])
@@ -492,7 +483,6 @@ class AppDBTests(unittest.TestCase):
             self.assertEqual(settings["max_runtime_s"], DEFAULT_SETTINGS["max_runtime_s"])
             self.assertTrue(settings["v1_migrated"])
 
-            # Second call is idempotent no-op
             second = db.migrate_from_v1(v1_root)
             self.assertTrue(second["skipped"])
 
@@ -854,7 +844,6 @@ class AppDBTests(unittest.TestCase):
                 if pinned:
                     db.pin_connection()
                 try:
-                    # 1. Outer read + inner write upgrades to transaction and rolls back if outer fails.
                     with self.assertRaisesRegex(RuntimeError, "outer fail"):
                         with db.connection(write=False):
                             with db.connection(write=True) as inner:
@@ -863,7 +852,6 @@ class AppDBTests(unittest.TestCase):
                             raise RuntimeError("outer fail")
                     self.assertEqual(db.list_notices(), [])
 
-                    # 2. Outer write + inner write fails & caught by outer -> inner rolled back via savepoint, outer survives.
                     with db.connection(write=True):
                         db.add_notice("info", "OuterOk", "kept")
                         try:
@@ -939,7 +927,6 @@ class AppDBTests(unittest.TestCase):
                 self.assertEqual(db.get_setting("proxy_mode"), "system")
                 self.assertEqual(db.get_setting("proxy_url"), "")
 
-                # Valid custom HTTP & HTTPS proxy (with and without auth / scheme)
                 saved = db.set_settings({"proxy_mode": "custom", "proxy_url": "http://127.0.0.1:7890"})
                 self.assertEqual(saved["proxy_mode"], "custom")
                 self.assertEqual(saved["proxy_url"], "http://127.0.0.1:7890")
@@ -947,16 +934,13 @@ class AppDBTests(unittest.TestCase):
                 saved2 = db.set_settings({"proxy_url": "https://user:p%40ss@proxy.example.com:8443"})
                 self.assertEqual(saved2["proxy_url"], "https://user:p%40ss@proxy.example.com:8443")
 
-                # Switching to none or system preserves valid proxy_url cleanly
                 saved3 = db.set_settings({"proxy_mode": "none"})
                 self.assertEqual(saved3["proxy_mode"], "none")
 
-                # Clearing proxy_url while in none mode is allowed; switching back to custom with empty fails
                 db.set_settings({"proxy_url": ""})
                 with self.assertRaises(ValueError):
                     db.set_settings({"proxy_mode": "custom"})
 
-                # Invalid proxy_mode and invalid proxy_url schemes/formats rejected
                 for bad in (
                     {"proxy_mode": "socks5"},
                     {"proxy_mode": 123},
@@ -1012,7 +996,6 @@ class AppDBTests(unittest.TestCase):
                 self.assertEqual(arts[0]["artifact_id"], "a1")
                 self.assertEqual(arts[0]["continuity_json"], "")
 
-                # Persist new artifact with continuity_json
                 art2 = db.record_artifact(
                     "j1",
                     eid="101",
@@ -1026,7 +1009,6 @@ class AppDBTests(unittest.TestCase):
                 found2 = [a for a in db.list_artifacts(eid="101") if a["artifact_id"] == art2][0]
                 self.assertEqual(found2["continuity_json"], '{"gaps":[{"seq":1}]}')
 
-                # Default camera setting defaults to 'both' and strictly validates
                 self.assertEqual(db.get_setting("default_camera"), "both")
                 self.assertEqual(db.set_settings({"default_camera": "MAIN"})["default_camera"], "main")
                 self.assertEqual(db.set_settings({"default_camera": "secondary"})["default_camera"], "secondary")

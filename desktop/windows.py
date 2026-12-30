@@ -131,8 +131,6 @@ def apply_window_dark_titlebar(hwnd: int, dark: bool) -> bool:
     return False
 
 
-# ── Win32 Frameless DWM Chrome Helpers (Windows 10/11) ────────────────────
-
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
 WM_NCMOUSEMOVE = 0x00A0

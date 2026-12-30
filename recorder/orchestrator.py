@@ -367,7 +367,6 @@ class JobOrchestrator:
         except Exception as exc:
             self.log.warning("on_update callback failed: %s", redact_error(exc))
 
-    # ── Paths & startup recovery ──────────────────────────────────────────
 
     def output_dir(self) -> Path:
         raw = str(self.db.get_setting("output_dir") or "").strip()
@@ -385,7 +384,6 @@ class JobOrchestrator:
         self._emit_update({"event": "startup_recovery", **result})
         return result
 
-    # ── Schedule sync ─────────────────────────────────────────────────────
 
     def sync_schedule(self, *, enrich_public: bool = False, max_enrich: int = 6) -> dict[str, Any]:
         if self._shutting_down.is_set():
@@ -426,7 +424,6 @@ class JobOrchestrator:
         self._emit_update({"event": "schedule_synced", **summary})
         return summary
 
-    # ── Booking, manual add, cancellation ─────────────────────────────────
 
     def book_episode(
         self,
@@ -585,7 +582,6 @@ class JobOrchestrator:
             self._emit_update({"event": "cancelled", "job_id": job_id})
         return ok
 
-    # ── Read-only live monitoring views ───────────────────────────────────
 
     def active_watch_streams(self) -> list[ActiveJobView]:
         now_mono = time.monotonic()
@@ -618,7 +614,6 @@ class JobOrchestrator:
                 )
             return out
 
-    # ── Non-blocking scheduler tick ───────────────────────────────────────
 
     def tick(self, now: float | None = None) -> list[str]:
         now_ts = self._clock() if now is None else float(now)
@@ -718,7 +713,6 @@ class JobOrchestrator:
             with self._lock:
                 self._starting.discard(job_id)
 
-    # ── Core job execution & Live->VOD self-healing ───────────────────────
 
     def _find_prior_live_artifact(self, eid: str, camera: str) -> dict[str, Any] | None:
         artifacts = self.db.list_artifacts(eid=eid, active_only=True)
@@ -1095,7 +1089,6 @@ class JobOrchestrator:
                     summary="已取消",
                 )
 
-            # 1. Resolve actual camera name
             try:
                 resolved_cam = self._resolve_camera_for_job(eid, camera, mode)
             except LookupError:
@@ -1179,7 +1172,6 @@ class JobOrchestrator:
             if cancel_event.is_set():
                 return _cancelled_before_hls()
 
-            # 2. Resolve stream target URL
             try:
                 if mode == "live":
                     target = self.source.resolve_live(eid, resolved_cam)
@@ -1250,7 +1242,6 @@ class JobOrchestrator:
                     error=err_text,
                 )
 
-            # 3. Ensure series metadata is populated (best-effort)
             if not (episode.get("series") or episode.get("program_id")):
                 try:
                     pub = self.source.fetch_public_metadata(eid)
@@ -1279,11 +1270,9 @@ class JobOrchestrator:
                 str(episode.get("cast_name") or ""),
             )
 
-            # 4. Abort before launching HLS if cancelled or shutting down during startup window
             if cancel_event.is_set():
                 return _cancelled_before_hls()
 
-            # Prepare staging file & register live view
             out_dir = output_dir_ov if output_dir_ov is not None else self.output_dir()
             staging_root = (out_dir / STAGING_DIR_NAME) if output_dir_ov is not None else self.staging_dir()
             staging_root.mkdir(parents=True, exist_ok=True)
@@ -1444,13 +1433,11 @@ class JobOrchestrator:
                     summary="已取消",
                 )
 
-            # 5. Live bounds (best-effort)
             bounds_start_ts: float | None = None
             bounds_end_ts: float | None = None
             if mode == "live":
                 bounds_start_ts, bounds_end_ts = self._resolve_bounds(eid, hls_res)
 
-            # 6. Single-pass delivery & grading
             include_cam_suffix = len(self.db.list_jobs(eid=eid)) > 1 or camera != "main"
             suffix = _HEAL_SUFFIX if prior_live is not None else ""
             candidate_path = build_series_output_path(
@@ -1480,7 +1467,6 @@ class JobOrchestrator:
                 bounds_end_ts=bounds_end_ts,
             )
 
-            # 7. State machine & Live->VOD self-healing
             auto_vod_heal = bool(settings.get("auto_vod_heal", True))
             keep_live = bool(settings.get("keep_live_after_vod_heal", False))
 
@@ -1609,7 +1595,6 @@ class JobOrchestrator:
                         summary=verdict.summary,
                     )
 
-                # Live FAILED
                 if cancelled_now:
                     self.db.transition_job(job_id, ("RUNNING",), "CANCELLED", last_error="CANCELLED")
                     self.db.add_notice(
@@ -1677,7 +1662,6 @@ class JobOrchestrator:
                     error=delivery.error or verdict.summary,
                 )
 
-            # mode == "vod" and prior_live is None
             if prior_live is None:
                 if verdict.grade in ("COMPLETE", "USABLE"):
                     art_id = self._record_delivery_artifact(
@@ -1732,7 +1716,6 @@ class JobOrchestrator:
                     title=title,
                 )
 
-            # mode == "vod" and prior_live exists (Live -> VOD self-healing)
             if verdict.grade == "FAILED" or not delivery.ok or delivery.file_path is None:
                 return self._schedule_heal_retry(
                     job,
@@ -2051,7 +2034,6 @@ class JobOrchestrator:
             if claimed:
                 self._emit_update({"event": "finished", "job_id": job_id})
 
-    # ── Graceful shutdown ─────────────────────────────────────────────────
 
     def request_stop(self) -> None:
         """Signal shutdown and cancel active recordings without blocking."""

@@ -336,7 +336,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(canonical.is_file())
         self.assertEqual(canonical.read_bytes(), b"live-usable-bytes")
 
-        # Retry #1: ARCHIVE_NOT_READY -> HEALING_WAIT with incremented retries
         vod_retry_1 = orch.run_job(job["job_id"])
         self.assertEqual(vod_retry_1.final_state, "HEALING_WAIT")
         self.assertEqual(vod_retry_1.error, "ARCHIVE_NOT_READY")
@@ -344,7 +343,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(job_mid["retries"], 1)
         self.assertAlmostEqual(job_mid["next_retry_at"], self.clock() + HEAL_RETRY_DELAYS_S[0])
 
-        # Retry #2: VOD COMPLETE & same quality -> recycles old live, promotes VOD to canonical name
         vod_final = orch.run_job(job["job_id"])
         self.assertEqual(vod_final.final_state, "DONE")
         self.assertEqual(vod_final.grade, "COMPLETE")
@@ -586,7 +584,6 @@ class OrchestratorTests(unittest.TestCase):
             url="https://cdn.example/live/6001-sub.m3u8", mode="live", episode_id="6001", camera="sub"
         )
 
-        # Part A: max_concurrent=2 -> both cameras record independently
         self.db.set_settings({"max_concurrent": 2})
 
         def fast_hls(url, staging_path, cfg, **kwargs):
@@ -624,14 +621,12 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(any("主机位" in n for n in names))
         self.assertTrue(any("副机位" in n for n in names))
 
-        # Part B: single-camera episode booking secondary fails cleanly with NO_CAMERA
         single_sec = orch.book_episode("6002", cameras=("secondary",), mode="live")[0]
         no_cam_out = orch.run_job(single_sec["job_id"])
         self.assertEqual(no_cam_out.final_state, "FAILED")
         self.assertEqual(no_cam_out.error, "NO_CAMERA")
         self.assertTrue(any("未提供副机位" in n["body"] for n in self.db.list_notices()))
 
-        # Part C: max_concurrent=1 -> adding secondary does NOT disturb running main
         self.db.set_settings({"max_concurrent": 1})
         started_ev = threading.Event()
         release_ev = threading.Event()
@@ -697,7 +692,6 @@ class OrchestratorTests(unittest.TestCase):
             url="https://cdn.example/live/7001.m3u8", mode="live", episode_id="7001", camera="main"
         )
 
-        # Startup recovery with crashed RUNNING job
         crashed = self.db.upsert_job("7002", camera="main", mode="live", state="RUNNING", auto_replay=True)
         staging = self.out_dir / STAGING_DIR_NAME
         staging.mkdir(parents=True, exist_ok=True)
@@ -820,7 +814,6 @@ class OrchestratorTests(unittest.TestCase):
         staging_leftover = self.out_dir / STAGING_DIR_NAME / f"{job['job_id']}.ts"
         self.assertFalse(staging_leftover.exists())
 
-        # Can re-book cleanly after FAILED
         rebooked = orch.book_episode("9001", cameras=("main",), mode="live")
         self.assertEqual(len(rebooked), 1)
         self.assertEqual(rebooked[0]["state"], "BOOKED")
@@ -933,7 +926,6 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(partial_vod, [])
 
     def test_vod_continuity_guard_and_single_field_probe_backfill(self) -> None:
-        # Part A: Incomplete VOD (NO_ENDLIST / more gaps) must NOT replace better prior_live
         start_ts = 1_750_100_000
         self.db.upsert_episodes([
             EpisodeMeta(
@@ -1009,7 +1001,6 @@ class OrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(len(self.db.list_artifacts(eid="9201", active_only=True)), 2)
 
-        # Part B: prior_live missing only bitrate_bps triggers probe_fn backfill
         self.db.upsert_episodes([
             EpisodeMeta(
                 eid="9202",
@@ -1322,7 +1313,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(self.db.get_job(job1["job_id"])["state"], "CANCELLED")
         self.assertEqual(hls_calls, [])
 
-        # Case 2: cancel happens inside resolve_archive right before ARCHIVE_NOT_READY
         orig_resolve_archive = self.source.resolve_archive
         orch2_ref: list[JobOrchestrator] = []
 
@@ -1426,7 +1416,6 @@ class OrchestratorTests(unittest.TestCase):
                     segments_written=5,
                     segments_missing=0,
                 )
-            # Run 2: staging + resume sidecar MUST still exist before HLS runs!
             self.assertTrue(sp.is_file())
             self.assertEqual(sp.read_bytes(), b"partial-vod-bytes")
             self.assertIsNotNone(rp)
@@ -1457,7 +1446,6 @@ class OrchestratorTests(unittest.TestCase):
         orch = self._make_orch(hls_runner=fake_vod_hls, deliver_fn=spy_deliver)
         job = orch.book_episode("9801", cameras=("main",), mode="vod")[0]
 
-        # Run 1: cancelled VOD skips deliver_recording and preserves staging + resume checkpoint
         out1 = orch.run_job(job["job_id"])
         self.assertEqual(out1.final_state, "CANCELLED")
         self.assertEqual(deliver_calls, [])
@@ -1525,17 +1513,14 @@ class OrchestratorTests(unittest.TestCase):
             deliver_fn=_make_deliver_fn([_make_metrics()]),
         )
 
-        # 1. Known single-camera: dual request silently converges to main only, zero notices
         jobs_single = orch.book_episode("9901", cameras=("main", "secondary"), mode="live")
         self.assertEqual([j["camera"] for j in jobs_single], ["main"])
         self.assertEqual(self.db.list_jobs(eid="9901"), jobs_single)
         self.assertEqual(self.db.list_notices(), [])
 
-        # 1b. Explicit secondary-only request is respected (not silently dropped)
         jobs_explicit_sec = orch.book_episode("9901", cameras=("secondary",), mode="live")
         self.assertEqual([j["camera"] for j in jobs_explicit_sec], ["secondary"])
 
-        # 2. Unknown cameras at booking time: both jobs created; runtime NO_CAMERA fails & notifies
         jobs_unknown = orch.book_episode("9902", cameras=("main", "secondary"), mode="live")
         self.assertEqual({j["camera"] for j in jobs_unknown}, {"main", "secondary"})
         sec_job = [j for j in jobs_unknown if j["camera"] == "secondary"][0]
@@ -1547,12 +1532,10 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIn("副机位不可用", notices[0]["title"])
         self.assertIn("本场未提供副机位", notices[0]["body"])
 
-        # 3. retry_job & dismiss_job lifecycle transitions
         retried = orch.retry_job(sec_job["job_id"])
         self.assertEqual(retried["state"], "BOOKED")
         self.assertEqual(retried["last_error"], "")
         self.assertEqual(retried["retries"], 0)
-        # Re-fail then dismiss -> CANCELLED
         orch.run_job(sec_job["job_id"])
         self.assertTrue(orch.dismiss_job(sec_job["job_id"]))
         self.assertEqual(self.db.get_job(sec_job["job_id"])["state"], "CANCELLED")
@@ -1635,12 +1618,10 @@ class OrchestratorTests(unittest.TestCase):
         from collections import deque
         from recorder.orchestrator import _compute_live_speed_bps
 
-        # 1. Speed window decays to 0 after stall (> 5s without updates)
         samples: deque[tuple[float, int]] = deque([(10.0, 1_000_000), (12.0, 3_000_000)])
         self.assertAlmostEqual(_compute_live_speed_bps(samples, 13.0), 1_000_000.0)
         self.assertEqual(_compute_live_speed_bps(samples, 18.0), 0.0)
 
-        # 2. Truncated VOD (1799s + 1s gap, ENDLIST cleanly) must NOT replace 3595s live (5s gap)
         start_ts = 1_750_220_000
         self.db.upsert_episodes([
             EpisodeMeta(
@@ -1789,13 +1770,11 @@ class OrchestratorTests(unittest.TestCase):
             deliver_fn=_make_deliver_fn([_make_metrics(duration_s=120.0)]),
         )
 
-        # 1. Refuses booking mode='live' on ended episode & any booking on cancelled episode
         with self.assertRaisesRegex(RuntimeError, "EPISODE_LIVE_ENDED"):
             orch.book_episode("9910", cameras=("main",), mode="live")
         with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
             orch.book_episode("9911", cameras=("main",), mode="live")
 
-        # 1b. add_episode_by_ref(mode="vod") enforces unavailable/gold_required guards while allowing converting
         ep_unavail = EpisodeMeta(
             eid="9915",
             gid=episode_gid("9915"),
@@ -1836,14 +1815,12 @@ class OrchestratorTests(unittest.TestCase):
         # Cancel the converting VOD job before testing tick() on cancelled/planning episodes
         self.assertTrue(orch.cancel_job(conv_added["jobs"][0]["job_id"]))
 
-        # 2. tick() auto-cancels pre-existing booked jobs for cancelled episodes and ignores PLANNING episodes without start_ts
         j_cancel = self.db.upsert_job("9911", camera="main", mode="live", state="BOOKED")
         j_plan = self.db.upsert_job("9912", camera="main", mode="live", state="BOOKED")
         self.assertEqual(orch.tick(now=float(now_ts)), [])
         self.assertEqual(self.db.get_job(j_cancel["job_id"])["state"], "CANCELLED")
         self.assertEqual(self.db.get_job(j_plan["job_id"])["state"], "BOOKED")
 
-        # 3. _resolve_camera_for_job when list_live_cameras == [] must NOT falsely raise NO_CAMERA
         self.source.live_cameras["9913"] = []
         j_live_empty = self.db.upsert_job("9913", camera="secondary", mode="live", state="BOOKED")
         res_empty = orch.run_job(j_live_empty["job_id"])
@@ -1858,7 +1835,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(res_ended.final_state, "FAILED")
         self.assertEqual(self.db.get_job(j_live_ended["job_id"])["last_error"], "EPISODE_LIVE_ENDED")
 
-        # 4. Standalone VOD hitting ARCHIVE_UNAVAILABLE fails immediately (0 retries, no HEALING_WAIT)
         self.source.archive_cameras["9910"] = ["main"]
         self.source.archive_targets[("9910", "main")] = RuntimeError("ARCHIVE_UNAVAILABLE")
         j_vod_unavail = self.db.upsert_job("9910", camera="main", mode="vod", state="BOOKED", auto_replay=True)
@@ -1868,7 +1844,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(row_vod["last_error"], "ARCHIVE_UNAVAILABLE")
         self.assertEqual(row_vod["retries"], 0)
 
-        # 5. Live->VOD healing hitting ARCHIVE_MEMBERSHIP_REQUIRED keeps live artifact & settles DONE immediately
         self.source.live_cameras["9914"] = ["main"]
         self.source.live_targets[("9914", "main")] = StreamTarget(
             url="https://cdn.example/live/9914.m3u8", mode="live", episode_id="9914", camera="main"

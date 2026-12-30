@@ -1406,7 +1406,6 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
                 idle_since = None
                 continue
 
-            # 1. Check same-run attempt rollover (a000 -> a001)
             attempts = _safe_attempt_dirs(cur_media, cur_run)
             newer_att: str | None = None
             for att_dir in attempts:
@@ -1425,7 +1424,6 @@ class _WatchRequestHandler(BaseHTTPRequestHandler):
                 idle_since = None
                 continue
 
-            # 2. Check cross-run reconnect rollover (same stream_id switched to a new active run_dir)
             cur_stream = owner.get_stream(sid)
             if cur_stream is not None:
                 next_run = _safe_run_dir(cur_stream.media_root, cur_stream.run_dir)
