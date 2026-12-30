@@ -1,6 +1,6 @@
 # 录制、完整性与恢复（V2）
 
-本项目使用单核 V2 架构，统一将预约、任务、录制历史与设置保存在便携目录 **`.natslive-data/app.sqlite`**（schema v2）中，成品按三层系列识别直接交付至 **`<输出目录>/<系列名>/`**（未自定义时默认为项目根目录下的 `recordings/`）。
+本项目使用单核 V2 架构，统一将预约、任务、录制历史与设置保存在便携目录 **`.natslive-data/app.sqlite`**（schema v3）中，成品按三层系列识别直接交付至 **`<输出目录>/<系列名>/`**（未自定义时默认为程序根目录下的 `recordings/`）。
 
 ## 运行环境与凭据安全
 
@@ -50,7 +50,7 @@ python -B -O -m unittest discover -s tests -v
 
 ## GraphQL 查询格式兼容性（2026-12-25 更新）
 
-### 官方客户端查询白名单
+### 服务端查询白名单
 
 自 2026-12-25 起，服务端启用了基于精确查询字符串的白名单校验。任何改写字段、参数或空白符的自定义查询都会返回：
 
@@ -58,7 +58,7 @@ python -B -O -m unittest discover -s tests -v
 {"errors": [{"message": "Operation is not allowed"}]}
 ```
 
-本项目的 `recorder/api.py` 已内置官方 Android 客户端（v26.12.5）逐字提取的白名单查询，并按职责组合使用：
+本项目的 `recorder/api.py` 内置了一组与服务端白名单匹配的固定查询字符串，并按职责组合使用：
 
 - **排期与过往回放刷新（`fetch_schedule`）**：
   1. `TopPage`：获取首页正在直播（含 `liveStreamings` 机位）、即将开播、转换中/免费回放，以及官方分类列表（`categories`）；
@@ -79,4 +79,4 @@ GraphQL 400 (operation rejected): message='Operation is not allowed',
 ```
 
 - `query_hash`：查询内容的 SHA256 前 16 位，用于追踪问题查询
-- 若官方客户端更新导致查询白名单变化，需从新版官方 APK 重新提取逐字查询字符串
+- 若上游接口升级导致查询白名单变更，可运行 `python -B scripts/check_live_contract.py` 复核接口契约状态，并在 Issue 中附上脱敏后的 `operationName` 与 `query_hash` 诊断日志

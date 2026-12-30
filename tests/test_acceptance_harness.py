@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import ast
 import json
+import marshal
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -281,6 +283,51 @@ class TestAcceptanceHarnessContract(unittest.TestCase):
         self.assertEqual(len(live), 1)
         self.assertEqual(live[0].status, "SKIP")
         self.assertIn("1.5x DPR", live[0].summary)
+
+    def test_portable_bundle_privacy_gate_catches_leaks_and_passes_clean_bundle(self) -> None:
+        from scripts import build_portable as bp
+
+        with tempfile.TemporaryDirectory(prefix="natslive_portable_gate_") as td:
+            bundle = Path(td) / "NATSLIVE"
+            (bundle / "_internal").mkdir(parents=True, exist_ok=True)
+            (bundle / "NATSLIVE.exe").write_bytes(b"MZclean")
+            (bundle / "README.md").write_text("Clean documentation only.\n", encoding="utf-8")
+
+            fake_repo = Path(td) / "my_secret_repo_path"
+            fake_home = Path(td) / "Users" / "alice_secret_user"
+
+            clean = bp.scan_bundle_for_host_leaks(
+                bundle,
+                username="alice_secret_user",
+                hostname="WORKSTATION-XYZ9",
+                repo_root=fake_repo,
+                home_dir=fake_home,
+            )
+            self.assertEqual(clean, [])
+
+            (bundle / ".natslive-data").mkdir()
+            (bundle / ".natslive-data" / "auth.json").write_text("{}", encoding="utf-8")
+            (bundle / "_internal" / "leak.txt").write_bytes(
+                b"user=alice_secret_user " + "WORKSTATION-XYZ9".encode("utf-16le")
+            )
+            bad_code = compile("x = 1\n", str(fake_repo / "mod.py"), "exec")
+            with zipfile.ZipFile(bundle / "_internal" / "base_library.zip", "w") as zf:
+                zf.writestr("mod.pyc", b"\x00" * 16 + marshal.dumps(bad_code))
+
+            hits = bp.scan_bundle_for_host_leaks(
+                bundle,
+                username="alice_secret_user",
+                hostname="WORKSTATION-XYZ9",
+                repo_root=fake_repo,
+                home_dir=fake_home,
+            )
+            joined = "\n".join(hits)
+            self.assertIn("forbidden private directory", joined)
+            self.assertIn("host_username", joined)
+            self.assertIn("host_name", joined)
+            self.assertIn("local_repo_path", joined)
+            self.assertNotIn("alice_secret_user", joined)
+            self.assertNotIn("WORKSTATION-XYZ9", joined)
 
 
 if __name__ == "__main__":

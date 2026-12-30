@@ -178,7 +178,7 @@ python -B .\NATSLIVE.pyw --preview
 <details>
 <summary>5. 刷新节目表时出现 GraphQL 400（Operation is not allowed）怎么办？</summary>
 
-服务端启用了精确查询白名单，官方客户端大版本更新后可能变更查询语句。日志中会记录脱敏的 `operationName` 与 `query_hash`，详见 [docs/RELIABILITY.md](docs/RELIABILITY.md) 的白名单排查章节并提交 Issue。
+服务端启用了精确查询白名单，上游接口升级后可能变更允许的查询格式。日志中会记录脱敏的 `operationName` 与 `query_hash`，详见 [docs/RELIABILITY.md](docs/RELIABILITY.md) 的白名单排查章节并提交 Issue。
 
 </details>
 

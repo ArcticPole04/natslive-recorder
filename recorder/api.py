@@ -466,14 +466,9 @@ class SourceClient:
     LIVE_REST_FIELDS = "episode[__default__,live_streamings[__default__,variants]]"
     PROGRAM_FALLBACK_TTL_S = PROGRAM_FALLBACK_TTL_S
 
-    # Official client query strings (extracted from NATSLIVE v26.12.5 APK)
-    # CRITICAL: Server uses strict query allowlist since 2026-12-25.
-    # Queries must match EXACTLY (character-for-character) to be accepted.
-    # Do NOT modify these strings without re-extracting from latest APK.
-
-    # Official TopPage query - returns schedule data (fixed query, not parameterized)
-    # Note: first: values are fixed (4, 2, 4, 4 as in official client)
-    # We extract relevant fields client-side rather than customizing the query.
+    # Server-allowlisted GraphQL query strings (strict character-for-character match since 2026-12-25).
+    # Do NOT alter fields, arguments, or whitespace unless updating to a newly accepted query contract.
+    # TopPage uses fixed first: counts (4, 2, 4, 4); relevant fields are filtered client-side.
     TOPPAGE_QUERY = (
         "query TopPage { viewer { __typename ...userFields } cart { __typename ... on SpecialShopOrder { __typename ...specialShopOrderFields } } shopCart { __typename ...shopCartFields } banners(placement: TOP) { __typename ...bannerFields } categories(orderBy: { orderDirection: ASC categoryOrderField: SORT_NO } ) { edges { node { __typename ...categoryFields } } } onAirEpisodes: episodes(liveStatus: ON_AIR, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields previewStreamingUrl } } } } scheduledEpisodes: episodes(liveStatus: SCHEDULED, orderBy: { orderDirection: ASC episodeOrderField: STARTS_AT } , first: 2) { edges { node { __typename ...episodeFields guests: episodeGuests { __typename ...episodeGuestFields } teachers { __typename ...teacherFields } program { __typename ...programFields } } } } convertingArchiveEpisodes: episodes(archiveKind: CONVERTING, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } } } freeArchiveEpisodes: episodes(archiveKind: FREE, liveStatus: ENDED, orderBy: { orderDirection: DESC episodeOrderField: STARTED_AT } , first: 4) { edges { node { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } liveStreamings { __typename ...liveStreamingFields } } } } liveCafeLotteries(lotteryKind: NORMAL, lotteryStatus: OPEN, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } ) { edges { node { id lotteryUniqueId url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } liveCafeEvent { __typename ...liveCafeEventFields } } } } closedLiveCafeLotteries: liveCafeLotteries(lotteryKind: NORMAL, lotteryStatus: CLOSED, orderBy: { orderDirection: DESC liveCafeLotteryOrderField: STARTS_AT } , first: 15) { edges { node { id lotteryUniqueId url viewerHasEntry startsAt endsAt episode { __typename ...episodeFields teachers { __typename ...teacherFields } program { __typename ...programFields } } liveCafeEvent { __typename ...liveCafeEventFields } } } } }  fragment userFields on User { id name iconImageUrl(geometry: {  } , format: JPG) gold platinum identityProviders firebaseUid useFirebaseAuthentication messageToken }  fragment specialShopOrderFields on SpecialShopOrder { id totalPrice totalQuantity subtotalPrice postage }  fragment shopCartFields on ShopCart { cartUrl totalPrice totalQuantity subtotalPrice postage }  fragment bannerFields on Banner { id urlForIos urlForAndroid publishAt expireAt placement requireLoginSession imageUrl(geometry: { width: 800 } , format: JPG) }  fragment categoryFields on Category { id name sortNo }  fragment episodeFields on Episode { id part title description coverImageUrl(geometry: {  } , format: JPG) digestAnimationUrl liveStatus startsAt endsAt startedAt endedAt promotionalText isCancelled isSpecialLive orientation hasArchive viewerHasSubscribed requiresGoldSubscription }  fragment teacherFields on Teacher { id name introduction iconImageUrl(geometry: {  } , format: JPG) }  fragment programFields on Program { id title description coverImageUrl(geometry: { width: 1280 } , format: JPG) }  fragment liveStreamingFields on LiveStreaming { id streamingType streamingUrl }  fragment episodeGuestFields on EpisodeGuest { id name }  fragment liveCafeEventFields on LiveCafeEvent { name enableDepositPayment }"
     )
@@ -1111,13 +1106,13 @@ class SourceClient:
         scheduled_limit: int = 100,
         ended_limit: int = 120,
     ) -> tuple[list[EpisodeMeta], dict]:
-        """Fetch ON_AIR, SCHEDULED, and ENDED episodes using official allowlisted queries.
+        """Fetch ON_AIR, SCHEDULED, and ENDED episodes using server-allowlisted queries.
 
         Starts with `TopPage` (preserving `liveStreamings` cameras for on-air
         episodes and discovering category IDs), then enriches best-effort with
         paginated `ScheduledEpisodes`, `FavoriteEpisodeList`, and per-category
         `Category` archive queries while staying 100% character-for-character
-        compliant with the NATSLIVE v26.12.5 APK allowlist.
+        compliant with the server GraphQL query allowlist.
         """
         on_air_lim = max(0, int(on_air_limit))
         scheduled_lim = max(0, int(scheduled_limit))

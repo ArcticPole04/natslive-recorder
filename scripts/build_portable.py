@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import marshal
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -121,6 +123,178 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_FORBIDDEN_BUNDLE_DIRS: frozenset[str] = frozenset(
+    {".natslive-data", ".natslive_staging", "private_inputs", "recordings"}
+)
+_FORBIDDEN_BUNDLE_NAMES: frozenset[str] = frozenset(
+    {"auth.json", "app.sqlite", "desktop.lock", ".env"}
+)
+_FORBIDDEN_BUNDLE_SUFFIXES: frozenset[str] = frozenset(
+    {".sqlite", ".sqlite-wal", ".sqlite-shm", ".log", ".key", ".pem", ".p12"}
+)
+_GENERIC_USERNAMES: frozenset[str] = frozenset({"root", "user", "test", "admin", "runner"})
+
+
+def _build_host_leak_needles(
+    *,
+    username: str | None = None,
+    hostname: str | None = None,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> list[tuple[str, str]]:
+    """Return labeled lowercase host-identifying strings that must never appear in release bundles."""
+    raw_user = (
+        username
+        if username is not None
+        else (os.environ.get("USERNAME") or os.environ.get("USER") or "")
+    ).strip()
+    raw_host = (hostname if hostname is not None else socket.gethostname()).strip()
+    root_path = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    home_path = (home_dir if home_dir is not None else Path.home()).resolve()
+
+    needles: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, value: str) -> None:
+        low = value.strip().lower()
+        if len(low) < 4 or low in seen:
+            return
+        seen.add(low)
+        needles.append((label, low))
+
+    if raw_user and raw_user.lower() not in _GENERIC_USERNAMES:
+        _add("host_username", raw_user)
+    if raw_host:
+        _add("host_name", raw_host)
+    for label, path_obj in (("local_repo_path", root_path), ("local_home_path", home_path)):
+        _add(label, str(path_obj))
+        _add(label, path_obj.as_posix())
+    return needles
+
+
+def _scan_code_object(
+    co: object,
+    origin: str,
+    needles: list[tuple[str, str]],
+    findings: list[str],
+) -> None:
+    fn = str(getattr(co, "co_filename", "") or "").lower()
+    if fn:
+        for label, needle in needles:
+            if needle in fn:
+                findings.append(f"{origin}:co_filename leaked {label}")
+    for const in getattr(co, "co_consts", ()):
+        if hasattr(const, "co_filename"):
+            _scan_code_object(const, origin, needles, findings)
+        elif isinstance(const, str):
+            low = const.lower()
+            for label, needle in needles:
+                if needle in low:
+                    findings.append(f"{origin}:co_const leaked {label}")
+
+
+def scan_bundle_for_host_leaks(
+    bundle_dir: Path,
+    *,
+    username: str | None = None,
+    hostname: str | None = None,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> list[str]:
+    """Audit a portable bundle for private files, host usernames, hostnames, and local build paths.
+
+    Returns a list of secret-free violation descriptions (empty list means clean).
+    """
+    bundle_dir = bundle_dir.resolve()
+    needles = _build_host_leak_needles(
+        username=username,
+        hostname=hostname,
+        repo_root=repo_root,
+        home_dir=home_dir,
+    )
+    byte_needles: list[tuple[str, bytes, bytes]] = [
+        (label, needle.encode("utf-8"), needle.encode("utf-16le")) for label, needle in needles
+    ]
+    findings: list[str] = []
+
+    for path in sorted(bundle_dir.rglob("*")):
+        rel = path.relative_to(bundle_dir)
+        rel_posix = rel.as_posix()
+        parts_low = [p.lower() for p in rel.parts]
+        if any(p in _FORBIDDEN_BUNDLE_DIRS for p in parts_low):
+            findings.append(f"{rel_posix}: forbidden private directory")
+            continue
+        if not path.is_file():
+            continue
+        name_low = path.name.lower()
+        if (
+            name_low in _FORBIDDEN_BUNDLE_NAMES
+            or path.suffix.lower() in _FORBIDDEN_BUNDLE_SUFFIXES
+            or name_low.startswith(("auth_state", "cookies"))
+        ):
+            findings.append(f"{rel_posix}: forbidden private/runtime file")
+            continue
+
+        for label, needle in needles:
+            if needle in rel_posix.lower():
+                findings.append(f"{rel_posix}: path leaked {label}")
+
+        raw = path.read_bytes()
+        raw_low = raw.lower()
+        for label, utf8_b, utf16_b in byte_needles:
+            if utf8_b in raw_low or utf16_b in raw_low:
+                findings.append(f"{rel_posix}: binary/text content leaked {label}")
+
+    base_lib = bundle_dir / "_internal" / "base_library.zip"
+    if base_lib.is_file():
+        with zipfile.ZipFile(base_lib) as zf:
+            for member in zf.namelist():
+                if not member.endswith(".pyc"):
+                    continue
+                payload = zf.read(member)
+                if len(payload) <= 16:
+                    continue
+                try:
+                    co = marshal.loads(payload[16:])
+                except Exception:
+                    continue
+                _scan_code_object(co, f"base_library.zip:{member}", needles, findings)
+
+    exe = bundle_dir / "NATSLIVE.exe"
+    if exe.is_file():
+        try:
+            from PyInstaller.archive.readers import CArchiveReader
+        except Exception:
+            CArchiveReader = None  # type: ignore[assignment]
+        if CArchiveReader is not None:
+            try:
+                carch = CArchiveReader(str(exe))
+            except Exception:
+                carch = None
+            if carch is not None:
+                for entry_name, entry in carch.toc.items():
+                    typ = entry[-1]
+                    if typ in ("s", b"s"):
+                        try:
+                            co = marshal.loads(carch.extract(entry_name))
+                        except Exception:
+                            continue
+                        _scan_code_object(co, f"NATSLIVE.exe:{entry_name}", needles, findings)
+                    elif typ in ("z", b"z"):
+                        try:
+                            pyz = carch.open_embedded_archive(entry_name)
+                        except Exception:
+                            continue
+                        for mod_name in pyz.toc:
+                            try:
+                                co = marshal.loads(pyz.extract(mod_name))
+                            except Exception:
+                                continue
+                            _scan_code_object(co, f"PYZ:{mod_name}", needles, findings)
+
+    return findings
+
+
 def _verify_bundle(bundle_dir: Path, *, run_smoke: bool) -> None:
     exe = bundle_dir / "NATSLIVE.exe"
     if not exe.is_file():
@@ -130,6 +304,10 @@ def _verify_bundle(bundle_dir: Path, *, run_smoke: bool) -> None:
         cand = internal / rel
         if not cand.is_file():
             raise RuntimeError(f"Bundled asset missing: {cand}")
+    leaks = scan_bundle_for_host_leaks(bundle_dir)
+    if leaks:
+        preview = "; ".join(leaks[:10])
+        raise RuntimeError(f"Host privacy / secret leak gate failed ({len(leaks)} hit(s)): {preview}")
     if not run_smoke:
         return
     env = dict(os.environ)

@@ -39,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Consolidated all runtime state into a single portable SQLite database (`.natslive-data/app.sqlite`, schema v2 with atomic v1→v2 migration adding `artifacts.continuity_json`) and DACL-hardened `.natslive-data/auth.json`.
 - Enforced strict L0–L5 unidirectional layer boundaries (`recorder/*` never imports `desktop/*`; `desktop/services.py` is the sole `recorder.*` bridge) via AST static checks in `tests/test_architecture_boundaries.py`.
 - Added thin V2 CLI (`recorder/cli.py` + `recorder/commands.py`) covering `record`, `status`, `doctor` (`--read-only`, `--bundle`), `auth status|import`, and non-destructive `migrate-v1`.
-- Adopted official Android client allowlisted GraphQL queries (`TopPage`, `ScheduledEpisodes`, `FavoriteEpisodeList`, `Category`, `EpisodeDetail`, `ArchiveDetail`) with structured `query_hash` diagnostics for HTTP 400 allowlist rejections.
+- Adopted server-allowlisted GraphQL queries (`TopPage`, `ScheduledEpisodes`, `FavoriteEpisodeList`, `Category`, `EpisodeDetail`, `ArchiveDetail`) with structured `query_hash` diagnostics for HTTP 400 allowlist rejections.
 
 ### Desktop UI & Experience
 - Built a pure `PySide6-Essentials` Fluent 3 desktop UI with light/dark Design Tokens, native Win32 DWM frameless chrome (`desktop/chrome.py` + `desktop/windows.py`) across the main window and all 8 dialogs, zero dialog corner artifacts, and 150% DPI zero-drift geometry persistence across maximize/restore/relaunch.
