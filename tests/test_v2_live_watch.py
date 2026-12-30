@@ -478,6 +478,34 @@ class V2LiveWatchBridgeTests(unittest.TestCase):
         self.assertEqual(st, 404)
         self.assertEqual(body, b"Invalid Segment")
 
+    def test_v2_bounded_segment_index_evicts_old_and_keeps_monotonic_urls(self) -> None:
+        segs = [_make_ts_packet(0x10 + i) * 4 for i in range(5)]
+        self.staging_file.write_bytes(b"".join(segs))
+        seg_index = LiveSegmentIndex(max_segments=3)
+        offset = 0
+        for i, payload in enumerate(segs):
+            seg_index.append(WrittenSegment(seq=10 + i, byte_offset=offset, byte_len=len(payload), duration=2.0))
+            offset += len(payload)
+
+        sid = stream_slug("18351")
+        srv = self._start_server(lambda: [self._make_v2_stream(seg_index, stream_id=sid, run_token="tok2")])
+        run_gen = _staging_run_gen(self.staging_file.resolve(), run_token="tok2", segment_index=seg_index)
+
+        st_pl, _, pl_body = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/live.m3u8")
+        self.assertEqual(st_pl, 200)
+        pl_text = pl_body.decode("utf-8")
+        self.assertIn("#EXT-X-MEDIA-SEQUENCE:2", pl_text)
+        self.assertNotIn("#EXT-X-PLAYLIST-TYPE:EVENT", pl_text)
+        self.assertIn(f"seg/{run_gen}/v2/2.ts", pl_text)
+        self.assertIn(f"seg/{run_gen}/v2/4.ts", pl_text)
+        self.assertNotIn(f"seg/{run_gen}/v2/0.ts", pl_text)
+
+        st_evicted, _, _ = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/seg/{run_gen}/v2/0.ts")
+        self.assertEqual(st_evicted, 404)
+        st_active, _, active_bytes = _http_raw(srv.port, f"/{srv.token}/streams/{sid}/seg/{run_gen}/v2/4.ts")
+        self.assertEqual(st_active, 200)
+        self.assertEqual(active_bytes, segs[4])
+
 
 if __name__ == "__main__":
     unittest.main()

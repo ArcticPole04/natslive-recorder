@@ -1,22 +1,150 @@
 """Single-pass lossless FFmpeg delivery, fast media probe, grading, and VOD quality guard."""
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import math
 import os
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 from urllib.parse import urlsplit
 
 from .naming import unique_name
 from .util import redact_error
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_REAL_SUBPROCESS_RUN = subprocess.run
+_WIN_JOB_LOCK = threading.Lock()
+_WIN_JOB_HANDLE: int | None = None
+_WIN_JOB_INIT_DONE = False
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class _WinJobBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _WinIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _WinJobExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _WinJobBasicLimitInfo),
+        ("IoInfo", _WinIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _get_windows_kill_on_close_job() -> int | None:
+    """Create and cache a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+    global _WIN_JOB_HANDLE, _WIN_JOB_INIT_DONE
+    if os.name != "nt":
+        return None
+    if _WIN_JOB_INIT_DONE:
+        return _WIN_JOB_HANDLE
+    with _WIN_JOB_LOCK:
+        if _WIN_JOB_INIT_DONE:
+            return _WIN_JOB_HANDLE
+        _WIN_JOB_INIT_DONE = True
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            kernel32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            kernel32.SetInformationJobObject.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = _WinJobExtendedLimitInfo()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                job,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                kernel32.CloseHandle(job)
+                return None
+            _WIN_JOB_HANDLE = int(job)
+            return _WIN_JOB_HANDLE
+        except Exception:
+            return None
+
+
+def _assign_process_to_kill_on_close_job(proc: subprocess.Popen[Any]) -> bool:
+    """Best-effort bind a Windows child process to the kill-on-close Job Object."""
+    if os.name != "nt":
+        return False
+    job = _get_windows_kill_on_close_job()
+    if not job:
+        return False
+    proc_handle = getattr(proc, "_handle", None)
+    if proc_handle is None:
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        return bool(kernel32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc_handle))))
+    except Exception:
+        return False
+
+
+def _run_subprocess(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """Run FFmpeg/FFprobe bound to a kill-on-close Windows Job Object to prevent orphan children."""
+    if subprocess.run is not _REAL_SUBPROCESS_RUN or os.name != "nt":
+        return subprocess.run(cmd, **kwargs)
+    timeout = kwargs.pop("timeout", None)
+    kwargs.pop("check", None)
+    if kwargs.pop("capture_output", False):
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    proc = subprocess.Popen(cmd, **kwargs)
+    _assign_process_to_kill_on_close_job(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 _MAX_REASONABLE_FPS = 240.0
 _COPY_CHUNK_BYTES = 1024 * 1024
 _MAX_PERSISTED_GAPS = 64
@@ -707,7 +835,7 @@ def probe_media(
         str(media_path),
     ]
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess(
             cmd,
             capture_output=True,
             text=True,
@@ -969,7 +1097,7 @@ def deliver_recording(
     remux_ok = False
     mp4_metrics = MediaMetrics()
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess(
             cmd,
             capture_output=True,
             text=True,
@@ -1000,7 +1128,7 @@ def deliver_recording(
             ]
             try:
                 with part_path.open("wb") as fh:
-                    pipe_proc = subprocess.run(
+                    pipe_proc = _run_subprocess(
                         pipe_cmd,
                         stdout=fh,
                         stderr=subprocess.PIPE,

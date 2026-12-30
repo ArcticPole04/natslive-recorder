@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import urllib.request
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -172,16 +173,29 @@ class WrittenSegment:
 
 
 class LiveSegmentIndex:
-    """Thread-safe in-memory index of written segments for live consumers."""
+    """Thread-safe bounded in-memory index of written segments for live consumers."""
 
-    def __init__(self) -> None:
+    DEFAULT_MAX_SEGMENTS = 4096
+
+    def __init__(self, *, max_segments: int = DEFAULT_MAX_SEGMENTS) -> None:
+        cap = max(1, int(max_segments))
         self._lock = threading.Lock()
-        self._segments: list[WrittenSegment] = []
+        self._max_segments = cap
+        self._segments: deque[WrittenSegment] = deque()
+        self._base_index = 0
         self._ended = False
         self._target_duration_s: float | None = None
 
+    @property
+    def base_index(self) -> int:
+        with self._lock:
+            return self._base_index
+
     def append(self, seg: WrittenSegment) -> None:
         with self._lock:
+            if len(self._segments) >= self._max_segments:
+                self._segments.popleft()
+                self._base_index += 1
             self._segments.append(seg)
 
     def set_target_duration(self, target_duration_s: float | None) -> None:
@@ -195,6 +209,10 @@ class LiveSegmentIndex:
     def snapshot(self) -> tuple[list[WrittenSegment], bool, float | None]:
         with self._lock:
             return list(self._segments), self._ended, self._target_duration_s
+
+    def snapshot_window(self) -> tuple[list[WrittenSegment], bool, float | None, int]:
+        with self._lock:
+            return list(self._segments), self._ended, self._target_duration_s, self._base_index
 
 
 @dataclass(frozen=True)
@@ -1457,11 +1475,13 @@ def record_hls(
                 highest_seen_seq = pl.media_sequence - 1
 
             for seg in pl.segments:
-                latest_uris[seg.seq] = seg.uri
                 if seg.seq > highest_seen_seq:
                     highest_seen_seq = seg.seq
                     last_activity_mono = time.monotonic()
-                if seg.seq < next_write_seq or seg.seq in submitted_seqs or seg.seq in ready_map:
+                if seg.seq < next_write_seq:
+                    continue
+                latest_uris[seg.seq] = seg.uri
+                if seg.seq in submitted_seqs or seg.seq in ready_map:
                     continue
                 if seg.gap:
                     _record_gap(seg.seq, seg.duration, "DECLARED_GAP", uri=seg.uri)
@@ -1604,7 +1624,13 @@ def record_hls(
                                 detail=cur_gap.detail,
                             )
                     in_order_offset_s += item.duration
+                drained_seq = next_write_seq
                 next_write_seq += 1
+                submitted_seqs.discard(drained_seq)
+                latest_uris.pop(drained_seq, None)
+                pending_segments.pop(drained_seq, None)
+                recorded_gap_seqs.discard(drained_seq)
+                gap_idx_by_seq.pop(drained_seq, None)
                 advanced = True
             if wrote_any:
                 file_obj.flush()

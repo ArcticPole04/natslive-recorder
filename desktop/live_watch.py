@@ -231,7 +231,11 @@ def _snapshot_v2_index(
     except OSError:
         ts_size = 0
     try:
-        raw_segs, ended, target_dur = seg_index.snapshot()  # type: ignore[union-attr]
+        if hasattr(seg_index, "snapshot_window"):
+            raw_segs, ended, target_dur, base_idx = seg_index.snapshot_window()  # type: ignore[union-attr]
+        else:
+            raw_segs, ended, target_dur = seg_index.snapshot()  # type: ignore[union-attr]
+            base_idx = 0
     except Exception:
         return [], False, _DEFAULT_SEG_DURATION_S, ts_size
     eff_target = (
@@ -243,8 +247,8 @@ def _snapshot_v2_index(
         else _DEFAULT_SEG_DURATION_S
     )
     entries: list[SegmentEntry] = []
-    for idx, seg in enumerate(raw_segs):
-        entry = _seg_to_entry(idx, seg, eff_target)
+    for offset, seg in enumerate(raw_segs):
+        entry = _seg_to_entry(int(base_idx) + offset, seg, eff_target)
         if entry is None:
             continue
         if entry.start + entry.size <= ts_size:
@@ -264,10 +268,15 @@ def _get_v2_segment(
     except OSError:
         return None
     try:
-        raw_segs, _ended, target_dur = stream.segment_index.snapshot()  # type: ignore[union-attr]
+        if hasattr(stream.segment_index, "snapshot_window"):
+            raw_segs, _ended, target_dur, base_idx = stream.segment_index.snapshot_window()  # type: ignore[union-attr]
+        else:
+            raw_segs, _ended, target_dur = stream.segment_index.snapshot()  # type: ignore[union-attr]
+            base_idx = 0
     except Exception:
         return None
-    if index >= len(raw_segs):
+    pos = index - int(base_idx)
+    if pos < 0 or pos >= len(raw_segs):
         return None
     eff_target = (
         float(target_dur)
@@ -277,7 +286,7 @@ def _get_v2_segment(
         and target_dur > 0
         else _DEFAULT_SEG_DURATION_S
     )
-    entry = _seg_to_entry(index, raw_segs[index], eff_target)
+    entry = _seg_to_entry(index, raw_segs[pos], eff_target)
     if entry is None or entry.start + entry.size > ts_size:
         return None
     return entry
@@ -617,13 +626,15 @@ def render_hls_playlist(
     """Render an EVENT HLS playlist with run-scoped segment URLs preventing cross-run cache collisions."""
     max_dur = max([target_duration, *(s.duration for s in segments)], default=_DEFAULT_SEG_DURATION_S)
     target_int = max(1, int(math.ceil(max_dur)))
+    media_seq = segments[0].index if segments else 0
     lines = [
         "#EXTM3U",
         "#EXT-X-VERSION:3",
         f"#EXT-X-TARGETDURATION:{target_int}",
-        "#EXT-X-MEDIA-SEQUENCE:0",
-        "#EXT-X-PLAYLIST-TYPE:EVENT",
+        f"#EXT-X-MEDIA-SEQUENCE:{media_seq}",
     ]
+    if media_seq == 0:
+        lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
     for seg in segments:
         if seg.discontinuity:
             lines.append("#EXT-X-DISCONTINUITY")

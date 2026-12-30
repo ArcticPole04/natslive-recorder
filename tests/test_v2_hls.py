@@ -18,6 +18,7 @@ from recorder.hls import (
     MasterPlaylist,
     MediaPlaylist,
     UnsupportedStreamError,
+    WrittenSegment,
     parse_m3u8,
     record_hls,
     select_variant,
@@ -1267,6 +1268,22 @@ class HlsRecorderLoopbackTests(unittest.TestCase):
             self.assertEqual(res_live.playlist_total_segments, 4)
             self.assertTrue(live_events)
             self.assertEqual(live_events[-1]["segments_total"], 4)
+
+    def test_live_segment_index_bounded_window_advances_base_index(self) -> None:
+        idx = LiveSegmentIndex(max_segments=3)
+        for i in range(5):
+            idx.append(WrittenSegment(seq=100 + i, byte_offset=i * 188, byte_len=188, duration=2.0))
+        segs, ended, td, base_idx = idx.snapshot_window()
+        self.assertEqual(len(segs), 3)
+        self.assertEqual([s.seq for s in segs], [102, 103, 104])
+        self.assertEqual(base_idx, 2)
+        self.assertFalse(ended)
+        self.assertIsNone(td)
+        self.assertEqual(idx.base_index, 2)
+        legacy_segs, legacy_ended, legacy_td = idx.snapshot()
+        self.assertEqual([s.seq for s in legacy_segs], [102, 103, 104])
+        self.assertFalse(legacy_ended)
+        self.assertIsNone(legacy_td)
 
 
 if __name__ == "__main__":

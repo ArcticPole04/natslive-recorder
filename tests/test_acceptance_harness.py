@@ -329,6 +329,26 @@ class TestAcceptanceHarnessContract(unittest.TestCase):
             self.assertNotIn("alice_secret_user", joined)
             self.assertNotIn("WORKSTATION-XYZ9", joined)
 
+    def test_portable_builder_enforces_noupx_and_prunes_non_zh_en_ja_translations(self) -> None:
+        from scripts import build_portable as bp
+
+        src = (REPO_ROOT / "scripts" / "build_portable.py").read_text(encoding="utf-8")
+        self.assertIn('"--noupx"', src)
+
+        with tempfile.TemporaryDirectory(prefix="natslive_qt_tr_") as td:
+            bundle = Path(td) / "NATSLIVE"
+            tr = bundle / "_internal" / "PySide6" / "translations"
+            tr.mkdir(parents=True, exist_ok=True)
+            keep = ("qt_zh_CN.qm", "qt_zh_TW.qm", "qt_en.qm", "qt_ja.qm", "qtbase_ja.qm")
+            drop = ("qt_de.qm", "qt_fr.qm", "qt_ar.qm", "qtbase_ru.qm", "qt_help_es.qm")
+            for name in (*keep, *drop):
+                (tr / name).write_bytes(b"qm")
+
+            removed = bp.prune_qt_translations(bundle)
+            self.assertEqual(removed, len(drop))
+            remaining = sorted(p.name for p in tr.glob("*.qm"))
+            self.assertEqual(remaining, sorted(keep))
+
 
 if __name__ == "__main__":
     unittest.main()

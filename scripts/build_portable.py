@@ -302,6 +302,22 @@ def scan_bundle_for_host_leaks(
     return findings
 
 
+_KEEP_QT_TRANSLATION_SUFFIXES: tuple[str, ...] = ("_zh_cn.qm", "_zh_tw.qm", "_en.qm", "_ja.qm")
+
+
+def prune_qt_translations(bundle_dir: Path) -> int:
+    """Remove unused Qt .qm locale files, retaining only Chinese (zh_CN/zh_TW), English, and Japanese."""
+    tr_dir = bundle_dir / "_internal" / "PySide6" / "translations"
+    if not tr_dir.is_dir():
+        return 0
+    removed = 0
+    for qm in sorted(tr_dir.glob("*.qm")):
+        if not qm.name.lower().endswith(_KEEP_QT_TRANSLATION_SUFFIXES):
+            qm.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
 def _verify_bundle(bundle_dir: Path, *, run_smoke: bool) -> None:
     exe = bundle_dir / "NATSLIVE.exe"
     if not exe.is_file():
@@ -368,6 +384,7 @@ def build_portable(*, out_dir: Path, work_dir: Path, skip_smoke: bool = False) -
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",
         "--onedir",
         "--windowed",
         "--name",
@@ -402,6 +419,7 @@ def build_portable(*, out_dir: Path, work_dir: Path, skip_smoke: bool = False) -
     (tools_dir / "README.txt").write_text(_TOOLS_README, encoding="utf-8")
     (bundle_dir / "NATSLIVE-Preview.cmd").write_text(_PREVIEW_CMD, encoding="utf-8", newline="")
 
+    prune_qt_translations(bundle_dir)
     _verify_bundle(bundle_dir, run_smoke=not skip_smoke)
 
     folder_name = f"NATSLIVE-Recorder-v{version}-win64"

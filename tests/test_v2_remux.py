@@ -873,6 +873,24 @@ class GradeAndQualityGuardTests(unittest.TestCase):
             self.assertNotIn("TOP_SECRET_TOK", corrupt_desc["user_summary"])
             self.assertNotIn("重连 1 次", corrupt_desc["user_summary"])
 
+    def test_windows_job_object_subprocess_wrapper(self) -> None:
+        import sys
+        from recorder import remux as remux_mod
+
+        if os.name == "nt":
+            job = remux_mod._get_windows_kill_on_close_job()
+            self.assertIsNotNone(job)
+            self.assertGreater(int(job or 0), 0)
+        proc = remux_mod._run_subprocess(
+            [sys.executable, "-B", "-c", "print('job_ok')"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10.0,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual((proc.stdout or "").strip(), "job_ok")
+
 
 if __name__ == "__main__":
     unittest.main()
