@@ -18,15 +18,38 @@ from .util import clean_iso_timestamp
 __all__ = [
     "EpisodeMeta",
     "PublicPageMeta",
+    "VALID_ARCHIVE_STATUSES",
+    "VALID_LIVE_STATUSES",
     "episode_gid",
     "extract_program_fields",
     "extract_public_episode_html",
     "merge_episode_meta",
+    "normalize_archive_status",
     "normalize_cameras",
+    "normalize_live_status",
     "numeric_episode",
     "parse_episode_ref",
     "parse_iso_epoch",
 ]
+
+VALID_LIVE_STATUSES = frozenset({"", "PLANNING", "SCHEDULED", "ON_AIR", "ENDED"})
+VALID_ARCHIVE_STATUSES = frozenset({"", "available", "converting", "unavailable", "gold_required"})
+
+
+def normalize_live_status(value: object) -> str:
+    """Normalize a NATSLIVE GraphQL liveStatus value into the canonical enum (or '')."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().upper()
+    return cleaned if cleaned in VALID_LIVE_STATUSES else ""
+
+
+def normalize_archive_status(value: object) -> str:
+    """Normalize an archive availability status into the canonical enum (or '')."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().lower()
+    return cleaned if cleaned in VALID_ARCHIVE_STATUSES else ""
 
 _MAX_FIELD_LEN = 250
 _MAX_DESCRIPTION_LEN = 2000
@@ -125,6 +148,9 @@ class EpisodeMeta:
     is_live: bool = False
     cameras: tuple[str, ...] = ()
     has_archive: bool = False
+    live_status: str = ""
+    archive_status: str = ""
+    is_cancelled: bool = False
 
 
 @dataclass(frozen=True)

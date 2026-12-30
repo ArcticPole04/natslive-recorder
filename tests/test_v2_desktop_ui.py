@@ -1253,7 +1253,7 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertEqual(win.book_btn.text(), "开始补录回放")
         self.assertTrue(win.auto_replay_chk.isHidden())
 
-        # Ended episode without archive does not say 预约录制
+        # Ended episode without archive shows 无可用回放, hides booking form, and offers async re-check
         win_on, backend_on, _orch = self._make_online_window()
         now_ts = int(time.time())
         backend_on.db.upsert_episodes(
@@ -1270,16 +1270,19 @@ class TestV2DesktopUI(unittest.TestCase):
                     "is_live": False,
                     "cameras": [],
                     "has_archive": False,
+                    "live_status": "ENDED",
+                    "archive_status": "unavailable",
                 }
             ]
         )
         win_on.set_tab("past")
         win_on.select_episode("900100")
         self.app.processEvents()
-        self.assertEqual(win_on.status_pill.text(), "已结束")
-        self.assertEqual(win_on.booking_title_lbl.text(), "录制配置")
-        self.assertEqual(win_on.book_btn.text(), "开始录制")
-        self.assertTrue(win_on.auto_replay_chk.isHidden())
+        self.assertEqual(win_on.status_pill.text(), "无可用回放")
+        self.assertTrue(win_on.booking_group.isHidden())
+        self.assertTrue(win_on.book_btn.isHidden())
+        self.assertFalse(win_on.check_archive_btn.isHidden())
+        self.assertFalse(win_on.auto_replay_chk.isVisible())
 
     def test_29_bug07_bug08_notices_no_star_mark_read_local_time_and_jump(self) -> None:
         win, backend, _orch = self._make_online_window()
@@ -2308,9 +2311,15 @@ class TestV2DesktopUI(unittest.TestCase):
         self.assertEqual(win.table.rowCount(), 1)
         win.table.selectRow(0)
         self.app.processEvents()
-        self.assertTrue(win.task_retry_btn.isVisible())
+        # Terminal NO_CAMERA hides retry button and keeps dismiss button
+        self.assertFalse(win.task_retry_btn.isVisible())
         self.assertTrue(win.task_dismiss_btn.isVisible())
         self.assertIn("副机位", win.task_error_lbl.text())
+        # Retryable error shows retry button
+        backend.db.transition_job(j_fail["job_id"], ("FAILED",), "FAILED", last_error="ConnectionResetError")
+        win.render()
+        self.app.processEvents()
+        self.assertTrue(win.task_retry_btn.isVisible())
         win.task_dismiss_btn.click()
         self.app.processEvents()
         self.assertEqual(win.table.rowCount(), 0)
@@ -2985,28 +2994,28 @@ class TestV2DesktopUI(unittest.TestCase):
                 f"Primary focus border contrast too low in {mode_name}",
             )
             for selector in (
-                "QPushButton#primary:focus",
-                "QPushButton#subtle:focus",
-                "QPushButton#danger:focus",
-                "QPushButton#subtle_danger:focus",
-                "QPushButton#tab:focus",
-                "QPushButton#tab:checked:focus",
-                "QPushButton#subtab:focus",
-                'QPushButton#subtab[danger="true"]:checked:focus',
-                "QPushButton#follow_toggle:focus",
-                'QPushButton#follow_toggle[followed="true"]:focus',
-                "QPushButton#auth_pill:focus",
-                "QPushButton#advanced_toggle:focus",
-                "QPushButton#nav_item:focus",
-                "QPushButton#icon_btn:focus",
-                'QPushButton#icon_btn[alert="true"]:focus',
-                "QCheckBox#filter_chip:focus",
-                "QFrame#status_chip:focus",
-                'QFrame#status_chip[danger="true"]:focus',
-                "QTableWidget:focus",
+                'QPushButton#primary[kb_focus="true"]',
+                'QPushButton#subtle[kb_focus="true"]',
+                'QPushButton#danger[kb_focus="true"]',
+                'QPushButton#subtle_danger[kb_focus="true"]',
+                'QPushButton#tab[kb_focus="true"]',
+                'QPushButton#tab:checked[kb_focus="true"]',
+                'QPushButton#subtab[kb_focus="true"]',
+                'QPushButton#subtab[danger="true"]:checked[kb_focus="true"]',
+                'QPushButton#follow_toggle[kb_focus="true"]',
+                'QPushButton#follow_toggle[followed="true"][kb_focus="true"]',
+                'QPushButton#auth_pill[kb_focus="true"]',
+                'QPushButton#advanced_toggle[kb_focus="true"]',
+                'QPushButton#nav_item[kb_focus="true"]',
+                'QPushButton#icon_btn[kb_focus="true"]',
+                'QPushButton#icon_btn[alert="true"][kb_focus="true"]',
+                'QCheckBox#filter_chip[kb_focus="true"]',
+                'QFrame#status_chip[kb_focus="true"]',
+                'QFrame#status_chip[danger="true"][kb_focus="true"]',
                 "QTextEdit:focus",
             ):
                 self.assertIn(selector, qss, f"Missing focus rule {selector} in {mode_name} QSS")
+            self.assertNotIn("QTableWidget:focus", qss, f"Legacy outer QTableWidget:focus border leaked in {mode_name}")
 
         # 2. SwitchCheckBox focus ring renders visually distinct pixels
         win, backend, _orch = self._make_online_window()
@@ -3037,11 +3046,20 @@ class TestV2DesktopUI(unittest.TestCase):
         sw = win.auto_replay_chk
         sw.clearFocus()
         self.app.processEvents()
-        img_unfocused = sw.grab().toImage().constBits().tobytes()
-        sw.setFocus()
+        qimg_u = sw.grab().toImage()
+        img_unfocused = bytes(qimg_u.constBits())
+        sw.setFocus(C.Qt.FocusReason.MouseFocusReason)
         self.app.processEvents()
-        img_focused = sw.grab().toImage().constBits().tobytes()
-        self.assertNotEqual(img_unfocused, img_focused)
+        qimg_m = sw.grab().toImage()
+        img_mouse_focused = bytes(qimg_m.constBits())
+        self.assertEqual(img_unfocused, img_mouse_focused)
+        sw.clearFocus()
+        self.app.processEvents()
+        sw.setFocus(C.Qt.FocusReason.TabFocusReason)
+        self.app.processEvents()
+        qimg_k = sw.grab().toImage()
+        img_kb_focused = bytes(qimg_k.constBits())
+        self.assertNotEqual(img_unfocused, img_kb_focused)
 
         # 3. MetricCard keyboard focusable, accessibleName populated, Space/Enter emits clicked
         card = win.monitor_bar.card_active
@@ -3191,6 +3209,237 @@ class TestV2DesktopUI(unittest.TestCase):
                 self.assertIn(b"visibilitychange", resp.read())
         finally:
             srv.stop()
+
+    def test_47_focus_visible_borders_and_episode_state_granularity(self) -> None:
+        win, backend, _orch = self._make_online_window()
+        now_ts = int(time.time())
+        backend.db.upsert_episodes(
+            [
+                {
+                    "eid": "990001",
+                    "gid": "gid-990001",
+                    "title": "回放已过期场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts - 7200,
+                    "end_ts": now_ts - 3600,
+                    "is_live": False,
+                    "cameras": [],
+                    "has_archive": False,
+                    "live_status": "ENDED",
+                    "archive_status": "unavailable",
+                },
+                {
+                    "eid": "990002",
+                    "gid": "gid-990002",
+                    "title": "回放转码中场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts - 5400,
+                    "end_ts": now_ts - 1800,
+                    "is_live": False,
+                    "cameras": [],
+                    "has_archive": False,
+                    "live_status": "ENDED",
+                    "archive_status": "converting",
+                },
+                {
+                    "eid": "990003",
+                    "gid": "gid-990003",
+                    "title": "Gold 专属回放场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts - 6000,
+                    "end_ts": now_ts - 2400,
+                    "is_live": False,
+                    "cameras": [],
+                    "has_archive": False,
+                    "live_status": "ENDED",
+                    "archive_status": "gold_required",
+                },
+                {
+                    "eid": "990004",
+                    "gid": "gid-990004",
+                    "title": "官方已取消场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts + 3600,
+                    "end_ts": now_ts + 7200,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": False,
+                    "live_status": "SCHEDULED",
+                    "is_cancelled": True,
+                },
+                {
+                    "eid": "990005",
+                    "gid": "gid-990005",
+                    "title": "待定档节目场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": None,
+                    "end_ts": None,
+                    "is_live": False,
+                    "cameras": [],
+                    "has_archive": False,
+                    "live_status": "PLANNING",
+                },
+            ]
+        )
+        win.show()
+
+        # 1. :focus-visible on QTableWidget: MouseFocusReason leaves zero focus border, TabFocusReason paints crisp row focus
+        win.set_tab("past")
+        self.app.processEvents()
+        win.table.selectRow(0)
+        win.table.clearFocus()
+        self.app.processEvents()
+        win.table.setFocus(C.Qt.FocusReason.MouseFocusReason)
+        self.app.processEvents()
+        self.assertEqual(win.table.property("kb_focus"), "false")
+        qimg_mouse = win.table.viewport().grab().toImage()
+        img_mouse = bytes(qimg_mouse.constBits())
+
+        win.table.clearFocus()
+        self.app.processEvents()
+        win.table.setFocus(C.Qt.FocusReason.TabFocusReason)
+        self.app.processEvents()
+        self.assertEqual(win.table.property("kb_focus"), "true")
+        qimg_kb = win.table.viewport().grab().toImage()
+        img_kb = bytes(qimg_kb.constBits())
+        self.assertNotEqual(img_mouse, img_kb)
+
+        # Uniform 2px focus frame on all 4 sides: left edge of focused row must not be thickened by 3px selection bar
+        row_rect = win.table.visualRect(win.table.model().index(0, 0))
+        brand_col = G.QColor(theme.token(theme.current_mode(), "brand"))
+        mid_y = row_rect.center().y()
+        left_brand_px = 0
+        for dx in range(6):
+            if qimg_kb.pixelColor(row_rect.left() + dx, mid_y) == brand_col:
+                left_brand_px += 1
+        top_brand_px = 0
+        mid_x = row_rect.center().x()
+        for dy in range(6):
+            if qimg_kb.pixelColor(mid_x, row_rect.top() + dy) == brand_col:
+                top_brand_px += 1
+        self.assertGreater(top_brand_px, 0)
+        self.assertEqual(left_brand_px, top_brand_px)
+
+        # Mouse press clears kb_focus immediately
+        QtTest.QTest.mousePress(win.table.viewport(), C.Qt.MouseButton.LeftButton, C.Qt.KeyboardModifier.NoModifier, C.QPoint(10, 10))
+        self.app.processEvents()
+        self.assertEqual(win.table.property("kb_focus"), "false")
+
+        # 2. Past states: unavailable / converting / gold_required labels, tooltips, and booking guard
+        win.select_episode("990001")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "无可用回放")
+        self.assertIn("观看期限", win.status_pill.toolTip())
+        self.assertTrue(win.booking_group.isHidden())
+        self.assertTrue(win.book_btn.isHidden())
+        self.assertFalse(win.check_archive_btn.isHidden())
+
+        win.select_episode("990002")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "回放转码中")
+        self.assertFalse(win.booking_group.isHidden())
+        self.assertFalse(win.book_btn.isHidden())
+        self.assertEqual(win.book_btn.text(), "加入等待补录")
+
+        win.select_episode("990003")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "需 Gold 会员")
+        self.assertIn("Gold", win.status_pill.toolTip())
+        self.assertTrue(win.booking_group.isHidden())
+        self.assertTrue(win.book_btn.isHidden())
+        self.assertFalse(win.check_archive_btn.isHidden())
+
+        # 3. Schedule states: cancelled & planning hide booking form; cancelled hides check_archive_btn
+        win.set_tab("schedule")
+        self.app.processEvents()
+        win.select_episode("990004")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "场次已取消")
+        self.assertTrue(win.booking_group.isHidden())
+        self.assertTrue(win.book_btn.isHidden())
+        self.assertTrue(win.check_archive_btn.isHidden())
+
+        win.select_episode("990005")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "待定档")
+        self.assertTrue(win.booking_group.isHidden())
+        self.assertTrue(win.book_btn.isHidden())
+        self.assertFalse(win.check_archive_btn.isHidden())
+
+        # 4. Async 重新检查回放状态 disables button honestly across switched episodes while in-flight,
+        # then updates DB and unlocks 开始补录回放 when archive becomes available
+        win.set_tab("past")
+        win.select_episode("990001")
+        self.app.processEvents()
+
+        probe_started = threading.Event()
+        probe_release = threading.Event()
+
+        def fake_refresh(eid: str) -> dict:
+            probe_started.set()
+            probe_release.wait(timeout=5.0)
+            backend.db.upsert_episodes([
+                {
+                    "eid": eid,
+                    "gid": f"gid-{eid}",
+                    "title": "回放已过期场次",
+                    "program_id": "p-sg",
+                    "series": "状态测试系列",
+                    "cast": "薮島朱音",
+                    "start_ts": now_ts - 7200,
+                    "end_ts": now_ts - 3600,
+                    "is_live": False,
+                    "cameras": ["main"],
+                    "has_archive": True,
+                    "live_status": "ENDED",
+                    "archive_status": "available",
+                }
+            ])
+            return {
+                "episode": backend.db.get_episode(eid),
+                "live_status": "ENDED",
+                "archive_status": "available",
+                "has_archive": True,
+                "has_live": False,
+                "is_cancelled": False,
+            }
+
+        with mock.patch.object(backend, "refresh_episode_status", side_effect=fake_refresh) as m_ref:
+            win.check_archive_btn.click()
+            self.assertTrue(probe_started.wait(timeout=3.0))
+            self.app.processEvents()
+            # Switching to another non-recordable episode while probe is in-flight disables button honestly
+            win.select_episode("990003")
+            self.app.processEvents()
+            self.assertFalse(win.check_archive_btn.isEnabled())
+            self.assertIn("其他场次", win.check_archive_btn.text())
+            probe_release.set()
+            deadline = time.monotonic() + 5.0
+            while win._archive_probe_eid and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.app.processEvents()
+            m_ref.assert_called_once_with("990001")
+            # Re-enabled on 990003 once probe completes
+            self.assertTrue(win.check_archive_btn.isEnabled())
+            self.assertEqual(win.check_archive_btn.text(), "重新检查回放状态")
+        win.select_episode("990001")
+        self.app.processEvents()
+        self.assertEqual(win.status_pill.text(), "可补录回放")
+        self.assertFalse(win.booking_group.isHidden())
+        self.assertFalse(win.book_btn.isHidden())
+        self.assertEqual(win.book_btn.text(), "开始补录回放")
+        self.assertTrue(win.check_archive_btn.isHidden())
 
 
 if __name__ == "__main__":

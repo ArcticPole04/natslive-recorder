@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from desktop import services
 from desktop.live_watch import LiveWatchServer
 from desktop.services import (
     DesktopBackend,
@@ -24,6 +25,7 @@ from desktop.services import (
 from desktop.watch_bridge import build_v2_watch_stream
 from recorder.commands import build_parser
 from recorder.hls import LiveSegmentIndex, WrittenSegment
+from recorder.metadata import EpisodeMeta
 from recorder.orchestrator import ActiveJobView, STAGING_DIR_NAME
 
 
@@ -846,6 +848,10 @@ class DesktopBackendTests(unittest.TestCase):
                 backend.db.transition_job(j_heal["job_id"], ("HEALING_WAIT",), "HEALING_WAIT", next_retry_at=now + 120)
                 j_fail = backend.db.upsert_job("7004", camera="secondary", mode="live", state="FAILED")
                 backend.db.transition_job(j_fail["job_id"], ("FAILED",), "FAILED", last_error="NO_CAMERA")
+                j_retryable = backend.db.upsert_job("7004", camera="main", mode="live", state="FAILED")
+                backend.db.transition_job(
+                    j_retryable["job_id"], ("FAILED",), "FAILED", last_error="ConnectionResetError: peer reset"
+                )
 
                 fake_view = SimpleNamespace(
                     job_id=j_run["job_id"],
@@ -877,15 +883,36 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertEqual(by_id[booked_single[0]["job_id"]]["queue_position"], 1)
                 self.assertEqual(by_id[j_fail["job_id"]]["bucket"], "attention")
                 self.assertIn("副机位", by_id[j_fail["job_id"]]["error_summary"])
-                self.assertTrue(by_id[j_fail["job_id"]]["can_retry"])
+                self.assertFalse(by_id[j_fail["job_id"]]["can_retry"])
                 self.assertTrue(by_id[j_fail["job_id"]]["can_dismiss"])
+                self.assertTrue(by_id[j_retryable["job_id"]]["can_retry"])
+
+                # Terminal error humanization & retryability matrix
+                for code, want_retryable, needle in (
+                    ("ARCHIVE_UNAVAILABLE", False, "无可用回放"),
+                    ("ARCHIVE_MEMBERSHIP_REQUIRED", True, "Gold"),
+                    ("EPISODE_LIVE_ENDED", False, "直播已结束"),
+                    ("EPISODE_CANCELLED", False, "取消"),
+                    ("STREAM_TARGET_NOT_FOUND", True, "视频流"),
+                ):
+                    ue = services.humanize_error(code)
+                    self.assertEqual(ue.code, code)
+                    self.assertIn(needle, ue.summary)
+                    backend.db.transition_job(j_retryable["job_id"], ("FAILED",), "FAILED", last_error=code)
+                    row_item = {t["job_id"]: t for t in backend.list_task_items()}[j_retryable["job_id"]]
+                    self.assertEqual(row_item["can_retry"], want_retryable, f"can_retry mismatch for {code}")
+
+                backend.db.transition_job(
+                    j_retryable["job_id"], ("FAILED",), "FAILED", last_error="ConnectionResetError: peer reset"
+                )
 
                 # Offline retry & dismiss (including whitespace-padded job_id)
-                retried = backend.retry_job(j_fail["job_id"])
+                retried = backend.retry_job(j_retryable["job_id"])
                 self.assertEqual(retried["state"], "BOOKED")
-                backend.db.transition_job(j_fail["job_id"], ("BOOKED",), "FAILED", last_error="NO_CAMERA")
+                backend.db.transition_job(j_retryable["job_id"], ("BOOKED",), "FAILED", last_error="NO_CAMERA")
                 self.assertTrue(backend.dismiss_job(f"  {j_fail['job_id']}  "))
                 self.assertEqual(backend.db.get_job(j_fail["job_id"])["state"], "CANCELLED")
+                self.assertTrue(backend.dismiss_job(j_retryable["job_id"]))
 
                 # Resumed VOD ETA uses only segments written in the current run
                 resumed_view = SimpleNamespace(
@@ -965,6 +992,66 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertEqual(valid_item["continuity_gaps"][0]["segment_uri"], "seg_00050.ts")
                 self.assertTrue(valid_item["has_archive"])
             finally:
+                backend.shutdown()
+
+    def test_refresh_episode_status_updates_archive_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = services.DesktopBackend(Path(tmp) / "data", offline=True)
+            try:
+                now = int(time.time())
+                backend.db.upsert_episodes([
+                    {
+                        "eid": "7901",
+                        "gid": "gid-7901",
+                        "title": "过往场次",
+                        "program_id": "p7",
+                        "series": "系列",
+                        "cast": "出演",
+                        "start_ts": now - 7200,
+                        "end_ts": now - 3600,
+                        "is_live": False,
+                        "cameras": [],
+                        "has_archive": False,
+                        "live_status": "ENDED",
+                        "archive_status": "unavailable",
+                    }
+                ])
+                ep_meta = EpisodeMeta(
+                    eid="7901",
+                    gid="gid-7901",
+                    title="过往场次",
+                    program_id="p7",
+                    series="系列",
+                    cast="出演",
+                    description="",
+                    start_ts=now - 7200,
+                    end_ts=now - 3600,
+                    is_live=False,
+                    cameras=("main",),
+                    has_archive=True,
+                    live_status="ENDED",
+                    archive_status="available",
+                    is_cancelled=False,
+                )
+                fake_source = mock.MagicMock()
+                fake_source.lookup_episode.return_value = {
+                    "episode": ep_meta,
+                    "live_status": "ENDED",
+                    "archive_status": "available",
+                    "has_archive": True,
+                    "has_live": False,
+                    "is_cancelled": False,
+                }
+                backend.source = fake_source
+                backend.offline = False
+                res = backend.refresh_episode_status("7901")
+                ep = res["episode"]
+                self.assertTrue(ep["has_archive"])
+                self.assertEqual(ep["archive_status"], "available")
+                self.assertEqual(services.episode_archive_state(ep), "available")
+            finally:
+                backend.source = None
+                backend.offline = True
                 backend.shutdown()
 
 

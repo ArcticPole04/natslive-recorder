@@ -608,7 +608,7 @@ class FetchScheduleTests(unittest.TestCase):
             if op == "TopPage":
                 return 200, {
                     "data": {
-                        "viewer": {"__typename": "User", "id": "User-1"},
+                        "viewer": {"__typename": "User", "id": "User-1", "gold": True},
                         "categories": {
                             "edges": [
                                 {"node": {"id": "Cat-1", "name": "声優", "sortNo": 1}},
@@ -2458,6 +2458,380 @@ class AuthAndTransportTests(unittest.TestCase):
         # Bare IPv6 NO_PROXY entry matches without port confusion
         with patch.dict(os.environ, {"NO_PROXY": "::1"}, clear=False):
             self.assertTrue(should_bypass_proxy("http://[::1]:8080/x", proxy_bypass_fn=lambda _h: False))
+
+    def test_episode_state_granularity_schedule_lookup_and_terminal_errors(self):
+        gid_avail = episode_gid(41001)
+        gid_conv = episode_gid(41002)
+        gid_gold = episode_gid(41003)
+        gid_unavail = episode_gid(41004)
+        gid_cancel = episode_gid(41005)
+        gid_plan = episode_gid(41006)
+        viewer_gold = [False]
+
+        def fake_json(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName") or ""
+            variables = payload.get("variables") or {}
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": {"gold": viewer_gold[0]},
+                        "categories": {"edges": [{"node": {"id": "cat-1", "name": "Cat", "sortNo": 1}}]},
+                        "onAirEpisodes": {"edges": []},
+                        "scheduledEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": gid_cancel,
+                                        "title": "取消场次",
+                                        "liveStatus": "SCHEDULED",
+                                        "isCancelled": True,
+                                        "startedAt": "2026-12-31T10:00:00Z",
+                                        "endedAt": "2026-12-31T11:00:00Z",
+                                        "liveStreamings": [],
+                                    }
+                                },
+                                {
+                                    "node": {
+                                        "id": gid_plan,
+                                        "title": "待定档节目",
+                                        "liveStatus": "PLANNING",
+                                        "isCancelled": False,
+                                        "startedAt": None,
+                                        "endedAt": None,
+                                        "liveStreamings": [],
+                                    }
+                                },
+                            ]
+                        },
+                        "endedEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": gid_avail,
+                                        "title": "可补录节目",
+                                        "liveStatus": "ENDED",
+                                        "hasArchive": True,
+                                        "startedAt": "2026-12-28T10:00:00Z",
+                                        "endedAt": "2026-12-28T11:00:00Z",
+                                        "liveStreamings": [],
+                                    }
+                                },
+                                {
+                                    "node": {
+                                        "id": gid_unavail,
+                                        "title": "回放已过期节目",
+                                        "liveStatus": "ENDED",
+                                        "hasArchive": False,
+                                        "startedAt": "2026-12-20T10:00:00Z",
+                                        "endedAt": "2026-12-20T11:00:00Z",
+                                        "liveStreamings": [],
+                                    }
+                                },
+                            ]
+                        },
+                        "convertingArchiveEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": gid_conv,
+                                        "title": "回放转码中节目",
+                                        "liveStatus": "ENDED",
+                                        "hasArchive": False,
+                                        "startedAt": "2026-12-30T10:00:00Z",
+                                        "endedAt": "2026-12-30T11:00:00Z",
+                                        "liveStreamings": [],
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }, {}
+            if op == "Category":
+                return 200, {
+                    "data": {
+                        "node": {
+                            "id": "cat-1",
+                            "convertingArchiveEpisodes": {"edges": []},
+                            "freeArchiveEpisodes": {"edges": []},
+                            "goldArchiveEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": gid_gold,
+                                            "title": "Gold 专属回放",
+                                            "liveStatus": "ENDED",
+                                            "hasArchive": True,
+                                            "requiresGoldSubscription": True,
+                                            "startedAt": "2026-12-29T10:00:00Z",
+                                            "endedAt": "2026-12-29T11:00:00Z",
+                                            "liveStreamings": [],
+                                        }
+                                    }
+                                ]
+                            },
+                            "scheduledEpisodes": {"edges": []},
+                        }
+                    }
+                }, {}
+            if op in ("EpisodeDetail", "ArchiveDetail"):
+                req_id = variables.get("episodeId") or variables.get("id")
+                nodes = {
+                    gid_plan: {
+                        "id": gid_plan,
+                        "title": "待定档节目",
+                        "liveStatus": "PLANNING",
+                        "isCancelled": False,
+                        "startedAt": None,
+                        "endedAt": None,
+                        "hasArchive": False,
+                        "liveStreamings": [],
+                    },
+                    gid_unavail: {
+                        "id": gid_unavail,
+                        "title": "回放已过期节目",
+                        "liveStatus": "ENDED",
+                        "isCancelled": False,
+                        "startedAt": "2026-12-20T10:00:00Z",
+                        "endedAt": "2026-12-20T11:00:00Z",
+                        "hasArchive": False,
+                        "liveStreamings": [],
+                    },
+                    gid_gold: {
+                        "id": gid_gold,
+                        "title": "Gold 专属回放",
+                        "liveStatus": "ENDED",
+                        "isCancelled": False,
+                        "startedAt": "2026-12-29T10:00:00Z",
+                        "endedAt": "2026-12-29T11:00:00Z",
+                        "hasArchive": True,
+                        "requiresGoldSubscription": True,
+                        "liveStreamings": [],
+                    },
+                    gid_cancel: {
+                        "id": gid_cancel,
+                        "title": "取消场次",
+                        "liveStatus": "SCHEDULED",
+                        "isCancelled": True,
+                        "startedAt": "2026-12-31T10:00:00Z",
+                        "endedAt": "2026-12-31T11:00:00Z",
+                        "hasArchive": False,
+                        "liveStreamings": [],
+                    },
+                }
+                return 200, {"data": {"viewer": {"gold": viewer_gold[0]}, "node": nodes[req_id]}}, {}
+            return 200, {"data": {}}, {}
+
+        client = _make_client(fake_json)
+        eps, _meta = client.fetch_schedule()
+        by_eid = {e.eid: e for e in eps}
+        self.assertEqual(by_eid["41001"].archive_status, "available")
+        self.assertTrue(by_eid["41001"].has_archive)
+        self.assertEqual(by_eid["41002"].archive_status, "converting")
+        self.assertFalse(by_eid["41002"].has_archive)
+        self.assertEqual(by_eid["41003"].archive_status, "gold_required")
+        self.assertFalse(by_eid["41003"].has_archive)
+        self.assertEqual(by_eid["41004"].archive_status, "unavailable")
+        self.assertFalse(by_eid["41004"].has_archive)
+        self.assertTrue(by_eid["41005"].is_cancelled)
+        self.assertEqual(by_eid["41006"].live_status, "PLANNING")
+        self.assertIsNone(by_eid["41006"].start_ts)
+
+        # Gold viewer unlocks goldArchiveEpisodes
+        viewer_gold[0] = True
+        eps_gold, _ = client.fetch_schedule()
+        by_eid_gold = {e.eid: e for e in eps_gold}
+        self.assertEqual(by_eid_gold["41003"].archive_status, "available")
+        self.assertTrue(by_eid_gold["41003"].has_archive)
+
+        # lookup_episode preserves PLANNING without forging start_ts, and marks unavailable/gold_required
+        viewer_gold[0] = False
+        plan_info = client.lookup_episode("41006")
+        self.assertEqual(plan_info["live_status"], "PLANNING")
+        self.assertIsNone(plan_info["episode"].start_ts)
+        unavail_info = client.lookup_episode("41004")
+        self.assertEqual(unavail_info["archive_status"], "unavailable")
+        self.assertFalse(unavail_info["has_archive"])
+        gold_info = client.lookup_episode("41003")
+        self.assertEqual(gold_info["archive_status"], "gold_required")
+        self.assertFalse(gold_info["has_archive"])
+
+        # resolve_live & resolve_archive produce truthful terminal error codes instead of generic NO_CAMERA / ARCHIVE_NOT_READY
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_LIVE_ENDED"):
+            client.resolve_live("41004", "main")
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
+            client.resolve_live("41005", "main")
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_NOT_STARTED"):
+            client.resolve_live("41006", "main")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_UNAVAILABLE"):
+            client.resolve_archive("41004", "main")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_MEMBERSHIP_REQUIRED"):
+            client.resolve_archive("41003", "main")
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
+            client.resolve_archive("41005", "main")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_UNAVAILABLE"):
+            client.list_archive_cameras("41004")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_MEMBERSHIP_REQUIRED"):
+            client.list_archive_cameras("41003")
+
+        # Regression: Category.planningEpisodes ingested, viewer=None fails closed on Gold,
+        # and live->cancelled merge across TopPage + Category cancels cleanly.
+        gid_cat_plan = episode_gid(41007)
+        gid_live_cancel = episode_gid(41008)
+
+        def fake_edge_cases(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            op = payload.get("operationName") or ""
+            variables = payload.get("variables") or {}
+            if op == "TopPage":
+                return 200, {
+                    "data": {
+                        "viewer": None,
+                        "categories": {"edges": [{"node": {"id": "cat-x", "name": "X", "sortNo": 1}}]},
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": gid_live_cancel,
+                                        "title": "直播中途取消",
+                                        "liveStatus": "ON_AIR",
+                                        "startedAt": "2026-12-30T10:00:00Z",
+                                        "liveStreamings": [
+                                            {"streamingType": "MAIN", "streamingUrl": "https://cdn.example/live.m3u8"}
+                                        ],
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {"edges": []},
+                        "convertingArchiveEpisodes": {"edges": []},
+                        "freeArchiveEpisodes": {"edges": []},
+                    }
+                }, {}
+            if op == "Category":
+                return 200, {
+                    "data": {
+                        "node": {
+                            "id": "cat-x",
+                            "convertingArchiveEpisodes": {"edges": []},
+                            "freeArchiveEpisodes": {"edges": []},
+                            "goldArchiveEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": gid_gold,
+                                            "title": "匿名视角 Gold 回放",
+                                            "liveStatus": "ENDED",
+                                            "hasArchive": True,
+                                            "requiresGoldSubscription": True,
+                                            "startedAt": "2026-12-29T10:00:00Z",
+                                            "endedAt": "2026-12-29T11:00:00Z",
+                                            "liveStreamings": [],
+                                        }
+                                    }
+                                ]
+                            },
+                            "scheduledEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": gid_live_cancel,
+                                            "title": "直播中途取消",
+                                            "liveStatus": "SCHEDULED",
+                                            "isCancelled": True,
+                                            "startedAt": "2026-12-30T10:00:00Z",
+                                            "liveStreamings": [],
+                                        }
+                                    }
+                                ]
+                            },
+                            "planningEpisodes": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": gid_cat_plan,
+                                            "title": "分类待定档",
+                                            "liveStatus": "PLANNING",
+                                            "isCancelled": False,
+                                            "startedAt": None,
+                                            "startsAt": None,
+                                            "liveStreamings": [],
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }, {}
+            if op in ("ArchiveDetail", "EpisodeDetail"):
+                req_id = variables.get("episodeId") or variables.get("id")
+                if req_id == gid_gold:
+                    return 200, {
+                        "data": {
+                            "viewer": None,
+                            "node": {
+                                "id": gid_gold,
+                                "title": "匿名视角 Gold 回放",
+                                "liveStatus": "ENDED",
+                                "hasArchive": True,
+                                "requiresGoldSubscription": True,
+                                "archiveStreamings": [],
+                            },
+                        }
+                    }, {}
+            return 200, {"data": {}}, {}
+
+        edge_client = _make_client(fake_edge_cases)
+        edge_eps, edge_meta = edge_client.fetch_schedule()
+        edge_by_eid = {e.eid: e for e in edge_eps}
+        self.assertIn("41007", edge_by_eid)
+        self.assertEqual(edge_by_eid["41007"].live_status, "PLANNING")
+        self.assertIsNone(edge_by_eid["41007"].start_ts)
+        self.assertEqual(edge_by_eid["41003"].archive_status, "gold_required")
+        self.assertFalse(edge_by_eid["41003"].has_archive)
+        self.assertTrue(edge_by_eid["41008"].is_cancelled)
+        self.assertFalse(edge_by_eid["41008"].is_live)
+        self.assertNotEqual(edge_by_eid["41008"].live_status, "ON_AIR")
+        self.assertEqual(edge_meta["on_air_count"], 0)
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_MEMBERSHIP_REQUIRED"):
+            edge_client.resolve_archive("41003", "main")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_MEMBERSHIP_REQUIRED"):
+            edge_client.list_archive_cameras("41003")
+
+        # Direct cancelled node inside TopPage.onAirEpisodes must NOT enter on_air bucket or inflate on_air_count
+        gid_direct_cancel = episode_gid(41009)
+
+        def fake_direct_onair_cancel(method, url, headers, body, timeout):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            if payload.get("operationName") == "TopPage":
+                return 200, {
+                    "data": {
+                        "onAirEpisodes": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": gid_direct_cancel,
+                                        "title": "在播连接直接取消",
+                                        "liveStatus": "ON_AIR",
+                                        "isCancelled": True,
+                                        "startedAt": "2026-12-30T10:00:00Z",
+                                        "liveStreamings": [],
+                                    }
+                                }
+                            ]
+                        },
+                        "scheduledEpisodes": {"edges": []},
+                    }
+                }, {}
+            return 200, {"data": {}}, {}
+
+        direct_eps, direct_meta = _make_client(fake_direct_onair_cancel).fetch_schedule()
+        self.assertEqual(len(direct_eps), 1)
+        self.assertEqual(direct_eps[0].eid, "41009")
+        self.assertFalse(direct_eps[0].is_live)
+        self.assertTrue(direct_eps[0].is_cancelled)
+        self.assertNotEqual(direct_eps[0].live_status, "ON_AIR")
+        self.assertEqual(direct_meta["on_air_count"], 0)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ from .metadata import (
     extract_program_fields,
     extract_public_episode_html,
     merge_episode_meta,
+    normalize_archive_status,
     normalize_cameras,
+    normalize_live_status,
     numeric_episode,
     parse_episode_ref,
     parse_iso_epoch,
@@ -826,11 +828,94 @@ class SourceClient:
         return data
 
     @staticmethod
+    def _extract_viewer_is_gold(data: object) -> bool | None:
+        if not isinstance(data, dict):
+            return None
+        if "viewer" in data and data.get("viewer") is None:
+            return False
+        viewer = data.get("viewer")
+        if not isinstance(viewer, dict):
+            return None
+        if "gold" in viewer or "platinum" in viewer:
+            return bool(viewer.get("gold") or viewer.get("platinum"))
+        return None
+
+    @staticmethod
+    def _derive_archive_state(
+        node: dict,
+        *,
+        archive_cams: tuple[str, ...] | list[str],
+        is_ended_source: bool,
+        source_field: str = "",
+        viewer_is_gold: bool | None = None,
+    ) -> tuple[bool, str]:
+        if node.get("isCancelled") is True:
+            return False, "unavailable"
+        if source_field == "convertingArchiveEpisodes":
+            return False, "converting"
+        if archive_cams:
+            return True, "available"
+        raw_has_archive = node.get("hasArchive")
+        requires_gold = node.get("requiresGoldSubscription") is True
+        raw_live_status = normalize_live_status(node.get("liveStatus"))
+        is_ended = is_ended_source or raw_live_status == "ENDED"
+        if source_field == "goldArchiveEpisodes" or (requires_gold and raw_has_archive is True):
+            if viewer_is_gold is not True:
+                return False, "gold_required"
+            return True, "available"
+        if source_field == "freeArchiveEpisodes" or raw_has_archive is True:
+            if requires_gold and viewer_is_gold is not True:
+                return False, "gold_required"
+            return True, "available"
+        if is_ended and raw_has_archive is False:
+            return False, "unavailable"
+        return False, ""
+
+    @staticmethod
+    def _diagnose_empty_live_node(node: dict, *, now_ts: int | None = None) -> str | None:
+        if node.get("isCancelled") is True:
+            return "EPISODE_CANCELLED"
+        live_status = normalize_live_status(node.get("liveStatus"))
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        ended_ts = parse_iso_epoch(node.get("endedAt"))
+        if live_status == "ENDED" or (ended_ts is not None and ended_ts <= now):
+            return "EPISODE_LIVE_ENDED"
+        if live_status in ("SCHEDULED", "PLANNING"):
+            return "EPISODE_NOT_STARTED"
+        return None
+
+    @classmethod
+    def _diagnose_empty_archive_node(
+        cls,
+        node: dict,
+        *,
+        data: object = None,
+        now_ts: int | None = None,
+    ) -> str:
+        if node.get("isCancelled") is True:
+            return "EPISODE_CANCELLED"
+        raw_has_archive = node.get("hasArchive")
+        requires_gold = node.get("requiresGoldSubscription") is True
+        viewer_is_gold = cls._extract_viewer_is_gold(data)
+        if raw_has_archive is True and requires_gold and viewer_is_gold is not True:
+            return "ARCHIVE_MEMBERSHIP_REQUIRED"
+        live_status = normalize_live_status(node.get("liveStatus"))
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        ended_ts = parse_iso_epoch(node.get("endedAt"))
+        is_ended = live_status == "ENDED" or (ended_ts is not None and ended_ts <= now)
+        if raw_has_archive is False and is_ended:
+            return "ARCHIVE_UNAVAILABLE"
+        return "ARCHIVE_NOT_READY"
+
+    @classmethod
     def _parse_schedule_node(
+        cls,
         node: object,
         *,
         is_live: bool,
         is_ended_source: bool,
+        source_field: str = "",
+        viewer_is_gold: bool | None = None,
     ) -> tuple[EpisodeMeta, bool] | None:
         if not isinstance(node, dict) or not node.get("id"):
             return None
@@ -839,26 +924,43 @@ class SourceClient:
         except ValueError:
             return None
         gid = episode_gid(eid)
+        live_status = normalize_live_status(node.get("liveStatus"))
+        if not live_status:
+            if is_live:
+                live_status = "ON_AIR"
+            elif is_ended_source:
+                live_status = "ENDED"
+            elif source_field == "scheduledEpisodes":
+                live_status = "SCHEDULED"
+        is_cancelled = node.get("isCancelled") is True
+        if is_cancelled and live_status == "ON_AIR":
+            live_status = "ENDED"
         start_ts = parse_iso_epoch(node.get("startedAt"))
         if start_ts is None:
             start_ts = parse_iso_epoch(node.get("startsAt"))
-        if start_ts is None:
+        if start_ts is None and live_status != "PLANNING":
             return None
         end_ts = parse_iso_epoch(node.get("endedAt"))
-        if end_ts is not None and end_ts < start_ts:
+        if end_ts is not None and start_ts is not None and end_ts < start_ts:
             end_ts = None
         if end_ts is None:
             candidate_end = parse_iso_epoch(node.get("endsAt"))
-            if candidate_end is not None and candidate_end >= start_ts:
+            if candidate_end is not None and (start_ts is None or candidate_end >= start_ts):
                 end_ts = candidate_end
         has_explicit_end = end_ts is not None
-        if end_ts is None:
+        if end_ts is None and start_ts is not None:
             end_ts = start_ts + LIVE_ESTIMATE_SECONDS
         program_id, series, cast = extract_program_fields(node)
         description = _extract_description(node)
         archive_cams = normalize_cameras(node.get("archiveStreamings"))
-        raw_has_archive = node.get("hasArchive")
-        has_archive = bool(archive_cams) or (raw_has_archive is True)
+        has_archive, archive_status = cls._derive_archive_state(
+            node,
+            archive_cams=archive_cams,
+            is_ended_source=is_ended_source,
+            source_field=source_field,
+            viewer_is_gold=viewer_is_gold,
+        )
+        effective_live = bool(is_live and not is_cancelled and live_status != "ENDED")
         cameras = archive_cams if is_ended_source else normalize_cameras(node.get("liveStreamings"))
         title = str(node.get("title") or "标题待公布")[:250]
         return (
@@ -872,25 +974,55 @@ class SourceClient:
                 description=description,
                 start_ts=start_ts,
                 end_ts=end_ts,
-                is_live=is_live,
+                is_live=effective_live,
                 cameras=cameras,
                 has_archive=has_archive,
+                live_status=live_status,
+                archive_status=archive_status,
+                is_cancelled=is_cancelled,
             ),
             has_explicit_end,
         )
 
     @staticmethod
+    def _merge_archive_state(
+        existing: EpisodeMeta,
+        incoming: EpisodeMeta,
+    ) -> tuple[bool, str]:
+        if existing.is_cancelled or incoming.is_cancelled:
+            return False, "unavailable"
+        # Playable archive stream URLs from either side beat speculative hints.
+        if incoming.archive_status == "available" and incoming.cameras:
+            return True, "available"
+        if existing.archive_status == "available" and existing.cameras:
+            return True, "available"
+        rank = {
+            "": 0,
+            "unavailable": 1,
+            "available": 2,
+            "converting": 3,
+            "gold_required": 4,
+        }
+        st_ex = normalize_archive_status(existing.archive_status)
+        st_in = normalize_archive_status(incoming.archive_status)
+        chosen = st_in if rank.get(st_in, 0) > rank.get(st_ex, 0) else st_ex
+        if chosen:
+            return (chosen == "available"), chosen
+        return (existing.has_archive or incoming.has_archive), ""
+
+    @classmethod
     def _merge_schedule_episode(
+        cls,
         existing: EpisodeMeta,
         incoming: EpisodeMeta,
         *,
         existing_explicit_end: bool = False,
         incoming_explicit_end: bool = False,
     ) -> tuple[EpisodeMeta, bool]:
-        if existing.is_live and not incoming.is_live:
+        merged_cancelled = bool(existing.is_cancelled or incoming.is_cancelled)
+        if existing.is_live and not incoming.is_live and not merged_cancelled:
             return existing, existing_explicit_end
-
-        if not existing.is_live and incoming.is_live:
+        if not existing.is_live and incoming.is_live and not merged_cancelled:
             title = (
                 existing.title
                 if incoming.title == "标题待公布" and existing.title != "标题待公布"
@@ -926,6 +1058,9 @@ class SourceClient:
                     is_live=True,
                     cameras=incoming.cameras,
                     has_archive=incoming.has_archive,
+                    live_status=incoming.live_status or "ON_AIR",
+                    archive_status=incoming.archive_status,
+                    is_cancelled=False,
                 ),
                 explicit_end,
             )
@@ -951,6 +1086,16 @@ class SourceClient:
         else:
             end_ts = existing.end_ts if existing.end_ts is not None else incoming.end_ts
             explicit_end = False
+        has_archive, archive_status = cls._merge_archive_state(existing, incoming)
+        live_status = existing.live_status or incoming.live_status
+        if merged_cancelled and live_status == "ON_AIR":
+            live_status = (
+                incoming.live_status
+                if (incoming.live_status and incoming.live_status != "ON_AIR")
+                else "ENDED"
+            )
+        elif incoming.live_status == "ENDED" and not existing.is_live:
+            live_status = "ENDED"
         return (
             EpisodeMeta(
                 eid=existing.eid,
@@ -962,9 +1107,12 @@ class SourceClient:
                 description=existing.description or incoming.description,
                 start_ts=start_ts,
                 end_ts=end_ts,
-                is_live=existing.is_live,
+                is_live=existing.is_live and not merged_cancelled,
                 cameras=existing.cameras or incoming.cameras,
-                has_archive=existing.has_archive or incoming.has_archive,
+                has_archive=has_archive,
+                live_status=live_status,
+                archive_status=archive_status,
+                is_cancelled=merged_cancelled,
             ),
             explicit_end,
         )
@@ -1023,6 +1171,8 @@ class SourceClient:
                 bucket_sets[bucket].discard(eid)
                 bucket_order[bucket] = [item for item in bucket_order[bucket] if item != eid]
 
+        viewer_is_gold_box: list[bool | None] = [self._extract_viewer_is_gold(data)]
+
         def ingest_connection(
             container: dict,
             field_name: str,
@@ -1045,6 +1195,8 @@ class SourceClient:
                     node,
                     is_live=is_live,
                     is_ended_source=(bucket == "ended"),
+                    source_field=field_name,
+                    viewer_is_gold=viewer_is_gold_box[0],
                 )
                 if parsed_pair is None:
                     continue
@@ -1053,7 +1205,12 @@ class SourceClient:
                 if existing is None:
                     by_eid[parsed.eid] = parsed
                     explicit_end_by_eid[parsed.eid] = inc_explicit_end
-                    add_to_bucket(bucket, parsed.eid)
+                    target_bucket = bucket
+                    if bucket == "on_air" and (parsed.is_cancelled or not parsed.is_live):
+                        target_bucket = "scheduled"
+                        if top_count_key == "onAirEpisodes":
+                            top_counts["onAirEpisodes"] = max(0, top_counts["onAirEpisodes"] - 1)
+                    add_to_bucket(target_bucket, parsed.eid)
                 else:
                     merged, merged_explicit_end = self._merge_schedule_episode(
                         existing,
@@ -1067,11 +1224,20 @@ class SourceClient:
                         add_to_bucket("on_air", parsed.eid)
                         remove_from_bucket("scheduled", parsed.eid)
                         remove_from_bucket("ended", parsed.eid)
+                    elif merged.is_cancelled and parsed.eid in bucket_sets["on_air"]:
+                        remove_from_bucket("on_air", parsed.eid)
+                        top_counts["onAirEpisodes"] = max(0, top_counts["onAirEpisodes"] - 1)
+                        add_to_bucket("scheduled" if bucket == "on_air" else bucket, parsed.eid)
                     elif (
                         parsed.eid not in bucket_sets["scheduled"]
                         and parsed.eid not in bucket_sets["ended"]
                     ):
-                        add_to_bucket(bucket, parsed.eid)
+                        target_bucket = (
+                            "scheduled"
+                            if (bucket == "on_air" and (merged.is_cancelled or not merged.is_live))
+                            else bucket
+                        )
+                        add_to_bucket(target_bucket, parsed.eid)
             page_info = page.get("pageInfo")
             return True, len(edges), page_info if isinstance(page_info, dict) else None
 
@@ -1216,6 +1382,8 @@ class SourceClient:
                     if ended_lim > 0:
                         ended_supplement_failed = True
                     break
+                if viewer_is_gold_box[0] is None:
+                    viewer_is_gold_box[0] = self._extract_viewer_is_gold(fav_data)
                 if include_on_air:
                     fav_air_ok, _, _ = ingest_connection(
                         fav_data, "onAirEpisodes", is_live=True, bucket="on_air"
@@ -1305,7 +1473,10 @@ class SourceClient:
                     cat_sched_ok, _, _ = ingest_connection(
                         cat_node, "scheduledEpisodes", is_live=False, bucket="scheduled"
                     )
-                    if cat_sched_ok:
+                    cat_plan_ok, _, _ = ingest_connection(
+                        cat_node, "planningEpisodes", is_live=False, bucket="scheduled"
+                    )
+                    if cat_sched_ok or cat_plan_ok:
                         categories_sched_ran = True
 
         # Enforce caller-requested bucket limits consistently on returned episodes
@@ -1443,20 +1614,42 @@ class SourceClient:
         archive_cameras = list(normalize_cameras(node.get("archiveStreamings")))
         now_ts = int(time.time())
         ended_ts = parse_iso_epoch(node.get("endedAt"))
-        is_ended = ended_ts is not None and ended_ts <= now_ts
+        live_status = normalize_live_status(node.get("liveStatus"))
+        is_cancelled = node.get("isCancelled") is True
+        if is_cancelled and live_status == "ON_AIR":
+            live_status = "ENDED"
+        is_ended = (
+            is_cancelled
+            or live_status == "ENDED"
+            or (ended_ts is not None and ended_ts <= now_ts)
+        )
         has_live = bool(live_cameras) and not is_ended
-        has_archive = bool(archive_cameras)
+        if not live_status:
+            if has_live:
+                live_status = "ON_AIR"
+            elif is_ended:
+                live_status = "ENDED"
+        viewer_is_gold = self._extract_viewer_is_gold(data)
+        has_archive, archive_status = self._derive_archive_state(
+            node,
+            archive_cams=archive_cameras,
+            is_ended_source=is_ended,
+            viewer_is_gold=viewer_is_gold,
+        )
         episode_cameras = tuple(live_cameras if has_live else archive_cameras)
 
         started_ts = parse_iso_epoch(node.get("startedAt"))
         if started_ts is None:
             started_ts = parse_iso_epoch(node.get("startsAt"))
         if started_ts is not None:
-            start_ts = started_ts
-            end_ts = ended_ts if ended_ts is not None else start_ts + LIVE_ESTIMATE_SECONDS
+            start_ts: int | None = started_ts
+            end_ts: int | None = ended_ts if ended_ts is not None else start_ts + LIVE_ESTIMATE_SECONDS
         elif ended_ts is not None:
             end_ts = ended_ts
             start_ts = max(86_400, end_ts - LIVE_ESTIMATE_SECONDS)
+        elif live_status == "PLANNING":
+            start_ts = None
+            end_ts = None
         else:
             start_ts = now_ts
             end_ts = now_ts + LIVE_ESTIMATE_SECONDS
@@ -1476,6 +1669,9 @@ class SourceClient:
             is_live=has_live,
             cameras=episode_cameras,
             has_archive=has_archive,
+            live_status=live_status,
+            archive_status=archive_status,
+            is_cancelled=is_cancelled,
         )
 
         if enrich_public and not (episode.series and episode.program_id and episode.cast):
@@ -1489,6 +1685,9 @@ class SourceClient:
             "episode": episode,
             "has_live": has_live,
             "has_archive": has_archive,
+            "live_status": live_status,
+            "archive_status": archive_status,
+            "is_cancelled": is_cancelled,
             "live_cameras": live_cameras,
             "archive_cameras": archive_cameras,
         }
@@ -1641,6 +1840,9 @@ class SourceClient:
             raise RuntimeError("UNBOUND_EPISODE")
         raw_streams = node.get("archiveStreamings")
         if raw_streams is None or (isinstance(raw_streams, list) and len(raw_streams) == 0):
+            diag_err = self._diagnose_empty_archive_node(node, data=data)
+            if diag_err != "ARCHIVE_NOT_READY":
+                raise RuntimeError(diag_err)
             return []
         streams = _find_streams(raw_streams)
         if not streams:
@@ -1711,6 +1913,10 @@ class SourceClient:
             raise RuntimeError("UNBOUND_EPISODE")
         raw_streams = node.get("liveStreamings")
         streams = _find_streams(raw_streams if raw_streams is not None else [])
+        if not streams:
+            diag_err = self._diagnose_empty_live_node(node)
+            if diag_err is not None:
+                raise RuntimeError(diag_err)
         stream = _pick_stream(streams, preferred)
         if not stream:
             raise RuntimeError("STREAM_TARGET_NOT_FOUND")
@@ -1744,7 +1950,7 @@ class SourceClient:
             raise RuntimeError("UNBOUND_EPISODE")
         raw_streams = node.get("archiveStreamings")
         if raw_streams is None or (isinstance(raw_streams, list) and len(raw_streams) == 0):
-            raise RuntimeError("ARCHIVE_NOT_READY")
+            raise RuntimeError(self._diagnose_empty_archive_node(node, data=data))
         streams = _find_streams(raw_streams)
         stream = _pick_stream(streams, preferred)
         if not stream:

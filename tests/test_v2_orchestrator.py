@@ -1714,6 +1714,197 @@ class OrchestratorTests(unittest.TestCase):
         self.assertTrue(live_out.file_path.is_file())
         self.assertEqual(len(self.db.list_artifacts(eid="9904", active_only=True)), 2)
 
+    def test_episode_state_granularity_guards_and_terminal_archive_settlement(self) -> None:
+        now_ts = int(self.clock())
+        self.db.upsert_episodes([
+            EpisodeMeta(
+                eid="9910",
+                gid=episode_gid("9910"),
+                title="回放已过期测试",
+                program_id="610",
+                series="状态细粒度系列",
+                start_ts=now_ts - 7200,
+                end_ts=now_ts - 3600,
+                is_live=False,
+                cameras=(),
+                has_archive=False,
+                live_status="ENDED",
+                archive_status="unavailable",
+            ),
+            EpisodeMeta(
+                eid="9911",
+                gid=episode_gid("9911"),
+                title="已取消场次测试",
+                program_id="610",
+                series="状态细粒度系列",
+                start_ts=now_ts + 3600,
+                end_ts=now_ts + 7200,
+                is_live=False,
+                cameras=("main",),
+                live_status="SCHEDULED",
+                is_cancelled=True,
+            ),
+            EpisodeMeta(
+                eid="9912",
+                gid=episode_gid("9912"),
+                title="待定档无开播时间",
+                program_id="610",
+                series="状态细粒度系列",
+                start_ts=None,
+                end_ts=None,
+                is_live=False,
+                cameras=("main",),
+                live_status="PLANNING",
+            ),
+            EpisodeMeta(
+                eid="9913",
+                gid=episode_gid("9913"),
+                title="停播空机位误报守卫",
+                program_id="610",
+                series="状态细粒度系列",
+                start_ts=now_ts - 60,
+                end_ts=now_ts + 3600,
+                is_live=True,
+                cameras=("main", "secondary"),
+                live_status="ON_AIR",
+            ),
+            EpisodeMeta(
+                eid="9914",
+                gid=episode_gid("9914"),
+                title="自愈遇回放不可用立刻收口",
+                program_id="610",
+                series="状态细粒度系列",
+                start_ts=now_ts - 60,
+                end_ts=now_ts + 3600,
+                is_live=True,
+                cameras=("main",),
+                live_status="ON_AIR",
+            ),
+        ])
+        def _unexpected_hls(*args, **kwargs):
+            raise AssertionError("hls_runner should not be invoked for pre-flight terminal errors")
+
+        orch = self._make_orch(
+            hls_runner=_unexpected_hls,
+            deliver_fn=_make_deliver_fn([_make_metrics(duration_s=120.0)]),
+        )
+
+        # 1. Refuses booking mode='live' on ended episode & any booking on cancelled episode
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_LIVE_ENDED"):
+            orch.book_episode("9910", cameras=("main",), mode="live")
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
+            orch.book_episode("9911", cameras=("main",), mode="live")
+
+        # 1b. add_episode_by_ref(mode="vod") enforces unavailable/gold_required guards while allowing converting
+        ep_unavail = EpisodeMeta(
+            eid="9915",
+            gid=episode_gid("9915"),
+            title="VOD 不可用",
+            start_ts=now_ts - 7200,
+            end_ts=now_ts - 3600,
+            live_status="ENDED",
+            archive_status="unavailable",
+        )
+        ep_gold = EpisodeMeta(
+            eid="9916",
+            gid=episode_gid("9916"),
+            title="VOD 需会员",
+            start_ts=now_ts - 7200,
+            end_ts=now_ts - 3600,
+            live_status="ENDED",
+            archive_status="gold_required",
+        )
+        ep_conv = EpisodeMeta(
+            eid="9917",
+            gid=episode_gid("9917"),
+            title="VOD 转码中",
+            start_ts=now_ts - 7200,
+            end_ts=now_ts - 3600,
+            live_status="ENDED",
+            archive_status="converting",
+        )
+        self.source.lookup_results["9915"] = {"episode": ep_unavail, "has_live": False}
+        self.source.lookup_results["9916"] = {"episode": ep_gold, "has_live": False}
+        self.source.lookup_results["9917"] = {"episode": ep_conv, "has_live": False}
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_UNAVAILABLE"):
+            orch.add_episode_by_ref("9915", mode="vod")
+        with self.assertRaisesRegex(RuntimeError, "ARCHIVE_MEMBERSHIP_REQUIRED"):
+            orch.add_episode_by_ref("9916", mode="vod")
+        conv_added = orch.add_episode_by_ref("9917", mode="vod")
+        self.assertEqual(conv_added["mode"], "vod")
+        self.assertEqual(len(conv_added["jobs"]), 1)
+        # Cancel the converting VOD job before testing tick() on cancelled/planning episodes
+        self.assertTrue(orch.cancel_job(conv_added["jobs"][0]["job_id"]))
+
+        # 2. tick() auto-cancels pre-existing booked jobs for cancelled episodes and ignores PLANNING episodes without start_ts
+        j_cancel = self.db.upsert_job("9911", camera="main", mode="live", state="BOOKED")
+        j_plan = self.db.upsert_job("9912", camera="main", mode="live", state="BOOKED")
+        self.assertEqual(orch.tick(now=float(now_ts)), [])
+        self.assertEqual(self.db.get_job(j_cancel["job_id"])["state"], "CANCELLED")
+        self.assertEqual(self.db.get_job(j_plan["job_id"])["state"], "BOOKED")
+
+        # 3. _resolve_camera_for_job when list_live_cameras == [] must NOT falsely raise NO_CAMERA
+        self.source.live_cameras["9913"] = []
+        j_live_empty = self.db.upsert_job("9913", camera="secondary", mode="live", state="BOOKED")
+        res_empty = orch.run_job(j_live_empty["job_id"])
+        self.assertEqual(res_empty.final_state, "FAILED")
+        self.assertEqual(self.db.get_job(j_live_empty["job_id"])["last_error"], "LIVE_STREAM_UNAVAILABLE")
+        self.assertNotIn("NO_CAMERA", self.db.get_job(j_live_empty["job_id"])["last_error"])
+
+        # Ended episode with empty live cameras yields EPISODE_LIVE_ENDED (not NO_CAMERA)
+        self.source.live_cameras["9910"] = []
+        j_live_ended = self.db.upsert_job("9910", camera="secondary", mode="live", state="BOOKED")
+        res_ended = orch.run_job(j_live_ended["job_id"])
+        self.assertEqual(res_ended.final_state, "FAILED")
+        self.assertEqual(self.db.get_job(j_live_ended["job_id"])["last_error"], "EPISODE_LIVE_ENDED")
+
+        # 4. Standalone VOD hitting ARCHIVE_UNAVAILABLE fails immediately (0 retries, no HEALING_WAIT)
+        self.source.archive_cameras["9910"] = ["main"]
+        self.source.archive_targets[("9910", "main")] = RuntimeError("ARCHIVE_UNAVAILABLE")
+        j_vod_unavail = self.db.upsert_job("9910", camera="main", mode="vod", state="BOOKED", auto_replay=True)
+        res_vod = orch.run_job(j_vod_unavail["job_id"])
+        self.assertEqual(res_vod.final_state, "FAILED")
+        row_vod = self.db.get_job(j_vod_unavail["job_id"])
+        self.assertEqual(row_vod["last_error"], "ARCHIVE_UNAVAILABLE")
+        self.assertEqual(row_vod["retries"], 0)
+
+        # 5. Live->VOD healing hitting ARCHIVE_MEMBERSHIP_REQUIRED keeps live artifact & settles DONE immediately
+        self.source.live_cameras["9914"] = ["main"]
+        self.source.live_targets[("9914", "main")] = StreamTarget(
+            url="https://cdn.example/live/9914.m3u8", mode="live", episode_id="9914", camera="main"
+        )
+        self.source.archive_cameras["9914"] = ["main"]
+        self.source.archive_targets[("9914", "main")] = RuntimeError("ARCHIVE_MEMBERSHIP_REQUIRED")
+
+        def live_with_gap_hls(url, staging_path, cfg, **kwargs):
+            p = Path(staging_path)
+            p.write_bytes(b"live-with-gap")
+            return HlsResult(
+                staging_path=p,
+                mode="live",
+                ended_cleanly=True,
+                cancelled=False,
+                stop_reason="ENDLIST",
+                bytes_written=13,
+                duration_s=120.0,
+                expected_duration_s=124.0,
+                segments_written=30,
+                segments_missing=1,
+                gaps=[SegmentGap(seq=1, duration_s=4.0, reason="FETCH_FAILED")],
+            )
+
+        orch_heal = self._make_orch(
+            hls_runner=live_with_gap_hls,
+            deliver_fn=_make_deliver_fn([_make_metrics(duration_s=120.0)]),
+        )
+        j_heal = orch_heal.book_episode("9914", cameras=("main",), mode="live")[0]
+        out_live = orch_heal.run_job(j_heal["job_id"])
+        self.assertEqual(out_live.final_state, "HEALING_WAIT")
+        out_heal = orch_heal.run_job(j_heal["job_id"])
+        self.assertEqual(out_heal.final_state, "DONE")
+        self.assertEqual(self.db.get_job(j_heal["job_id"])["state"], "DONE")
+        self.assertEqual(len(self.db.list_artifacts(eid="9914", active_only=True)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .metadata import normalize_archive_status, normalize_live_status
 from .naming import (
     DEFAULT_UNCLASSIFIED_SERIES,
     ensure_within,
@@ -32,7 +33,7 @@ from .util import (
     write_json_atomic,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_FILENAME = "app.sqlite"
 VALID_CONTAINERS = frozenset({"mp4", "ts"})
 VALID_THEMES = frozenset({"system", "light", "dark"})
@@ -150,6 +151,9 @@ CREATE TABLE IF NOT EXISTS episodes(
     is_live INTEGER NOT NULL DEFAULT 0,
     cameras_json TEXT NOT NULL DEFAULT '[]',
     has_archive INTEGER NOT NULL DEFAULT 0,
+    live_status TEXT NOT NULL DEFAULT '',
+    archive_status TEXT NOT NULL DEFAULT '',
+    is_cancelled INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 
@@ -433,6 +437,7 @@ def _row_to_episode(row: sqlite3.Row) -> dict[str, Any]:
             cameras = []
     except (TypeError, ValueError):
         cameras = []
+    row_keys = set(row.keys())
     return {
         "eid": row["eid"],
         "gid": row["gid"],
@@ -446,6 +451,9 @@ def _row_to_episode(row: sqlite3.Row) -> dict[str, Any]:
         "is_live": bool(row["is_live"]),
         "cameras": cameras,
         "has_archive": bool(row["has_archive"]),
+        "live_status": str(row["live_status"] or "") if "live_status" in row_keys else "",
+        "archive_status": str(row["archive_status"] or "") if "archive_status" in row_keys else "",
+        "is_cancelled": bool(row["is_cancelled"]) if "is_cancelled" in row_keys else False,
         "updated_at": row["updated_at"],
     }
 
@@ -511,6 +519,7 @@ class AppDB:
                             else:
                                 # Ensure upgraded columns exist if DB had user_version==0 with legacy tables
                                 self._ensure_artifact_columns(wdb)
+                                self._ensure_episode_columns(wdb)
                             wdb.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @staticmethod
@@ -521,9 +530,27 @@ class AppDB:
                 "ALTER TABLE artifacts ADD COLUMN continuity_json TEXT NOT NULL DEFAULT ''"
             )
 
+    @staticmethod
+    def _ensure_episode_columns(db: sqlite3.Connection) -> None:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(episodes)")}
+        if "live_status" not in cols:
+            db.execute(
+                "ALTER TABLE episodes ADD COLUMN live_status TEXT NOT NULL DEFAULT ''"
+            )
+        if "archive_status" not in cols:
+            db.execute(
+                "ALTER TABLE episodes ADD COLUMN archive_status TEXT NOT NULL DEFAULT ''"
+            )
+        if "is_cancelled" not in cols:
+            db.execute(
+                "ALTER TABLE episodes ADD COLUMN is_cancelled INTEGER NOT NULL DEFAULT 0"
+            )
+
     def _migrate_schema(self, db: sqlite3.Connection, from_version: int) -> None:
         if from_version < 2:
             self._ensure_artifact_columns(db)
+        if from_version < 3:
+            self._ensure_episode_columns(db)
 
     def _open_configured_conn(self) -> sqlite3.Connection:
         last_exc: sqlite3.OperationalError | None = None
@@ -957,9 +984,15 @@ class AppDB:
                 cameras = []
             cameras_json = json.dumps(cameras, ensure_ascii=False)
             has_archive = 1 if bool(_extract_field(item, "has_archive", default=False)) else 0
+            live_status = normalize_live_status(_extract_field(item, "live_status", default=""))
+            archive_status = normalize_archive_status(
+                _extract_field(item, "archive_status", default="")
+            )
+            is_cancelled = 1 if bool(_extract_field(item, "is_cancelled", default=False)) else 0
             rows.append((
                 eid, gid, title, program_id, series, cast_name, description,
-                start_ts, end_ts, is_live, cameras_json, has_archive, now,
+                start_ts, end_ts, is_live, cameras_json, has_archive,
+                live_status, archive_status, is_cancelled, now,
             ))
         if not rows:
             return 0
@@ -968,8 +1001,9 @@ class AppDB:
                 """
                 INSERT INTO episodes(
                     eid, gid, title, program_id, series, cast_name, description,
-                    start_ts, end_ts, is_live, cameras_json, has_archive, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    start_ts, end_ts, is_live, cameras_json, has_archive,
+                    live_status, archive_status, is_cancelled, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(eid) DO UPDATE SET
                     gid = CASE WHEN excluded.gid != '' THEN excluded.gid ELSE episodes.gid END,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE episodes.title END,
@@ -981,7 +1015,14 @@ class AppDB:
                     end_ts = COALESCE(excluded.end_ts, episodes.end_ts),
                     is_live = excluded.is_live,
                     cameras_json = CASE WHEN excluded.cameras_json != '[]' THEN excluded.cameras_json ELSE episodes.cameras_json END,
-                    has_archive = MAX(episodes.has_archive, excluded.has_archive),
+                    has_archive = CASE
+                        WHEN excluded.archive_status IN ('unavailable', 'gold_required', 'converting') THEN 0
+                        WHEN excluded.archive_status = 'available' THEN 1
+                        ELSE MAX(episodes.has_archive, excluded.has_archive)
+                    END,
+                    live_status = CASE WHEN excluded.live_status != '' THEN excluded.live_status ELSE episodes.live_status END,
+                    archive_status = CASE WHEN excluded.archive_status != '' THEN excluded.archive_status ELSE episodes.archive_status END,
+                    is_cancelled = CASE WHEN excluded.live_status != '' OR excluded.is_cancelled = 1 THEN excluded.is_cancelled ELSE episodes.is_cancelled END,
                     updated_at = excluded.updated_at
                 """,
                 rows,
@@ -1021,9 +1062,15 @@ class AppDB:
                 cameras = []
             cameras_json = json.dumps(cameras, ensure_ascii=False)
             has_archive = 1 if bool(_extract_field(item, "has_archive", default=False)) else 0
+            live_status = normalize_live_status(_extract_field(item, "live_status", default=""))
+            archive_status = normalize_archive_status(
+                _extract_field(item, "archive_status", default="")
+            )
+            is_cancelled = 1 if bool(_extract_field(item, "is_cancelled", default=False)) else 0
             rows.append((
                 eid, gid, title, program_id, series, cast_name, description,
-                start_ts, end_ts, is_live, cameras_json, has_archive, now,
+                start_ts, end_ts, is_live, cameras_json, has_archive,
+                live_status, archive_status, is_cancelled, now,
             ))
             if program_id:
                 programs.append((program_id, series, cast_name))
@@ -1034,8 +1081,9 @@ class AppDB:
                 """
                 INSERT INTO episodes(
                     eid, gid, title, program_id, series, cast_name, description,
-                    start_ts, end_ts, is_live, cameras_json, has_archive, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    start_ts, end_ts, is_live, cameras_json, has_archive,
+                    live_status, archive_status, is_cancelled, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(eid) DO UPDATE SET
                     gid = CASE WHEN excluded.gid != '' THEN excluded.gid ELSE episodes.gid END,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE episodes.title END,
@@ -1047,7 +1095,14 @@ class AppDB:
                     end_ts = COALESCE(excluded.end_ts, episodes.end_ts),
                     is_live = excluded.is_live,
                     cameras_json = CASE WHEN excluded.cameras_json != '[]' THEN excluded.cameras_json ELSE episodes.cameras_json END,
-                    has_archive = MAX(episodes.has_archive, excluded.has_archive),
+                    has_archive = CASE
+                        WHEN excluded.archive_status IN ('unavailable', 'gold_required', 'converting') THEN 0
+                        WHEN excluded.archive_status = 'available' THEN 1
+                        ELSE MAX(episodes.has_archive, excluded.has_archive)
+                    END,
+                    live_status = CASE WHEN excluded.live_status != '' THEN excluded.live_status ELSE episodes.live_status END,
+                    archive_status = CASE WHEN excluded.archive_status != '' THEN excluded.archive_status ELSE episodes.archive_status END,
+                    is_cancelled = CASE WHEN excluded.live_status != '' OR excluded.is_cancelled = 1 THEN excluded.is_cancelled ELSE episodes.is_cancelled END,
                     updated_at = excluded.updated_at
                 """,
                 rows,

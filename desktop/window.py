@@ -93,15 +93,7 @@ def _primary_cast_name(ep: dict) -> str:
 
 
 def _is_past_episode(ep: dict, now_ts: int) -> bool:
-    if ep.get("is_live"):
-        return False
-    end_ts = ep.get("end_ts")
-    if end_ts is None:
-        return False
-    try:
-        return int(end_ts) <= now_ts
-    except (TypeError, ValueError):
-        return False
+    return services.is_episode_ended(ep, now_ts)
 
 
 def _notice_stable_key(payload: dict | None) -> str:
@@ -179,9 +171,33 @@ def _episode_status_text(ep: dict, jobs: list[dict], artifacts: list[dict]) -> s
         return "失败"
     if "CANCELLED" in states:
         return "已取消"
-    if _is_past_episode(ep, int(time.time())):
-        return "可补录回放" if ep.get("has_archive") else "已结束"
+    arch_state = services.episode_archive_state(ep, int(time.time()))
+    if arch_state == "cancelled":
+        return "场次已取消"
+    if arch_state == "planning":
+        return "待定档"
+    if arch_state == "available":
+        return "可补录回放"
+    if arch_state == "converting":
+        return "回放转码中"
+    if arch_state == "gold_required":
+        return "需 Gold 会员"
+    if arch_state == "unavailable":
+        return "无可用回放"
     return "待开播"
+
+
+_STATUS_TOOLTIPS: dict[str, str] = {
+    "无可用回放": "直播已结束，官方未提供回放或回放已过观看期限",
+    "回放转码中": "直播刚结束，官方回放正在转码上架中，可加入等待补录队列",
+    "需 Gold 会员": "该回放仅限 NATSLIVE Gold 会员观看",
+    "场次已取消": "该场次已被官方取消播出",
+    "待定档": "该场次尚处于企划待定档阶段，尚未公布开播时间",
+}
+
+
+def _status_tooltip(status_text: str) -> str:
+    return _STATUS_TOOLTIPS.get(str(status_text or ""), "")
 
 
 class _TitleScrollArea(W.QScrollArea):
@@ -224,6 +240,10 @@ class _TitleScrollArea(W.QScrollArea):
         self.sync_height()
 
 
+class _ArchiveProbeEmitter(C.QObject):
+    finished = C.Signal(str, object, object)
+
+
 class Window(chrome.FramelessMainWindow):
     """Thin frameless Fluent 3 main window subscribing exclusively to DesktopBackend."""
 
@@ -259,6 +279,12 @@ class Window(chrome.FramelessMainWindow):
         self._last_disk_probe_dir: str = ""
         self._last_disk_text: str = "—"
         self._notice_loc_cache: tuple[tuple, float, dict | None] | None = None
+        self._archive_probe_eid: str = ""
+        self._archive_probe_emitter = _ArchiveProbeEmitter(self)
+        self._archive_probe_emitter.finished.connect(
+            self._on_archive_probe_finished,
+            C.Qt.ConnectionType.QueuedConnection,
+        )
         self._quitting = False
         self._shutdown_done = False
         self._deferred_init_done = False
@@ -540,7 +566,7 @@ class Window(chrome.FramelessMainWindow):
         left_sheet.setObjectName("sheet")
         left_sheet.setMinimumWidth(480)
         left_lay = W.QVBoxLayout(left_sheet)
-        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setContentsMargins(1, 1, 1, 1)
         left_lay.setSpacing(0)
 
         # Context sub-tab strip for Task Hub (4 buckets) & Library (grade filter)
@@ -642,7 +668,7 @@ class Window(chrome.FramelessMainWindow):
         right_sheet.setMinimumWidth(340)
         right_sheet.setMaximumWidth(680)
         right_outer = W.QVBoxLayout(right_sheet)
-        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setContentsMargins(1, 1, 1, 1)
         right_outer.setSpacing(0)
 
         self.inspector_stack = W.QStackedWidget()
@@ -956,6 +982,13 @@ class Window(chrome.FramelessMainWindow):
         book_row.addWidget(self.book_btn, 2)
         book_row.addWidget(self.cancel_btn, 1)
         act_lay.addLayout(book_row)
+
+        self.check_archive_btn = widgets.button(
+            "重新检查回放状态", self._check_selected_archive_status
+        )
+        self.check_archive_btn.setObjectName("check_archive_btn")
+        self.check_archive_btn.setVisible(False)
+        act_lay.addWidget(self.check_archive_btn)
 
         ic_lay.addWidget(actions)
         self.inspector_stack.addWidget(self.inspector_content)
@@ -1802,6 +1835,9 @@ class Window(chrome.FramelessMainWindow):
                     c2 = W.QTableWidgetItem(c2_txt)
                     if c2_kind:
                         c2.setData(C.Qt.UserRole + 4, c2_kind)
+                    c2_tip = _status_tooltip(c2_txt)
+                    if c2_tip:
+                        c2.setToolTip(c2_tip)
                     self.table.setItem(row_idx, 0, c0)
                     self.table.setItem(row_idx, 1, c1)
                     self.table.setItem(row_idx, 2, c2)
@@ -2235,6 +2271,7 @@ class Window(chrome.FramelessMainWindow):
         self.task_cancel_btn.setVisible(False)
         self.task_dismiss_btn.setVisible(False)
         self.task_open_episode_btn.setVisible(False)
+        self.check_archive_btn.setVisible(False)
 
     def _set_inspector_title(self, text: str) -> None:
         clean = str(text or "")
@@ -2643,7 +2680,9 @@ class Window(chrome.FramelessMainWindow):
             ]
             def_cam = str(self.backend.get_setting("default_camera") or "both").strip().lower()
             ctx_streams = None
-        self.status_pill.setText(_episode_status_text(ep, ep_jobs, ep_arts))
+        ep_status_txt = _episode_status_text(ep, ep_jobs, ep_arts)
+        self.status_pill.setText(ep_status_txt)
+        self.status_pill.setToolTip(_status_tooltip(ep_status_txt))
         self.series_lbl.setText(str(ep.get("series") or "单期节目"))
         self.custom_folder_btn.setVisible(bool(ep.get("program_id")))
         self._set_inspector_title(str(ep.get("title") or ""))
@@ -2653,16 +2692,7 @@ class Window(chrome.FramelessMainWindow):
 
         cameras = list(ep.get("cameras") or ())
         known_single_cam = services.is_known_single_camera(ep)
-        if len(cameras) > 1:
-            cam_label_map = {val: lbl for lbl, val in widgets.BOOKING_CAMERA_OPTIONS}
-            def_label = cam_label_map.get(def_cam, "双机位（主+副）")
-            self.multi_cam_lbl.setText(f"该场次提供多机位，默认已选择「{def_label}」，可在下方调整。")
-            self.multi_cam_lbl.setVisible(True)
-        elif known_single_cam:
-            self.multi_cam_lbl.setText("该场次仅提供主机位，已默认按主机位录制。")
-            self.multi_cam_lbl.setVisible(True)
-        else:
-            self.multi_cam_lbl.setVisible(False)
+        arch_state = services.episode_archive_state(ep, int(time.time()))
 
         desc_text = str(ep.get("description") or "").strip()
         if desc_text:
@@ -2682,72 +2712,124 @@ class Window(chrome.FramelessMainWindow):
         booked_jobs = [j for j in active_jobs if j.get("state") == "BOOKED"]
         locked_jobs = [j for j in active_jobs if j.get("state") in ("RUNNING", "HEALING_WAIT")]
         fully_locked = bool(locked_jobs) and not booked_jobs
+        non_recordable = (not active_jobs) and arch_state in (
+            "unavailable",
+            "cancelled",
+            "gold_required",
+            "planning",
+        )
 
-        self.booking_group.setVisible(True)
-        if active_jobs:
-            cams_set = {str(j.get("camera") or "main") for j in active_jobs}
-            cam_val = "both" if len(cams_set) > 1 else next(iter(cams_set))
-            c_idx = self.cam_combo.findData(cam_val)
-            self.cam_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
-            ref_job = booked_jobs[0] if booked_jobs else active_jobs[0]
-            job_mode = str(ref_job.get("mode") or "auto")
-            m_idx = self.mode_box.findData(job_mode if job_mode in ("live", "vod") else "auto")
-            self.mode_box.setCurrentIndex(m_idx if m_idx >= 0 else 0)
-            self.auto_replay_chk.setChecked(any(bool(j.get("auto_replay", True)) for j in active_jobs))
-            q_ov = ref_job.get("quality_override")
-            qi = self.quality_override_combo.findData(q_ov)
-            self.quality_override_combo.setCurrentIndex(qi if qi >= 0 else 0)
-            r_ov = ref_job.get("max_runtime_override")
-            ri = self.runtime_override_combo.findData(r_ov)
-            self.runtime_override_combo.setCurrentIndex(ri if ri >= 0 else 0)
-            is_running = any(j.get("state") == "RUNNING" for j in active_jobs)
-            all_vod = all(str(j.get("mode") or "") == "vod" for j in active_jobs)
-            if is_running:
-                self.cancel_btn.setText("停止录制")
-                self.cancel_btn.setObjectName("danger")
-            elif all_vod:
-                self.cancel_btn.setText("取消补录")
-                self.cancel_btn.setObjectName("subtle_danger")
-            else:
-                self.cancel_btn.setText("取消预约")
-                self.cancel_btn.setObjectName("subtle_danger")
-            self.cancel_btn.style().unpolish(self.cancel_btn)
-            self.cancel_btn.style().polish(self.cancel_btn)
-            self.cancel_btn.setVisible(True)
-            self._inspector_bound_eid = self.key
-            self._inspector_bound_had_jobs = True
-        else:
-            needs_reset = (
-                self._inspector_bound_eid != self.key or self._inspector_bound_had_jobs
+        if non_recordable:
+            state_hints = {
+                "unavailable": "该场直播已结束，当前无可用回放（官方未开放回放或回放已过观看期限）。",
+                "gold_required": "该场回放仅限 NATSLIVE Gold 会员观看；当前账号暂未检测到对应会员权限。",
+                "cancelled": "该场次已被官方取消播出，无需录制。",
+                "planning": "该场次尚处于企划待定档阶段，待官方公布开播时间后即可预约。",
+            }
+            self.multi_cam_lbl.setText(state_hints[arch_state])
+            self.multi_cam_lbl.setVisible(True)
+        elif arch_state == "converting" and not active_jobs:
+            self.multi_cam_lbl.setText(
+                "直播刚结束，官方回放正在转码中；加入等待补录队列后将在上架时自动开始。"
             )
-            if needs_reset:
-                self.mode_box.blockSignals(True)
-                self.mode_box.setCurrentIndex(0)
-                self.mode_box.blockSignals(False)
-                default_cam = "main" if known_single_cam else def_cam
-                dc_idx = self.cam_combo.findData(default_cam)
-                self.cam_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
-                auto_heal = (
-                    _ctx["settings"].get("auto_vod_heal")
-                    if _ctx is not None
-                    else self.backend.get_setting("auto_vod_heal")
-                )
-                self.auto_replay_chk.setChecked(bool(auto_heal))
-                self.quality_override_combo.setCurrentIndex(0)
-                self.runtime_override_combo.setCurrentIndex(0)
-                self._inspector_bound_eid = self.key
-                self._inspector_bound_had_jobs = False
-            self.cancel_btn.setVisible(False)
+            self.multi_cam_lbl.setVisible(True)
+        elif len(cameras) > 1:
+            cam_label_map = {val: lbl for lbl, val in widgets.BOOKING_CAMERA_OPTIONS}
+            def_label = cam_label_map.get(def_cam, "双机位（主+副）")
+            self.multi_cam_lbl.setText(f"该场次提供多机位，默认已选择「{def_label}」，可在下方调整。")
+            self.multi_cam_lbl.setVisible(True)
+        elif known_single_cam:
+            self.multi_cam_lbl.setText("该场次仅提供主机位，已默认按主机位录制。")
+            self.multi_cam_lbl.setVisible(True)
+        else:
+            self.multi_cam_lbl.setVisible(False)
 
-        controls_enabled = not fully_locked
-        self.mode_box.setEnabled(controls_enabled)
-        self.cam_combo.setEnabled(controls_enabled)
-        self.auto_replay_chk.setEnabled(controls_enabled)
-        self.quality_override_combo.setEnabled(controls_enabled)
-        self.runtime_override_combo.setEnabled(controls_enabled)
-        self.book_btn.setEnabled(controls_enabled)
-        self._sync_booking_action_labels(ep=ep, active_jobs=active_jobs, locked_jobs=locked_jobs, fully_locked=fully_locked)
-        self.book_btn.setVisible(True)
+        if non_recordable:
+            self.booking_group.setVisible(False)
+            self.book_btn.setVisible(False)
+            self.cancel_btn.setVisible(False)
+            can_recheck = (not self.offline) and arch_state in (
+                "unavailable",
+                "gold_required",
+                "planning",
+            )
+            probing_any = bool(self._archive_probe_eid)
+            probing_this = bool(probing_any and self._archive_probe_eid == self.key)
+            self.check_archive_btn.setVisible(can_recheck)
+            self.check_archive_btn.setEnabled(can_recheck and not probing_any)
+            if probing_this:
+                self.check_archive_btn.setText("正在核查回放状态…")
+            elif probing_any:
+                self.check_archive_btn.setText("正在核查其他场次…")
+            else:
+                self.check_archive_btn.setText("重新检查回放状态")
+        else:
+            self.check_archive_btn.setVisible(False)
+            self.booking_group.setVisible(True)
+            if active_jobs:
+                cams_set = {str(j.get("camera") or "main") for j in active_jobs}
+                cam_val = "both" if len(cams_set) > 1 else next(iter(cams_set))
+                c_idx = self.cam_combo.findData(cam_val)
+                self.cam_combo.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+                ref_job = booked_jobs[0] if booked_jobs else active_jobs[0]
+                job_mode = str(ref_job.get("mode") or "auto")
+                m_idx = self.mode_box.findData(job_mode if job_mode in ("live", "vod") else "auto")
+                self.mode_box.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+                self.auto_replay_chk.setChecked(any(bool(j.get("auto_replay", True)) for j in active_jobs))
+                q_ov = ref_job.get("quality_override")
+                qi = self.quality_override_combo.findData(q_ov)
+                self.quality_override_combo.setCurrentIndex(qi if qi >= 0 else 0)
+                r_ov = ref_job.get("max_runtime_override")
+                ri = self.runtime_override_combo.findData(r_ov)
+                self.runtime_override_combo.setCurrentIndex(ri if ri >= 0 else 0)
+                is_running = any(j.get("state") == "RUNNING" for j in active_jobs)
+                all_vod = all(str(j.get("mode") or "") == "vod" for j in active_jobs)
+                if is_running:
+                    self.cancel_btn.setText("停止录制")
+                    self.cancel_btn.setObjectName("danger")
+                elif all_vod:
+                    self.cancel_btn.setText("取消补录")
+                    self.cancel_btn.setObjectName("subtle_danger")
+                else:
+                    self.cancel_btn.setText("取消预约")
+                    self.cancel_btn.setObjectName("subtle_danger")
+                self.cancel_btn.style().unpolish(self.cancel_btn)
+                self.cancel_btn.style().polish(self.cancel_btn)
+                self.cancel_btn.setVisible(True)
+                self._inspector_bound_eid = self.key
+                self._inspector_bound_had_jobs = True
+            else:
+                needs_reset = (
+                    self._inspector_bound_eid != self.key or self._inspector_bound_had_jobs
+                )
+                if needs_reset:
+                    self.mode_box.blockSignals(True)
+                    self.mode_box.setCurrentIndex(0)
+                    self.mode_box.blockSignals(False)
+                    default_cam = "main" if known_single_cam else def_cam
+                    dc_idx = self.cam_combo.findData(default_cam)
+                    self.cam_combo.setCurrentIndex(dc_idx if dc_idx >= 0 else 0)
+                    auto_heal = (
+                        _ctx["settings"].get("auto_vod_heal")
+                        if _ctx is not None
+                        else self.backend.get_setting("auto_vod_heal")
+                    )
+                    self.auto_replay_chk.setChecked(bool(auto_heal))
+                    self.quality_override_combo.setCurrentIndex(0)
+                    self.runtime_override_combo.setCurrentIndex(0)
+                    self._inspector_bound_eid = self.key
+                    self._inspector_bound_had_jobs = False
+                self.cancel_btn.setVisible(False)
+
+            controls_enabled = not fully_locked
+            self.mode_box.setEnabled(controls_enabled)
+            self.cam_combo.setEnabled(controls_enabled)
+            self.auto_replay_chk.setEnabled(controls_enabled)
+            self.quality_override_combo.setEnabled(controls_enabled)
+            self.runtime_override_combo.setEnabled(controls_enabled)
+            self.book_btn.setEnabled(controls_enabled)
+            self._sync_booking_action_labels(ep=ep, active_jobs=active_jobs, locked_jobs=locked_jobs, fully_locked=fully_locked)
+            self.book_btn.setVisible(True)
 
         # Live watch button
         live_streams = watch_bridge.episode_live_watch_streams(self, self.key, views=ctx_streams)
@@ -2769,6 +2851,15 @@ class Window(chrome.FramelessMainWindow):
             self.open_video_btn.setVisible(False)
             self.open_folder_btn.setVisible(False)
 
+        self.inspector_actions.setVisible(
+            self.book_btn.isVisible()
+            or self.cancel_btn.isVisible()
+            or self.check_archive_btn.isVisible()
+            or self.watch_btn.isVisible()
+            or self.open_video_btn.isVisible()
+            or self.open_folder_btn.isVisible()
+        )
+
     def _best_artifact_for_episode(self, arts: list[dict]) -> dict | None:
         if not arts:
             return None
@@ -2788,9 +2879,63 @@ class Window(chrome.FramelessMainWindow):
         selected_mode = str(self.mode_box.currentData() or "auto")
         if selected_mode in ("live", "vod"):
             return selected_mode
-        if not ep.get("is_live") and ep.get("has_archive"):
+        if ep.get("is_live"):
+            return "live"
+        if services.is_episode_ended(ep, int(time.time())) or ep.get("has_archive"):
             return "vod"
         return "live"
+
+    def _check_selected_archive_status(self, _checked: bool = False) -> None:
+        if self.offline or not self.key or self._archive_probe_eid:
+            return
+        target_eid = str(self.key).strip()
+        self._archive_probe_eid = target_eid
+        self.check_archive_btn.setEnabled(False)
+        self.check_archive_btn.setText("正在核查回放状态…")
+        self.set_status("正在向 NATSLIVE 核查该场次回放状态…", level="info", ttl_ms=0)
+        refresh_fn = self.backend.refresh_episode_status
+
+        def _worker() -> None:
+            res: object = None
+            err: BaseException | None = None
+            try:
+                res = refresh_fn(target_eid)
+            except BaseException as exc:
+                err = exc
+            if self._shutdown_done:
+                return
+            try:
+                self._archive_probe_emitter.finished.emit(target_eid, res, err)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="natslive-archive-probe").start()
+
+    def _on_archive_probe_finished(self, eid: str, res: object, exc: object) -> None:
+        if self._shutdown_done:
+            return
+        self._archive_probe_eid = ""
+        if isinstance(exc, BaseException):
+            uerr = services.humanize_error(exc)
+            self.set_status(f"核查回放状态失败：{uerr.summary}", level="error")
+            self.render()
+            return
+        info = res if isinstance(res, dict) else {}
+        ep = info.get("episode") if isinstance(info.get("episode"), dict) else None
+        st = services.episode_archive_state(ep, int(time.time())) if ep is not None else "unavailable"
+        if st == "available":
+            self.set_status("已检测到可用回放，现在可以开始补录回放", level="success")
+        elif st == "converting":
+            self.set_status("官方回放正在转码中，可加入等待补录队列", level="info")
+        elif st == "gold_required":
+            self.set_status("经核查，该回放仅限 NATSLIVE Gold 会员观看", level="warning")
+        elif st == "cancelled":
+            self.set_status("经核查，该场次已被官方取消播出", level="warning")
+        elif st == "upcoming" or st == "live":
+            self.set_status("已更新该场次最新播出时间与状态", level="success")
+        else:
+            self.set_status("经实时核查，该场次当前无可用回放（未提供或已过保留期）", level="info")
+        self.render()
 
     def _sync_booking_action_labels(
         self,
@@ -2817,16 +2962,10 @@ class Window(chrome.FramelessMainWindow):
 
         eff_mode = self._resolve_booking_mode(ep)
         is_vod = eff_mode == "vod"
-        is_ended_no_archive = (
-            not is_vod
-            and not ep.get("is_live")
-            and _is_past_episode(ep, int(time.time()))
-        )
-        self.auto_replay_chk.setVisible(not is_vod and not is_ended_no_archive)
+        arch_state = services.episode_archive_state(ep, int(time.time()))
+        self.auto_replay_chk.setVisible(not is_vod and not _is_past_episode(ep, int(time.time())))
         if is_vod:
             self.booking_title_lbl.setText("回放补录配置")
-        elif is_ended_no_archive:
-            self.booking_title_lbl.setText("录制配置")
         elif ep.get("is_live"):
             self.booking_title_lbl.setText("直播录制配置")
         else:
@@ -2839,10 +2978,10 @@ class Window(chrome.FramelessMainWindow):
             )
         elif active_jobs:
             self.book_btn.setText("保存设置")
+        elif is_vod and arch_state == "converting":
+            self.book_btn.setText("加入等待补录")
         elif is_vod:
             self.book_btn.setText("开始补录回放")
-        elif is_ended_no_archive:
-            self.book_btn.setText("开始录制")
         elif ep.get("is_live"):
             self.book_btn.setText("立即录制直播")
         else:

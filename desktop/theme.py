@@ -427,10 +427,14 @@ QFrame#advanced_panel {{
 }}
 QFrame#inspector_header {{
     background: {t["bg-layer"]};
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
     border-bottom: 1px solid {t["stroke-subtle"]};
 }}
 QFrame#inspector_actions {{
     background: {t["bg-layer"]};
+    border-bottom-left-radius: 7px;
+    border-bottom-right-radius: 7px;
     border-top: 1px solid {t["stroke-subtle"]};
 }}
 QFrame#status_strip {{
@@ -447,7 +451,7 @@ QFrame#status_chip:hover {{
     background: {t["bg-control-hover"]};
     border-color: {t["stroke-default"]};
 }}
-QFrame#status_chip:focus {{
+QFrame#status_chip[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     background: {t["bg-control-hover"]};
 }}
@@ -455,7 +459,7 @@ QFrame#status_chip[danger="true"] {{
     background: {t["st-danger-tint"]};
     border-color: {t["st-danger"]};
 }}
-QFrame#status_chip[danger="true"]:focus {{
+QFrame#status_chip[danger="true"][kb_focus="true"] {{
     border: 2px solid {t["st-danger"]};
     background: {t["st-danger-tint"]};
 }}
@@ -568,8 +572,9 @@ QPushButton:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton:focus {{
+QPushButton[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
+    padding: 4px 11px;
 }}
 
 QPushButton#primary {{
@@ -592,7 +597,7 @@ QPushButton#primary:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton#primary:focus {{
+QPushButton#primary[kb_focus="true"] {{
     background: {t["brand-hover"]};
     border: 2px solid {t["text-on-brand"]};
     padding: 5px 15px;
@@ -615,7 +620,7 @@ QPushButton#subtle:disabled {{
     color: {t["text-disabled"]};
     background: transparent;
 }}
-QPushButton#subtle:focus {{
+QPushButton#subtle[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 4px 9px;
 }}
@@ -638,8 +643,9 @@ QPushButton#danger:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton#danger:focus {{
+QPushButton#danger[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
+    padding: 4px 11px;
 }}
 
 QPushButton#subtle_danger {{
@@ -661,8 +667,9 @@ QPushButton#subtle_danger:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton#subtle_danger:focus {{
+QPushButton#subtle_danger[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
+    padding: 4px 11px;
 }}
 
 QPushButton#tab {{
@@ -685,14 +692,16 @@ QPushButton#tab:checked {{
     color: {t["text-primary"]};
     font-weight: 600;
 }}
-QPushButton#tab:focus,
-QPushButton#tab:checked:focus {{
+QPushButton#tab[kb_focus="true"],
+QPushButton#tab:checked[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px 6px;
 }}
 
 QFrame#subtab_bar {{
     background: {t["bg-layer-alt"]};
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
     border-bottom: 1px solid {t["stroke-subtle"]};
 }}
 QPushButton#subtab {{
@@ -715,7 +724,7 @@ QPushButton#subtab:checked {{
     color: {t["brand"]};
     font-weight: 600;
 }}
-QPushButton#subtab:focus {{
+QPushButton#subtab[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 2px 10px;
 }}
@@ -727,8 +736,8 @@ QPushButton#subtab[danger="true"]:checked {{
     border: 1px solid {t["st-danger"]};
     color: {t["st-danger"]};
 }}
-QPushButton#subtab[danger="true"]:focus,
-QPushButton#subtab[danger="true"]:checked:focus {{
+QPushButton#subtab[danger="true"][kb_focus="true"],
+QPushButton#subtab[danger="true"]:checked[kb_focus="true"] {{
     border: 2px solid {t["st-danger"]};
     padding: 2px 10px;
 }}
@@ -762,8 +771,8 @@ QPushButton#follow_toggle:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton#follow_toggle:focus,
-QPushButton#follow_toggle[followed="true"]:focus {{
+QPushButton#follow_toggle[kb_focus="true"],
+QPushButton#follow_toggle[followed="true"][kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px 11px;
 }}
@@ -799,7 +808,7 @@ QPushButton#auth_pill:disabled {{
     color: {t["text-disabled"]};
     border-color: {t["stroke-subtle"]};
 }}
-QPushButton#auth_pill:focus {{
+QPushButton#auth_pill[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px 7px;
 }}
@@ -816,7 +825,7 @@ QPushButton#advanced_toggle:hover {{
     background: {t["bg-control-hover"]};
     color: {t["text-primary"]};
 }}
-QPushButton#advanced_toggle:focus {{
+QPushButton#advanced_toggle[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px 7px;
 }}
@@ -838,7 +847,7 @@ QPushButton#nav_item:checked {{
     color: {t["brand"]};
     font-weight: 600;
 }}
-QPushButton#nav_item:focus {{
+QPushButton#nav_item[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 6px 11px;
 }}
@@ -854,7 +863,7 @@ QPushButton#icon_btn, QToolButton#icon_btn {{
 QPushButton#icon_btn:hover, QToolButton#icon_btn:hover {{
     background: {t["bg-control-hover"]};
 }}
-QPushButton#icon_btn:focus, QToolButton#icon_btn:focus {{
+QPushButton#icon_btn[kb_focus="true"], QToolButton#icon_btn[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px;
 }}
@@ -866,8 +875,8 @@ QPushButton#icon_btn[alert="true"] {{
     background: {t["st-danger-tint"]};
     border: 1px solid {t["st-danger"]};
 }}
-QPushButton#icon_btn[alert="true"]:focus,
-QToolButton#icon_btn[alert="true"]:focus {{
+QPushButton#icon_btn[alert="true"][kb_focus="true"],
+QToolButton#icon_btn[alert="true"][kb_focus="true"] {{
     border: 2px solid {t["st-danger"]};
     padding: 3px;
 }}
@@ -988,7 +997,7 @@ QCheckBox#filter_chip:checked {{
     color: {t["brand"]};
     font-weight: 600;
 }}
-QCheckBox#filter_chip:focus {{
+QCheckBox#filter_chip[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
     padding: 3px 11px;
 }}
@@ -1001,17 +1010,18 @@ QCheckBox#filter_chip::indicator {{
     padding: 0px;
 }}
 
-/* Table & List */
+/* Table & List: no outer focus box on QTableWidget (keyboard row focus is drawn pixel-aligned by delegates) */
 QTableWidget, QListWidget {{
-    border: 1px solid transparent;
+    border: none;
     background: {t["bg-layer"]};
     color: {t["text-primary"]};
     selection-background-color: {t["bg-selected"]};
     selection-color: {t["text-primary"]};
     outline: 0;
 }}
-QTableWidget:focus, QListWidget:focus {{
+QListWidget[kb_focus="true"] {{
     border: 2px solid {t["brand"]};
+    border-radius: {r_ctrl}px;
 }}
 QTableWidget::item {{
     padding: 6px 10px;
@@ -1215,11 +1225,101 @@ def sync_window_titlebar(widget: W.QWidget | None, mode: str | None = None) -> b
     )
 
 
+class _KeyboardFocusFilter(C.QObject):
+    """App-wide :focus-visible tracker separating keyboard navigation from mouse clicks."""
+
+    _NAV_KEYS = frozenset(
+        {
+            C.Qt.Key_Tab,
+            C.Qt.Key_Backtab,
+            C.Qt.Key_Up,
+            C.Qt.Key_Down,
+            C.Qt.Key_Left,
+            C.Qt.Key_Right,
+            C.Qt.Key_Home,
+            C.Qt.Key_End,
+            C.Qt.Key_PageUp,
+            C.Qt.Key_PageDown,
+            C.Qt.Key_Space,
+            C.Qt.Key_Return,
+            C.Qt.Key_Enter,
+        }
+    )
+
+    def __init__(self, parent: C.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._keyboard_mode = False
+
+    @staticmethod
+    def _set_kb_focus(widget: W.QWidget | None, active: bool) -> None:
+        if widget is None:
+            return
+        want = "true" if active else "false"
+        if widget.property("kb_focus") == want:
+            return
+        widget.setProperty("kb_focus", want)
+        try:
+            st = widget.style()
+            if st is not None:
+                st.unpolish(widget)
+                st.polish(widget)
+            widget.update()
+            if isinstance(widget, W.QAbstractItemView) and widget.viewport() is not None:
+                widget.viewport().update()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj: C.QObject, event: C.QEvent) -> bool:
+        etype = event.type()
+        if etype == C.QEvent.MouseButtonPress:
+            self._keyboard_mode = False
+            fw = W.QApplication.focusWidget()
+            if fw is not None:
+                self._set_kb_focus(fw, False)
+            if isinstance(obj, W.QWidget):
+                self._set_kb_focus(obj, False)
+        elif etype == C.QEvent.KeyPress and isinstance(event, G.QKeyEvent):
+            if event.key() in self._NAV_KEYS:
+                self._keyboard_mode = True
+                fw = W.QApplication.focusWidget()
+                if fw is not None:
+                    self._set_kb_focus(fw, True)
+        elif etype == C.QEvent.FocusIn and isinstance(obj, W.QWidget) and isinstance(event, G.QFocusEvent):
+            reason = event.reason()
+            if reason in (
+                C.Qt.FocusReason.TabFocusReason,
+                C.Qt.FocusReason.BacktabFocusReason,
+                C.Qt.FocusReason.ShortcutFocusReason,
+            ):
+                self._keyboard_mode = True
+                self._set_kb_focus(obj, True)
+            elif reason == C.Qt.FocusReason.MouseFocusReason:
+                self._keyboard_mode = False
+                self._set_kb_focus(obj, False)
+            else:
+                self._set_kb_focus(obj, self._keyboard_mode)
+        elif etype == C.QEvent.FocusOut and isinstance(obj, W.QWidget):
+            self._set_kb_focus(obj, False)
+        return False
+
+
+def ensure_keyboard_focus_filter(app: W.QApplication | None) -> None:
+    """Install the idempotent app-wide :focus-visible filter once per QApplication."""
+    if app is None or not isinstance(app, C.QObject):
+        return
+    if getattr(app, "_natslive_kb_focus_filter", None) is not None:
+        return
+    flt = _KeyboardFocusFilter(app)
+    app.installEventFilter(flt)
+    app._natslive_kb_focus_filter = flt  # type: ignore[attr-defined]
+
+
 def apply_theme(app: W.QApplication | None, mode: str) -> str:
     global _ACTIVE_MODE
     resolved = resolve_mode(mode)
     _ACTIVE_MODE = resolved
     if app is not None:
+        ensure_keyboard_focus_filter(app)
         # Tolerate duck-typed app objects (test doubles) that only expose part of
         # the QApplication surface; a real QApplication always has both setters.
         set_palette = getattr(app, "setPalette", None)

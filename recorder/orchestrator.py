@@ -286,6 +286,43 @@ def _is_archive_not_ready(exc: BaseException) -> bool:
     return "ARCHIVE_NOT_READY" in str(exc).upper()
 
 
+_TERMINAL_ARCHIVE_ERRORS = (
+    "ARCHIVE_UNAVAILABLE",
+    "ARCHIVE_MEMBERSHIP_REQUIRED",
+    "EPISODE_CANCELLED",
+    "EPISODE_LIVE_ENDED",
+)
+
+
+def _terminal_archive_error_code(exc: BaseException) -> str:
+    msg = str(exc).upper()
+    for code in _TERMINAL_ARCHIVE_ERRORS:
+        if code in msg:
+            return code
+    return ""
+
+
+def _episode_is_ended_row(ep: dict[str, Any] | None, now_ts: float) -> bool:
+    if not isinstance(ep, dict):
+        return False
+    if ep.get("is_cancelled"):
+        return True
+    if ep.get("is_live"):
+        return False
+    ls = str(ep.get("live_status") or "").strip().upper()
+    if ls == "ENDED":
+        return True
+    if ls in ("ON_AIR", "SCHEDULED", "PLANNING"):
+        return False
+    end_ts = ep.get("end_ts")
+    if end_ts is None:
+        return False
+    try:
+        return int(end_ts) <= int(now_ts)
+    except (TypeError, ValueError):
+        return False
+
+
 class JobOrchestrator:
     """Single-brain scheduler and Live->VOD self-healing orchestrator."""
 
@@ -406,6 +443,11 @@ class JobOrchestrator:
         if not eid_clean:
             raise ValueError("eid must be non-empty")
         ep_row = self.db.get_episode(eid_clean)
+        if isinstance(ep_row, dict):
+            if ep_row.get("is_cancelled"):
+                raise RuntimeError("EPISODE_CANCELLED")
+            if mode == "live" and _episode_is_ended_row(ep_row, self._clock()):
+                raise RuntimeError("EPISODE_LIVE_ENDED")
         known_cams = ep_row.get("cameras") if isinstance(ep_row, dict) else None
         cam_list = resolve_effective_cameras(cameras, known_cams)
         jobs: list[dict[str, Any]] = []
@@ -457,12 +499,21 @@ class JobOrchestrator:
         if ep.program_id:
             self.db.upsert_program(ep.program_id, ep.series, ep.cast)
 
+        if ep.is_cancelled:
+            raise RuntimeError("EPISODE_CANCELLED")
+
         if mode == "auto":
             chosen_mode = "live" if has_live else "vod"
         elif mode in ("live", "vod"):
             chosen_mode = mode
         else:
             raise ValueError(f"invalid mode: {mode!r}")
+
+        if chosen_mode == "vod":
+            if ep.archive_status == "unavailable":
+                raise RuntimeError("ARCHIVE_UNAVAILABLE")
+            if ep.archive_status == "gold_required":
+                raise RuntimeError("ARCHIVE_MEMBERSHIP_REQUIRED")
 
         effective_cams = resolve_effective_cameras(cameras, ep.cameras)
         jobs = self.book_episode(
@@ -595,7 +646,22 @@ class JobOrchestrator:
                     ep = self.db.get_episode(job["eid"])
                     if ep is None:
                         continue
+                    if ep.get("is_cancelled"):
+                        self.db.transition_job(
+                            job["job_id"], ("BOOKED",), "CANCELLED", last_error="EPISODE_CANCELLED"
+                        )
+                        title = str(ep.get("title") or f"episode-{job['eid']}")
+                        self.db.add_notice(
+                            "warn",
+                            f"场次已取消：{title}",
+                            "官方已取消本场播出，已自动取消对应预约任务。",
+                            job_id=job["job_id"],
+                        )
+                        self._emit_update({"event": "cancelled", "job_id": job["job_id"]})
+                        continue
                     start_ts = ep.get("start_ts")
+                    if str(ep.get("live_status") or "").upper() == "PLANNING" and start_ts is None:
+                        continue
                     if ep.get("is_live") or (start_ts is not None and start_ts <= now_ts + _LIVE_START_LEAD_S):
                         candidates.append(job)
             elif job["state"] == "HEALING_WAIT":
@@ -755,6 +821,13 @@ class JobOrchestrator:
             return camera
         if mode == "live":
             available = self.source.list_live_cameras(eid)
+            if not available:
+                ep = self.db.get_episode(eid)
+                if isinstance(ep, dict) and ep.get("is_cancelled"):
+                    raise RuntimeError("EPISODE_CANCELLED")
+                if _episode_is_ended_row(ep, self._clock()):
+                    raise RuntimeError("EPISODE_LIVE_ENDED")
+                raise RuntimeError("LIVE_STREAM_UNAVAILABLE")
         else:
             available = self.source.list_archive_cameras(eid)
             if not available:
@@ -763,6 +836,57 @@ class JobOrchestrator:
         if picked is None:
             raise LookupError("NO_CAMERA")
         return picked
+
+    def _settle_terminal_archive_error(
+        self,
+        job: dict[str, Any],
+        *,
+        prior_live: dict[str, Any] | None,
+        code: str,
+        title: str,
+    ) -> JobRunOutcome:
+        job_id = job["job_id"]
+        eid = job["eid"]
+        camera = job["camera"]
+        reason_map = {
+            "ARCHIVE_UNAVAILABLE": "本场无可用回放（未提供或已过观看期限）",
+            "ARCHIVE_MEMBERSHIP_REQUIRED": "本场回放仅限 NATSLIVE Gold 会员观看",
+            "EPISODE_CANCELLED": "本场次已被官方取消",
+            "EPISODE_LIVE_ENDED": "本场直播已结束",
+        }
+        reason_cn = reason_map.get(code, code)
+        if prior_live is not None:
+            self.db.transition_job(job_id, ("RUNNING",), "DONE", last_error=code)
+            self.db.add_notice(
+                "info",
+                f"已保留直播版成片：{title}",
+                f"{reason_cn}，已为您保留现有直播成片。",
+                job_id=job_id,
+            )
+            return JobRunOutcome(
+                job_id=job_id,
+                eid=eid,
+                camera=camera,
+                mode="vod",
+                final_state="DONE",
+                grade="USABLE",
+                file_path=Path(prior_live["file_path"]) if prior_live.get("file_path") else None,
+                artifact_id=prior_live.get("artifact_id"),
+                summary=f"{reason_cn}，已保留直播版",
+                error=code,
+            )
+        self.db.transition_job(job_id, ("RUNNING",), "FAILED", last_error=code)
+        self.db.add_notice("warn", f"回放不可用：{title}", reason_cn, job_id=job_id)
+        return JobRunOutcome(
+            job_id=job_id,
+            eid=eid,
+            camera=camera,
+            mode="vod",
+            final_state="FAILED",
+            grade="FAILED",
+            summary=reason_cn,
+            error=code,
+        )
 
     def _resolve_tools(self, settings: dict[str, object]) -> FfmpegTools:
         if self._ffmpeg_tools is not None:
@@ -1017,13 +1141,22 @@ class JobOrchestrator:
             except Exception as exc:
                 if cancel_event.is_set():
                     return _cancelled_before_hls()
-                if mode == "vod" and _is_archive_not_ready(exc):
-                    return self._schedule_heal_retry(
-                        job,
-                        prior_live=prior_live,
-                        reason="ARCHIVE_NOT_READY",
-                        title=title,
-                    )
+                if mode == "vod":
+                    term_code = _terminal_archive_error_code(exc)
+                    if term_code:
+                        return self._settle_terminal_archive_error(
+                            job,
+                            prior_live=prior_live,
+                            code=term_code,
+                            title=title,
+                        )
+                    if _is_archive_not_ready(exc):
+                        return self._schedule_heal_retry(
+                            job,
+                            prior_live=prior_live,
+                            reason="ARCHIVE_NOT_READY",
+                            title=title,
+                        )
                 err_text = redact_error(exc)
                 self.db.transition_job(job_id, ("RUNNING",), "FAILED", last_error=err_text)
                 self.db.add_notice(
@@ -1075,13 +1208,22 @@ class JobOrchestrator:
             except Exception as exc:
                 if cancel_event.is_set():
                     return _cancelled_before_hls()
-                if mode == "vod" and _is_archive_not_ready(exc):
-                    return self._schedule_heal_retry(
-                        job,
-                        prior_live=prior_live,
-                        reason="ARCHIVE_NOT_READY",
-                        title=title,
-                    )
+                if mode == "vod":
+                    term_code = _terminal_archive_error_code(exc)
+                    if term_code:
+                        return self._settle_terminal_archive_error(
+                            job,
+                            prior_live=prior_live,
+                            code=term_code,
+                            title=title,
+                        )
+                    if _is_archive_not_ready(exc):
+                        return self._schedule_heal_retry(
+                            job,
+                            prior_live=prior_live,
+                            reason="ARCHIVE_NOT_READY",
+                            title=title,
+                        )
                 err_text = redact_error(exc)
                 if mode == "vod" and prior_live is not None:
                     return self._schedule_heal_retry(

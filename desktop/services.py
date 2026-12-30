@@ -108,9 +108,11 @@ __all__ = [
     "default_data_dir",
     "describe_continuity",
     "describe_credential_error",
+    "episode_archive_state",
     "format_bytes",
     "format_media_timestamp",
     "format_speed",
+    "is_episode_ended",
     "is_known_single_camera",
     "normalize_proxy_url",
     "grade_display_label",
@@ -233,11 +235,67 @@ def humanize_error(exc_or_msg: object) -> UserError:
             detail=detail,
         )
 
+    if "archive_unavailable" in low:
+        return UserError(
+            summary="该场次当前无可用回放（未提供或已过保留期）",
+            suggestion="官方未开放本场回放或回放已过观看期限，无法补录；可点击「移除异常」清除。",
+            code="ARCHIVE_UNAVAILABLE",
+            detail=detail,
+        )
+
+    if "archive_membership_required" in low:
+        return UserError(
+            summary="该回放仅限 NATSLIVE Gold 会员观看",
+            suggestion="当前账号未开通对应会员权限，开通后可重新检查回放状态或重试补录。",
+            code="ARCHIVE_MEMBERSHIP_REQUIRED",
+            detail=detail,
+        )
+
     if "archive_not_ready" in low:
         return UserError(
             summary="该场次回放暂未上架",
             suggestion="请稍后重试，或保持任务排队等待系统自动补录。",
             code="ARCHIVE_NOT_READY",
+            detail=detail,
+        )
+
+    if "episode_cancelled" in low:
+        return UserError(
+            summary="该场次已被官方取消播出",
+            suggestion="无需继续录制，可点击「移除异常」清除该提醒。",
+            code="EPISODE_CANCELLED",
+            detail=detail,
+        )
+
+    if "episode_live_ended" in low:
+        return UserError(
+            summary="该场直播已结束，无法进行直播录制",
+            suggestion="请确认该场次是否开放了回放；如无可用回放可移除此异常提醒。",
+            code="EPISODE_LIVE_ENDED",
+            detail=detail,
+        )
+
+    if "episode_not_started" in low:
+        return UserError(
+            summary="该场直播尚未开播",
+            suggestion="请保持预约状态，系统将在开播前自动开始录制。",
+            code="EPISODE_NOT_STARTED",
+            detail=detail,
+        )
+
+    if "live_stream_unavailable" in low:
+        return UserError(
+            summary="当前未获取到直播流地址",
+            suggestion="直播可能尚未推流或已经结束，请刷新节目状态后再试。",
+            code="LIVE_STREAM_UNAVAILABLE",
+            detail=detail,
+        )
+
+    if "stream_target_not_found" in low:
+        return UserError(
+            summary="未找到所选机位的视频流",
+            suggestion="本场可能仅提供主机位或视频流已下线，请切换机位或重新检查场次状态。",
+            code="STREAM_TARGET_NOT_FOUND",
             detail=detail,
         )
 
@@ -415,6 +473,64 @@ def is_known_single_camera(ep: dict[str, Any] | None) -> bool:
     if not isinstance(cams, (list, tuple)):
         return False
     return is_known_single_camera_list(cams)
+
+
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "NO_CAMERA",
+    "EPISODE_LIVE_ENDED",
+    "EPISODE_CANCELLED",
+    "ARCHIVE_UNAVAILABLE",
+)
+
+
+def _is_non_retryable_error(raw_err: str) -> bool:
+    up = str(raw_err or "").upper()
+    return any(marker in up for marker in _NON_RETRYABLE_ERROR_MARKERS)
+
+
+def is_episode_ended(ep: dict[str, Any] | None, now_ts: int | float | None = None) -> bool:
+    """Authoritative ended check preferring NATSLIVE live_status/is_cancelled over wall clock."""
+    if not isinstance(ep, dict):
+        return False
+    if ep.get("is_cancelled"):
+        return True
+    if ep.get("is_live"):
+        return False
+    ls = str(ep.get("live_status") or "").strip().upper()
+    if ls == "ENDED":
+        return True
+    if ls in ("ON_AIR", "SCHEDULED", "PLANNING"):
+        return False
+    end_ts = ep.get("end_ts")
+    if end_ts is None:
+        return False
+    cur = int(time.time()) if now_ts is None else int(now_ts)
+    try:
+        return int(end_ts) <= cur
+    except (TypeError, ValueError):
+        return False
+
+
+def episode_archive_state(ep: dict[str, Any] | None, now_ts: int | float | None = None) -> str:
+    """Return canonical UI/domain archive availability state for an episode.
+
+    Values: 'available' | 'converting' | 'gold_required' | 'unavailable' | 'cancelled' | 'planning' | 'upcoming' | 'live'
+    """
+    if not isinstance(ep, dict):
+        return "unavailable"
+    if ep.get("is_cancelled"):
+        return "cancelled"
+    if ep.get("is_live"):
+        return "live"
+    ls = str(ep.get("live_status") or "").strip().upper()
+    if ls == "PLANNING" and ep.get("start_ts") is None:
+        return "planning"
+    if not is_episode_ended(ep, now_ts):
+        return "upcoming"
+    arch_st = str(ep.get("archive_status") or "").strip().lower()
+    if arch_st in ("available", "converting", "gold_required", "unavailable"):
+        return arch_st
+    return "available" if ep.get("has_archive") else "unavailable"
 
 
 def camera_display_label(camera: str) -> str:
@@ -1216,7 +1332,7 @@ class DesktopBackend:
                     "created_at": str(job.get("created_at") or ""),
                     "updated_at": str(job.get("updated_at") or ""),
                     "queue_position": None,
-                    "can_retry": state in ("FAILED", "INTERRUPTED"),
+                    "can_retry": state in ("FAILED", "INTERRUPTED") and not _is_non_retryable_error(raw_err),
                     "can_dismiss": state in ("FAILED", "INTERRUPTED"),
                     "can_cancel": state in ("BOOKED", "RUNNING", "HEALING_WAIT"),
                     "can_watch": state == "RUNNING" and live_view is not None,
@@ -1534,6 +1650,11 @@ class DesktopBackend:
             if not eid_clean:
                 raise ValueError("eid must be non-empty")
             ep_row = self.db.get_episode(eid_clean)
+            if isinstance(ep_row, dict):
+                if ep_row.get("is_cancelled"):
+                    raise RuntimeError("EPISODE_CANCELLED")
+                if mode == "live" and is_episode_ended(ep_row, self._clock()):
+                    raise RuntimeError("EPISODE_LIVE_ENDED")
             known_cams = ep_row.get("cameras") if isinstance(ep_row, dict) else None
             effective_cams = resolve_effective_cameras(cameras, known_cams)
             jobs: list[dict[str, Any]] = []
@@ -1677,6 +1798,31 @@ class DesktopBackend:
                 self._push_event({"event": "dismissed", "job_id": jid})
             return ok
         return self.orchestrator.dismiss_job(jid)
+
+    def refresh_episode_status(self, eid: str) -> dict[str, Any]:
+        """Re-query NATSLIVE live/archive status for a single episode and persist authoritative state."""
+        self._require_open()
+        self._require_online()
+        eid_clean = str(eid or "").strip()
+        if not eid_clean:
+            raise ValueError("eid must be non-empty")
+        if self.source is None:
+            raise RuntimeError("OFFLINE_MODE")
+        lookup = self.source.lookup_episode(eid_clean, enrich_public=True)
+        ep = lookup["episode"]
+        self.db.upsert_episodes([ep])
+        if ep.program_id:
+            self.db.upsert_program(ep.program_id, ep.series, ep.cast)
+        updated = self.db.get_episode(eid_clean)
+        self._push_event({"event": "episode_refreshed", "eid": eid_clean})
+        return {
+            "episode": updated,
+            "live_status": str(lookup.get("live_status") or ""),
+            "archive_status": str(lookup.get("archive_status") or ""),
+            "has_archive": bool(lookup.get("has_archive")),
+            "has_live": bool(lookup.get("has_live")),
+            "is_cancelled": bool(lookup.get("is_cancelled")),
+        }
 
     def add_episode_by_ref(
         self,

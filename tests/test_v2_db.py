@@ -1035,6 +1035,96 @@ class AppDBTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_schema_v2_to_v3_migration_and_authoritative_archive_downgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "v2_data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "app.sqlite"
+            # Seed a genuine v2 SQLite database lacking live_status / archive_status / is_cancelled
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE settings(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                    CREATE TABLE programs(program_id TEXT PRIMARY KEY, canonical_name TEXT NOT NULL, cast_name TEXT NOT NULL DEFAULT '', folder_name TEXT NOT NULL, custom_folder_name TEXT, updated_at TEXT NOT NULL);
+                    CREATE INDEX idx_programs_folder ON programs(folder_name);
+                    CREATE TABLE episodes(eid TEXT PRIMARY KEY, gid TEXT NOT NULL, title TEXT NOT NULL, program_id TEXT NOT NULL DEFAULT '', series TEXT NOT NULL DEFAULT '', cast_name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', start_ts INTEGER, end_ts INTEGER, is_live INTEGER NOT NULL DEFAULT 0, cameras_json TEXT NOT NULL DEFAULT '[]', has_archive INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+                    CREATE TABLE jobs(job_id TEXT PRIMARY KEY, eid TEXT NOT NULL, camera TEXT NOT NULL DEFAULT 'main', mode TEXT NOT NULL DEFAULT 'live', state TEXT NOT NULL, important INTEGER NOT NULL DEFAULT 0, auto_replay INTEGER NOT NULL DEFAULT 1, quality_override TEXT, max_runtime_override INTEGER, retries INTEGER NOT NULL DEFAULT 0, next_retry_at REAL, last_error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(eid, camera));
+                    CREATE INDEX idx_jobs_state ON jobs(state);
+                    CREATE TABLE artifacts(artifact_id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE, eid TEXT NOT NULL, camera TEXT NOT NULL, mode TEXT NOT NULL, file_path TEXT NOT NULL, container TEXT NOT NULL, grade TEXT NOT NULL, duration_s REAL, bytes INTEGER NOT NULL DEFAULT 0, width INTEGER, height INTEGER, fps REAL, bitrate_bps INTEGER, codec TEXT NOT NULL DEFAULT '', segments_total INTEGER NOT NULL DEFAULT 0, segments_missing INTEGER NOT NULL DEFAULT 0, missing_duration_s REAL NOT NULL DEFAULT 0.0, late_start_s REAL NOT NULL DEFAULT 0.0, reconnects INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', continuity_json TEXT NOT NULL DEFAULT '', superseded_by TEXT, created_at TEXT NOT NULL);
+                    CREATE INDEX idx_artifacts_job ON artifacts(job_id);
+                    CREATE INDEX idx_artifacts_eid ON artifacts(eid);
+                    CREATE TABLE notices(id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, level TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                    INSERT INTO episodes VALUES('201','gid-201','旧库带回放','p1','系列','演员','',1700000000,1700003600,0,'["main"]',1,'2026-01-01T00:00:00Z');
+                    PRAGMA user_version=2;
+                    """
+                )
+            finally:
+                conn.close()
+
+            db = AppDB(data_dir)
+            try:
+                with db.connection() as c:
+                    ver = c.execute("PRAGMA user_version").fetchone()[0]
+                    ep_cols = {r[1] for r in c.execute("PRAGMA table_info(episodes)")}
+                self.assertEqual(ver, SCHEMA_VERSION)
+                self.assertTrue({"live_status", "archive_status", "is_cancelled"}.issubset(ep_cols))
+                ep0 = db.get_episode("201")
+                self.assertIsNotNone(ep0)
+                self.assertTrue(ep0["has_archive"])
+                self.assertEqual(ep0["live_status"], "")
+                self.assertEqual(ep0["archive_status"], "")
+                self.assertFalse(ep0["is_cancelled"])
+
+                # Partial upsert without authoritative archive_status keeps prior has_archive=1
+                db.upsert_episodes([
+                    {
+                        "eid": "201",
+                        "gid": "gid-201",
+                        "title": "旧库带回放",
+                        "has_archive": False,
+                        "archive_status": "",
+                    }
+                ])
+                ep1 = db.get_episode("201")
+                self.assertTrue(ep1["has_archive"])
+
+                # Authoritative archive_status="unavailable" downgrades stale has_archive=1 -> 0
+                db.upsert_episodes([
+                    {
+                        "eid": "201",
+                        "gid": "gid-201",
+                        "title": "旧库带回放",
+                        "live_status": "ENDED",
+                        "archive_status": "unavailable",
+                        "has_archive": False,
+                        "is_cancelled": False,
+                    }
+                ])
+                ep2 = db.get_episode("201")
+                self.assertFalse(ep2["has_archive"])
+                self.assertEqual(ep2["live_status"], "ENDED")
+                self.assertEqual(ep2["archive_status"], "unavailable")
+
+                # Batch upsert also supports authoritative downgrade and cancelled flag
+                db.upsert_schedule_batch([
+                    {
+                        "eid": "201",
+                        "gid": "gid-201",
+                        "title": "已取消场次",
+                        "live_status": "ENDED",
+                        "archive_status": "gold_required",
+                        "has_archive": False,
+                        "is_cancelled": True,
+                    }
+                ])
+                ep3 = db.get_episode("201")
+                self.assertFalse(ep3["has_archive"])
+                self.assertEqual(ep3["archive_status"], "gold_required")
+                self.assertTrue(ep3["is_cancelled"])
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

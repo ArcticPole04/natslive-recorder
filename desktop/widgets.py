@@ -63,8 +63,12 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("warning", "person_question", False, "st-warning", "st-warning-tint"),
     ),
     (
-        ("等待回放", "等待补全", "等待补录", "排队等待"),
+        ("等待回放", "等待补全", "等待补录", "排队等待", "回放转码中"),
         StatusSpec("warning", "clock", False, "st-warning", "st-warning-tint"),
+    ),
+    (
+        ("需 Gold 会员",),
+        StatusSpec("warning", "person_key", False, "st-warning", "st-warning-tint"),
     ),
     (
         ("部分完成", "可用"),
@@ -87,11 +91,11 @@ _STATUS_RULES: tuple[tuple[tuple[str, ...], StatusSpec], ...] = (
         StatusSpec("info", "calendar", False, "st-info", "st-info-tint"),
     ),
     (
-        ("待开播",),
+        ("待开播", "待定档"),
         StatusSpec("neutral", "", False, "st-neutral", "st-neutral-tint"),
     ),
     (
-        ("已取消", "已结束"),
+        ("已取消", "场次已取消", "无可用回放", "已结束"),
         StatusSpec("neutral", "subtract_circle", False, "st-neutral", "st-neutral-tint"),
     ),
     (
@@ -217,12 +221,35 @@ def _paint_row_bg(
     painter.setPen(G.QColor(theme.token(m, "stroke-subtle")))
     y = option.rect.bottom()
     painter.drawLine(option.rect.left(), y, option.rect.right(), y)
-    # 3px left brand indicator bar for selected row
-    if selected and draw_left_bar:
+    # Compute keyboard focus state first so left selection bar never thickens the 2px focus frame
+    tbl = option.widget
+    draw_kb_focus = (
+        index is not None
+        and isinstance(tbl, W.QAbstractItemView)
+        and tbl.hasFocus()
+        and tbl.property("kb_focus") == "true"
+        and tbl.currentIndex().isValid()
+        and tbl.currentIndex().row() == index.row()
+    )
+    # 3px left brand indicator bar for selected row (suppressed while 2px keyboard focus ring is active)
+    if selected and draw_left_bar and not draw_kb_focus:
         bar_rect = C.QRect(option.rect.left(), option.rect.top() + 4, 3, option.rect.height() - 8)
         painter.setPen(C.Qt.NoPen)
         painter.setBrush(G.QColor(theme.token(m, "brand")))
         painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+    # Uniform device-pixel-aligned 2px row focus frame when navigating table via keyboard (:focus-visible)
+    if draw_kb_focus:
+        r = option.rect
+        fc = G.QColor(theme.token(m, "brand"))
+        bw = 2
+        painter.fillRect(C.QRect(r.left(), r.top(), r.width(), bw), fc)
+        painter.fillRect(C.QRect(r.left(), r.bottom() - bw + 1, r.width(), bw), fc)
+        if index.column() == 0:
+            painter.fillRect(C.QRect(r.left(), r.top(), bw, r.height()), fc)
+        model = tbl.model()
+        last_col = (model.columnCount() - 1) if model is not None else 2
+        if index.column() == last_col:
+            painter.fillRect(C.QRect(r.right() - bw + 1, r.top(), bw, r.height()), fc)
     painter.restore()
 
 
@@ -501,7 +528,7 @@ class SwitchCheckBox(W.QCheckBox):
         ty = (self.height() - track_h) / 2.0
         track_rect = C.QRectF(2.5, ty, track_w, track_h)
 
-        if self.hasFocus():
+        if self.hasFocus() and self.property("kb_focus") == "true":
             focus_pen = G.QPen(G.QColor(theme.token(m, "brand")), 2.0)
             painter.setPen(focus_pen)
             painter.setBrush(C.Qt.NoBrush)
@@ -563,7 +590,7 @@ class MetricCard(W.QFrame):
         self.setObjectName("status_chip")
         self.setCursor(C.Qt.PointingHandCursor)
         self.setFocusPolicy(C.Qt.StrongFocus)
-        self.setFixedHeight(26)
+        self.setFixedHeight(28)
         if tooltip:
             self.setToolTip(tooltip)
         self._title_text = title
